@@ -149,37 +149,38 @@ cargo run -p deft_reversi_train --release -- <サブコマンド>
 
 ## 謝辞と出典
 
-### 移植したコード
+Deft Reversi の開発にあたり、先人の方々が公開されている優れたエンジン、学習データ、技術資料、およびテストスイートから多大な恩恵を受けています。各作者および関係者の皆さまに心より感謝申し上げます。
 
-探索エンジンの一部は、次のリバーシエンジンのコードを Rust に移植したものです。移植した箇所は、各ソースファイルの先頭に「出典」として書いています。
+### 参考にしたエンジン・技術資料
 
-| 出典 | 移植したもの | Deft のファイル（`deft-reversi-engine/src/`） |
+探索エンジンのアルゴリズムや最適化手法の設計にあたり、以下のリバーシエンジンおよび技術資料を参考にしています。該当箇所については、各ソースファイルの先頭にも出典を記載しています。
+
+| 出典（敬称略） | 参考にした手法・設計 | 該当ファイル（`deft-reversi-engine/src/`） |
 | --- | --- | --- |
-| [Edax](https://github.com/abulmo/edax-reversi)（Richard Delorme・奥原俊彦、GPL-3.0） | 合法手生成と着手の AVX2 版（奥原氏の手法と acepck 氏の最適化）、最終手で返る石数の計算（BMI2）、辺の確定石の表と確定石による枝刈り、空き 1〜4 マスのソルバ、高速な終盤の着手順序 | `board/moves.rs`、`board/flip.rs`、`board/last.rs`、`board/edge_stability.rs`、`board/stability.rs`、`search/endgame/last_four.rs`、`search/endgame/ordered.rs` |
-| [Egaroucid](https://github.com/Nyanyan/Egaroucid)（山名琢翔、GPL-3.0-or-later） | 着手順序の深さ・窓・重み、スレッド専有の終盤置換表、孤立した空きマスを先に読む並べ替え | `search/ordering.rs`、`search/endgame/local_tt.rs`、`search/endgame/shallow.rs` |
+| [Edax](https://github.com/abulmo/edax-reversi)<br>Richard Delorme・奥原俊彦 | 合法手生成・着手の AVX2 向けアルゴリズム（奥原氏の手法および acepck 氏の最適化）、最終手の返り石数計算（BMI2）、辺の確定石テーブルと確定石による枝刈り、空き 1〜4 マスの終盤ソルバ、高速な終盤着手順序、ProbCut を Null-Window ノードに限定する設計 | `board/moves.rs`<br>`board/flip.rs`<br>`board/last.rs`<br>`board/edge_stability.rs`<br>`board/stability.rs`<br>`search/endgame/last_four.rs`<br>`search/endgame/ordered.rs` |
+| [Egaroucid](https://github.com/Nyanyan/Egaroucid)<br>山名琢翔 | 着手順序の深さ・窓・重み付け、スレッド専有の終盤置換表、孤立した空きマスを優先する並べ替え、静的評価値が窓から大きく外れている場合に ProbCut の浅い探索を省略する設計 | `search/ordering.rs`<br>`search/endgame/local_tt.rs`<br>`search/endgame/shallow.rs` |
 
-このほか、ProbCut を Null-Window のノードだけで試す（Edax）、静的評価が境界から遠いときは ProbCut の浅い探索を省く（Egaroucid）といった設計も参考にしています。ビットボードの手法は、奥原俊彦さんの解説（[bitboard tricks](http://www.amy.hi-ho.ne.jp/okuhara/bitboard.htm)）に多くを負っています。
+このほか、ビットボード演算の手法全般について、奥原俊彦氏による解説「[bitboard tricks](http://www.amy.hi-ho.ne.jp/okuhara/bitboard.htm)」を大いに参考にしています。
 
 ### 評価関数の学習データ
 
-評価モデル（`deft-eval-v4.dpr2`）は、山名琢翔さんが公開している [Egaroucid 学習データ](https://www.egaroucid.nyanyan.dev/ja/technology/train-data/) で学習しました。
+評価モデル（`deft-eval-v4.dpr2`）の学習には、山名琢翔氏が公開している [Egaroucid 学習データ](https://www.egaroucid.nyanyan.dev/ja/technology/train-data/) を使用しています。
 
 - Egaroucid 7.8.0 レベル11 と Edax 4.5.5 レベル11 の対戦棋譜（v0002）
 - Egaroucid 7.4.0 / 7.5.1 レベル17 によるデータ（石数 4〜13 の局面）
 
-これだけの量と質のデータを自由に使える形で公開していただいたおかげで、評価関数を作れました。心から感謝します。
+膨大かつ高品質な学習データを自由に利用できる形で公開してくださったおかげで、評価関数を構築することができました。深く感謝いたします。
 
 > 山名琢翔: Egaroucid 学習データ, https://www.egaroucid.nyanyan.dev/ja/technology/train-data/
 
-### 定石名
+### 定石名データ
 
-デスクトップ版の定石名リスト（[openings.txt](deft-reversi-desktop/assets/openings.txt)）は、うえのんさんの「[オセロ定石一覧(250種以上)](https://evaccaneer.livedoor.blog/archives/11101657.html)」（ブログ「レコちゃんも頑張ってるのに」）を使わせていただいています。
+デスクトップ版の定石名リスト（[openings.txt](deft-reversi-desktop/assets/openings.txt)）は、うえのん氏がブログ「レコちゃんも頑張ってるのに」で公開されている「[オセロ定石一覧(250種以上)](https://evaccaneer.livedoor.blog/archives/11101657.html)」を利用させていただいています。
 
-### 局面と開局
+### テスト・ベンチマーク用データ
 
-- FFO の終盤問題（`ffo*.obf`、`fforum-*.obf`）は、フランスの連盟（Fédération Française d'Othello）の会誌 FFORUM に掲載された、プログラム向けの問題です。Edax にも同じものが同梱されています。
-- 対局のベンチマークに使う XOT の開局リストは、Matthias Berg さんの [XOT](https://berg.earthlingz.de/xot/) から取得します（リポジトリには含めていません。[tools/bench](tools/bench/README.md) を参照）。
-
+- **FFO 終盤テストスイート**（`ffo*.obf`、`fforum-*.obf`）: フランスオセロ連盟（Fédération Française d'Othello）の会誌 *FFORUM* に掲載されたプログラム評価用の終盤問題です。
+- **XOT 開局リスト**: 対局ベンチマークに使用する開局集は、Matthias Berg 氏による [XOT](https://berg.earthlingz.de/xot/) から取得して利用する構成としています（リポジトリには同梱していません。詳細は [tools/bench](tools/bench/README.md) を参照してください）。
 ## 商標
 
 「オセロ」「Othello」は株式会社メガハウスの登録商標です。Deft Reversi は株式会社メガハウスおよび Othello Co. とは関係ありません。
