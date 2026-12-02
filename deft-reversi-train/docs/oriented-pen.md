@@ -40,6 +40,8 @@ W1 は基準方向の分だけ持つ。64ユニット版では `355×16=5680` �
 
 ## 学習と再開
 
+以下はコマンドの使用例。`CPU_LIST` と `THREADS` は実行環境に応じた値を表す。補助スクリプトのCPU既定値 `4,6` は予備実験時の環境に由来する。実行方法・資源配分は実行先で判断する。
+
 ```sh
 RUSTFLAGS="-Ctarget-cpu=native" CARGO_TARGET_DIR=target-native \
   cargo build --locked --release -p deft_reversi_train -p deft-reversi-cli
@@ -47,15 +49,14 @@ RUSTFLAGS="-Ctarget-cpu=native" CARGO_TARGET_DIR=target-native \
 # 本家v4のv0002部分と同じ抽出：ランダム打ちの後の全局面。
 # この実験のラベルは実終局差のみ。v0001の教師評価値は混ぜない。
 target-native/release/deft-reversi-train convert --transcripts TRANSCRIPTS \
-  --after-random 0 --stones 12..=63 --threads 2 --out DATA
+  --after-random 0 --stones 12..=63 --threads THREADS --out DATA
 
-taskset -c 4,6 nice -n 19 ionice -c 3 \
-  target-native/release/deft-reversi-train train-oriented \
+target-native/release/deft-reversi-train train-oriented \
   --architecture oriented64 --data DATA --work RUN/work --out RUN/model.dpr2 \
   --epochs 4 --linear-lr 0.3 --embedding-lr 0.03 --dense-lr 0.0003
 
 # 同じデータ・設定で全対照を学習する
-python3 tools/bench/train_oriented.py --data DATA --out RUN --epochs 4 --cpus 4,6
+python3 tools/bench/train_oriented.py --data DATA --out RUN --epochs 4 --cpus CPU_LIST
 ```
 
 **学習量と収束を揃えてから構造を判断する。** 例の4エポックは動作確認・予備実験の例であり、十分な学習量を保証しない。本家v4の主要部は全データを8エポック、序盤は別データを128エポック学習している。1%のデータを4周したチェックポイントと配布v4の差だけで構造を不採用にはしない。同じデータでvalidのエポック推移を確認し、新しい棋譜の増量も別に検証してから、モデルごとのMPC校正と対局をやり直す。
@@ -82,16 +83,16 @@ target-native/release/deft-reversi-cli evaluate positions.obf \
   --model RUN/model.dpr2 --repeat 1000 --fuse-pen --fused-mib 1024
 ```
 
-校正は探索の時間を競う測定ではないので、同じ出力を保つ融合で高速化できる。`mpc --fused-phases 18,19,...,47 --fused-mib 2304 --threads 2` は30フェーズの表を全ワーカーで共有し、未融合フェーズでは直接計算する。`compare_oriented.py --calibration-fusion` がこの設定を組み立て、1モデルずつ2コアで校正する（巨大な表を2モデル同時に確保しない）。探索CLIの `--fused-phases`・`--fused-mib` でも明示的に有効にできる。時間制限付き対局の測定は、比較する両モデルの実際に採用する経路で行う。32ユニットの方向比較でも方向共有側を融合した時間対局を加え、評価計算の負担と方向の効果を分ける。乗算版対64→16版では、直接計算に加えて両者のフェーズ8〜47を融合した持ち時間対局も行う。各側約1.12 GiBの表で、全60フェーズを2モデル分持つ場合のメモリ超過を避ける。固定深さは評価値・選択手が変わらないため、同じ局数を再測定しない。
+校正は探索の時間を競う測定ではないので、同じ出力を保つ融合で高速化できる。`mpc --fused-phases 18,19,...,47 --fused-mib 2304 --threads THREADS` は30フェーズの表を全ワーカーで共有し、未融合フェーズでは直接計算する。`compare_oriented.py --calibration-fusion` がこの設定を組み立て、指定されたCPU群で1モデルずつ校正する（巨大な表を2モデル同時に確保しない）。探索CLIの `--fused-phases`・`--fused-mib` でも明示的に有効にできる。時間制限付き対局の測定は、比較する両モデルの実際に採用する経路で行う。32ユニットの方向比較でも方向共有側を融合した時間対局を加え、評価計算の負担と方向の効果を分ける。乗算版対64→16版では、直接計算に加えて両者のフェーズ8〜47を融合した持ち時間対局も行う。各側約1.12 GiBの表で、全60フェーズを2モデル分持つ場合のメモリ超過を避ける。固定深さは評価値・選択手が変わらないため、同じ局数を再測定しない。
 
 ## まとめて測る
 
 ```sh
 python3 tools/bench/compare_oriented.py --models RUN --data DATA --out COMPARISON \
-  --cpus 4,6 --xot local/xot/openingslarge.txt --release-model local/release/model-v4/deft-eval-v4.dpr2
+  --cpus CPU_LIST --xot local/xot/openingslarge.txt --release-model local/release/model-v4/deft-eval-v4.dpr2
 ```
 
-既定は校正用2物理コア（CPU 4・6、FlipSight用のCPU 0〜3とは分離）、空き12〜52で各64局面、全幅の最大深さ10、完全読み12〜22。`--max-depth`・`--exact-empties`・`--positions` で広げられる。本番採用前には実際に使う探索深さを十分に含める。6個の再学習モデルはそれぞれ valid で校正し、比較相手に配布v4を指定した場合は配布ファイル内の本家の校正を使う。MAE は test、対局は XOT の3000番以降を使う。校正済みモデルの元重みのハッシュと測定条件、対局の全先後ペアが揃うことを確認する。`--stage calibrate` と `--stage measure` で分けて実行できる。後者を始める前に学習・ビルドを終える。
+校正の既定の測定範囲は空き12〜52で各64局面、全幅の最大深さ10、完全読み12〜22。`--max-depth`・`--exact-empties`・`--positions` で広げられる。本番採用前には実際に使う探索深さを十分に含める。6個の再学習モデルはそれぞれ valid で校正し、比較相手に配布v4を指定した場合は配布ファイル内の本家の校正を使う。MAE は test、対局は XOT の3000番以降を使う。校正済みモデルの元重みのハッシュと測定条件、対局の全先後ペアが揃うことを確認する。`--stage calibrate` と `--stage measure` で分けて実行できる。後者を始める前に学習・ビルドを終える。
 
 ## 採否の測定
 
@@ -99,18 +100,18 @@ python3 tools/bench/compare_oriented.py --models RUN --data DATA --out COMPARISO
 T=target-native/release/deft-reversi-train
 $T eval -m A/model.dpr2 -m B/model.dpr2 --data DATA --split test
 # 各モデルで実測をやり直す。相手モデルの校正を流用しない
-taskset -c 4,6 nice -n 19 ionice -c 3 $T mpc -m A/model.dpr2 --data DATA --out A/mpc --positions 64 --threads 2
-taskset -c 4,6 nice -n 19 ionice -c 3 $T mpc -m B/model.dpr2 --data DATA --out B/mpc --positions 64 --threads 2
+$T mpc -m A/model.dpr2 --data DATA --out A/mpc --positions 64 --threads THREADS
+$T mpc -m B/model.dpr2 --data DATA --out B/mpc --positions 64 --threads THREADS
 
-DEFT_MODEL=A/model.dpr2 OPP_MODEL=B/model.dpr2 MATCH_CPUS=4 XOT=large XOT_FIRST=3000 \
+DEFT_MODEL=A/model.dpr2 OPP_MODEL=B/model.dpr2 XOT=large XOT_FIRST=3000 \
   python3 tools/bench/match.py deft depth5 48 OUT-depth.tsv
-DEFT_MODEL=A/mpc/model.dpr2 OPP_MODEL=B/mpc/model.dpr2 MATCH_CPUS=4 XOT=large XOT_FIRST=3000 \
+DEFT_MODEL=A/mpc/model.dpr2 OPP_MODEL=B/mpc/model.dpr2 XOT=large XOT_FIRST=3000 \
   python3 tools/bench/match.py deft time1 48 OUT-time.tsv
 
-taskset -c 4 target-native/release/deft-reversi-cli evaluate \
+target-native/release/deft-reversi-cli evaluate \
   tools/bench/positions/mid150.obf --model A/model.dpr2 --repeat 1000
 ```
 
 固定深さは全幅の eval search で終盤への自動切替なし。持ち時間対局は各側1局の持ち時間を揃え、モデルごとに MPC 校正する。両方で同じ XOT 序盤を先後入替して打ち、最終石差の平均と序盤ペア単位の95%区間を見る。MAE が小さいだけでは採用しない。計測は全て CLI 経由で、学習・ビルドと同時に速度や対局を測らない。実験結果と考察は `local/notes/studies/2026-12-02-oriented-pen/` に置く。
 
-FlipSightと同時に動かす場合は、FlipSightをCPU 0〜3、研究側を `--cpus 4,6` に固定し、物理コアを分ける。研究側の親プロセスを `taskset -c 4,6 nice -n 19 ionice -c 3` で起動すると、子プロセスもCPU・I/Oの低優先度を引き継ぐ。速度・時間対局の結果には実際のCPU割り当てと優先度を記録する。
+予備実験のCPU割り当て・優先度などの測定条件は研究ノートに記録している。
