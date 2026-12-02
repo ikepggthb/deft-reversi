@@ -5,7 +5,7 @@
 //! および ProbCut（浅い探索の結果から深い探索での枝刈り可否を統計的に予測する手法）の較正データを格納します。
 //!
 //! バイナリレイアウト（リトルエンディアン）:
-//! - 先頭にマジックナンバー `DPR2`、続いてバージョン番号 `u32`（1〜4）
+//! - 先頭にマジックナンバー `DPR2`、続いてバージョン番号 `u32`（1〜5）
 //! - 60 フェーズ（空きマス数ごとの段階）分の `i16` 重み（パターンごとの重み表、128 個の着手可能数重み、バイアス）
 //! - バージョン 2 のみ：`MPC2` タグ、選択率ステージ数（`u8`）、各ステージのパーセント値（`u8`）と
 //!   中盤用・終盤完全読み用の標準偏差倍率（`f64` × 2）、続いてルール数（`u32`）と各ルール
@@ -16,6 +16,8 @@
 //!   （`evaluation/pen.rs` 参照）、その後ろに任意でバージョン 2 と同じ ProbCut 較正データが続きます。
 //! - バージョン 4：バージョン 3 と同様ですが `PEN2` タグを使用し、石数差入力を含むネットワーク
 //!   （隠れユニットあたり `PEN_INPUTS` 個の重み）を格納します。
+//! - バージョン 5：60 フェーズの線形重みに `OPN1` と共有状態埋め込み・60 個の方向共有ヘッドを続けます。
+//!   レイアウトは `evaluation/oriented.rs`、実験条件は学習器の `docs/oriented-pen.md` を参照してください。
 use crate::{
     evaluation::PatternModel,
     search::{ProbCutRule, ProbCutSigmas, validate_calibration},
@@ -84,7 +86,7 @@ impl Model {
     }
     /// モデルを DPR2 形式で書き出します。
     /// 補助ニューラルネットを持つ場合はバージョン 3 または 4（`PatternModel::version` に準拠）として、
-    /// 持たない場合は較正の有無に応じてバージョン 2 または 1 として書き出します。
+    /// 方向共有 PEN を持つ場合は版5、ネットワークを持たない場合は較正の有無に応じてバージョン 2 または 1 として書き出します。
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
         let version = match self.pattern.version() {
             1 if self.calibration.is_some() => 2,
@@ -127,6 +129,15 @@ impl Model {
     pub fn pattern(&self) -> &PatternModel {
         &self.pattern
     }
+    /// 指定フェーズの方向共有 PEN を融合します。評価値・校正・保存する重みは不変です。
+    #[cfg(feature = "tuning")]
+    pub fn with_fused_pen(mut self, phases: &[usize], budget_mib: usize) -> io::Result<Self> {
+        self.pattern = self
+            .pattern
+            .with_fused_pen(phases, budget_mib)
+            .map_err(invalid_data)?;
+        Ok(self)
+    }
     /// 指定した ProbCut 較正データを検証のうえモデルへ組み込みます（[`Engine`](crate::Engine) と同じ検証を行います）。
     #[cfg(feature = "tuning")]
     pub fn with_calibration(
@@ -153,7 +164,7 @@ fn read_weights(mut bytes: &[u8]) -> io::Result<(PatternModel, &[u8], bool)> {
         return Err(invalid_data("not a DPR2 model"));
     }
     let version = u32::from_le_bytes(header[4..].try_into().unwrap());
-    if !matches!(version, 1..=4) {
+    if !matches!(version, 1..=5) {
         return Err(invalid_data(format!("unsupported DPR2 version {version}")));
     }
     let mut pattern = PatternModel::read_phases(&mut bytes)?;

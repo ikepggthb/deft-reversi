@@ -252,3 +252,21 @@ python3 -m unittest discover -s tools/bench/tests
 `deft-reversi-cli` の名称を維持し、旧エンジンAPIから現行APIへ移植している。旧 `--eval-path` は `--model`、`--self-play N` は `self-play N`、`--self-play-out` は `--out`、`--self-play-start-rand` は `--random`、`--perft N` は `perft N`。旧JSON評価ファイルの代わりにDPR2モデルを指定する。
 
 CLI内蔵FFOベンチ、対局の保存・再開、定石機能の拡張、OBF出力専用コマンド、人対AI用の対局時計は保留として追加していない。
+
+## 評価モデルの比較
+
+`gtp --depth 5` で、終盤への自動切替を伴わない固定深さの eval search 対局ができる。`--level`・`--game-ms` とは排他。研究用 DPR2 v5 は、このブランチでビルドしたCLIの `--model` で使える。
+
+```sh
+deft-reversi-cli gtp --model model.dpr2 --depth 5 --threads 1
+deft-reversi-cli evaluate positions.obf --model model.dpr2 --repeat 1000
+```
+
+`evaluate` はOBF各局面の静的評価を標準出力へTSVで表示し、評価回数・所要秒数・1局面あたりのµs・検算用の和を標準エラーへ出す。モデル読込と最初の1巡は計時に含めない。方向共有PENでは `--fuse-pen --fused-mib 1024` で、この問題集に現れるフェーズの第1層までを起動時に融合できる。構築時間・表バイト数・LinuxではRSSも別に表示する。既定では融合しない。差分更新を含まない盤面からの静的評価時間なので、探索速度とは分けて見る。モデル比較の対局手順は [計測ツール](../tools/bench/README.md)、構造の対照は [方向を残す PEN](../deft-reversi-train/docs/oriented-pen.md) を参照。
+
+探索でも `--fused-phases 24,28,32 --fused-mib 256` を指定できる（方向共有PEN用）。指定したフェーズを起動時に融合し、それ以外は同じ評価値の直接計算を使う。起動時に実際の表バイト数を表示する。環境変数 `DEFT_FUSED_PHASES`・`DEFT_FUSED_MIB` でも同じ指定ができる。
+
+```sh
+deft-reversi-cli solve positions.obf --model oriented64.dpr2 --depth 8 \
+  --fused-phases 24,28,32 --fused-mib 256
+```

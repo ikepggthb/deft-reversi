@@ -73,9 +73,21 @@ fn count_input(discs: u32) -> u8 {
 /// `board` に対する盤面全体入力（0..=127）を `PEN_GLOBALS` 順で返します。トレーナもここから参照します。
 #[cfg_attr(not(feature = "tuning"), allow(dead_code))]
 pub fn global_inputs(board: &Board) -> [u8; PEN_GLOBALS] {
+    global_inputs_with_moves(
+        board,
+        board.get_moves().count_ones(),
+        board.get_opponent_moves().count_ones(),
+    )
+}
+
+pub(super) fn global_inputs_with_moves(
+    board: &Board,
+    own: u32,
+    opponent: u32,
+) -> [u8; PEN_GLOBALS] {
     [
-        mobility_input(board.get_moves().count_ones()),
-        mobility_input(board.get_opponent_moves().count_ones()),
+        mobility_input(own),
+        mobility_input(opponent),
         count_input(board.player_bits().count_ones()),
     ]
 }

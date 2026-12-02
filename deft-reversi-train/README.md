@@ -32,6 +32,10 @@ $T eval -m old.dpr2 -m runs/p1/model.dpr2 --data egaroucid-rd
 $T mpc -m runs/p1/model.dpr2 --data egaroucid-rd --out runs/p1/mpc --positions 1000
 ```
 
+## 方向を残す PEN の研究
+
+`train-oriented` は状態ごとの8値の埋め込みだけを全60フェーズで共有し、線形評価と隠れ層以降はフェーズ別に学習する。方向共有32ユニット版、64→16版、方向内のペアワイズ乗算版と、その対照を扱う。既存の `train --pen` はそのまま残す。構造・比較条件・再開・測定コマンドは [方向を残す PEN の実験](docs/oriented-pen.md) を参照。
+
 ## データセット
 
 [reversi-dataset-gen](https://github.com/ikepggthb/reversi-dataset-gen)（rdg）の形式。`phase_<NN>/{train,valid,test}.rd` で、NN は段階（石数 − 4）の2桁。各ファイルは `RDGBBVAL1\n` の後に18バイトのレコードが続く。コマンドの `--stones` は石数で指定する。
@@ -40,7 +44,7 @@ $T mpc -m runs/p1/model.dpr2 --data egaroucid-rd --out runs/p1/mpc --positions 1
 |---|---|
 | 0–7 | 手番側の石（u64 LE、A1 が最下位ビット） |
 | 8–15 | 相手の石（u64 LE） |
-| 16–17 | 手番側から見た最終石差（i16 LE、−64〜64。空きマスはどちらにも数えない） |
+| 16–17 | 手番側から見た最終石差（i16 LE、−64〜64。棋譜変換では空きマスを勝者に加算） |
 
 読み込み時に、石数がディレクトリ名と一致すること、石の重なりが無いこと、値が範囲内であることを確かめる。
 
@@ -77,9 +81,9 @@ ProbCut は、浅い探索の値 v から深い探索の値を `slope × v + int
 - 終盤の規則（完全読み）：`--exact-empties`（既定 12〜24）の空きマス数の局面は完全読みもし、深さ0〜`--max-depth` のすべての値と組にする（残りの深さが4以上の組）。傾き・切片・deviation を、空きマス数 e と浅い深さ s の式で当てはめる。式は浅い深さの偶奇ごとに別にする：傾きと切片は (1, e, s) の1次式、deviation² = (c0 + c1·s + c2·s²)·(1 − exp(−(e − s)/λ))。λ は格子で探し、ほかは局面数で重みを付けた最小二乗で求める。規則は、空き12〜60の各空きマス数について、浅い深さの表（空き12〜15は1、16〜19は 4, 5, 6, 5、20以上は偶数8・奇数7）でこの式を評価したものである。浅い深さは測った深さと残りの深さの範囲に収める。測った空きマス数より多い所では、傾きと切片は最後に測った空きマス数の値にする。式の根拠と確認、浅い深さの表の決め方は [deft-reversi-notes/mpc/2026-11-02-exact-mpc-formula](https://github.com/ikepggthb/deft-reversi-notes/blob/main/mpc/2026-11-02-exact-mpc-formula/README.md) にある。
 - 段ごとの倍率：ProbCut は、予測の誤差が deviation の t 倍を超えると読み違えるとして、エンジンの選択的な段（83・85・95・98・99%）ごとに t を決める。エンジンの既定の t は正規分布の値だが、実際の誤差は裾が重く、99% の段で想定の約2倍を超える。そこで、すべての組の |深い値 − 予測| / deviation を並べ、各段の確率の分位点を t とする（中盤と完全読みで別々。完全読みは、表の浅い深さだけでなく、式を当てはめたすべての組で求める）。
 - 出力：`positions.tsv`（局面ごとの深さ0〜`--max-depth` の値と完全読みの値）、`cells.tsv`（空きマス数・深さごとの直線と回帰式の値、末尾に完全読みの式の係数）、`tails.tsv`（段ごとの t と、正規分布の t・測った t をそれぞれ超えた割合。空きマス数の帯ごと）、`rules.json`（`{"stages": [83, 85, 95, 98, 99], "sigmas": {"midgame": [...], "exact": [...]}, "rules": [...]}`。`stages` がエンジンの段と違うファイルは `pack` が拒否する）、`model.dpr2`（校正入りのモデル）。`--fit-only` で、`positions.tsv` から当てはめだけをやり直す。`--model` からは重みだけを読むので、以前の校正（68〜99%の倍率を持つ `MPC1`）を持つモデルにも校正を付け直せる。
-- 測った局面は、ジョブが終わるたびに `positions.tsv` に書き足す。止まっても、同じコマンドで続きから測る。`--positions` を増やすと、同じ並びの続きの局面を足す。測った条件（split・seed・深さ・完全読みの範囲・モデルの大きさ）が違うとエラーにする。
+- 測った局面は、ジョブが終わるたびに `positions.tsv` に書き足す。止まっても、同じコマンドで続きから測る。`--positions` を増やすと、同じ並びの続きの局面を足す。測った条件（split・seed・深さ・完全読みの範囲・モデルのSHA-256・データ識別情報）が違うとエラーにする。
 
-`model.dpr2` は、元のモデルの重みに校正を付けたもの（DPR2 版2）で、エンジンはこれだけで校正を使う。別に作った `rules.json` を付けるには `pack --model M --rules rules.json --out M2` を使う。旧 main から変換したモデルには `pack --legacy-main` で旧 main の規則を付ける。
+`model.dpr2` は、元のモデルの重みに校正を付けたもので、エンジンはこれだけで校正を使う。線形のみのモデルはDPR2版2、PEN付きは元の版3・4・5を保ち、末尾に `MPC2` を付ける。別に作った `rules.json` を付けるには `pack --model M --rules rules.json --out M2` を使う。旧 main から変換したモデルには `pack --legacy-main` で旧 main の規則を付ける。
 
 ## 作業ディレクトリ
 

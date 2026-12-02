@@ -9,6 +9,7 @@
             | local/bench.toml で足した edax* / egaroucid* のキー（edax-4.7 など、別の版）
   MODE      levelN（両者レベル N）
             | levelD:E（Deft がレベル D、相手がレベル E）
+            | depthN（Deft 同士、全幅 eval search の固定深さ N）
             | timeS（1 局あたり持ち時間 S 秒）
             | timeS:D（相手 S 秒、Deft D 秒。実時間の差を均す用途）
   OPENINGS  対局に使う開始局面の数。各局面を先手・後手を入れ替えて 2 局ずつ対局する。
@@ -48,7 +49,7 @@ from common import fetch_xot, paths
 TOOLS = paths()
 THREADS = os.environ.get("MATCH_THREADS", "1")
 # CARGO_TARGET_DIR=target-native でビルドした CLI の GTP インターフェース。
-DEFT = [str(TOOLS["gtp"]), "gtp", "--model", os.environ.get("DEFT_MODEL", str(TOOLS["model"]))]
+DEFT = [os.environ.get("DEFT_GTP", str(TOOLS["gtp"])), "gtp", "--model", os.environ.get("DEFT_MODEL", str(TOOLS["model"]))]
 START = (0x0000000810000000, 0x0000001008000000)  # 黒番開始: d5・e4 が黒、d4・e5 が白
 FULL = (1 << 64) - 1
 OPP = None
@@ -100,7 +101,7 @@ def xot_path(value):
 
 def xot(n, path, seed=1):
     """XOT リスト（1 行 1 棋譜）から重複なしで n 局面を抽出し、手番ごとのマス番号列で返す。"""
-    lines = [l.strip() for l in open(path) if l.strip()]
+    lines = [l.strip() for l in Path(path).read_text().splitlines() if l.strip()]
     pick = random.Random(seed).sample(lines, n)
     return [[square(m[k:k + 2]) for k in range(0, len(m), 2)] for m in pick]
 
@@ -125,7 +126,7 @@ def symmetries():
 
 def xot_numbered(path):
     """XOT リストをシード 20261120 で並べ替え、対称形の重複を除いた一覧（番号 = 添字）を返す。"""
-    lines = [l.strip() for l in open(path) if l.strip()]
+    lines = [l.strip() for l in Path(path).read_text().splitlines() if l.strip()]
     random.Random(20261120).shuffle(lines)
     maps, seen, out = symmetries(), set(), []
     for line in lines:
@@ -164,10 +165,16 @@ def openings(n, plies=8, seed=1):
 class Gtp:
     """指定した CPU コアに固定して GTP エンジンプロセスを起動し、対話するラッパー。"""
 
-    def __init__(self, cmd, cpu, cwd=None, log=None):
+    def __init__(self, cmd, cpu, cwd=None, log=None, env=None):
         err = open(log, "a") if log else subprocess.DEVNULL
+        environment = os.environ.copy()
+        for key, value in (env or {}).items():
+            if value is None:
+                environment.pop(key, None)
+            else:
+                environment[key] = value
         self.proc = subprocess.Popen(["taskset", "-c", str(cpu), *cmd], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=err, text=True, cwd=cwd, bufsize=1)
+                                     stdout=subprocess.PIPE, stderr=err, text=True, cwd=cwd, bufsize=1, env=environment)
 
     def send(self, line):
         if DEBUG:
@@ -215,17 +222,21 @@ def level_of(mode, kind):
 def engine(kind, mode, cpu):
     """指定された種別・モード・CPU コアで GTP エンジンを起動し、Gtp インスタンスを返す。"""
     level = level_of(mode, kind)
+    if mode.startswith("depth") and kind not in ("deft", "deft-opp"):
+        raise ValueError("depth mode requires two Deft CLI engines")
+    fixed = ["--depth", str(int(mode[5:]))] if mode.startswith("depth") else ["--level", str(level)]
     seconds = seconds_of(mode, kind)
     if kind == "deft":
-        args = ["--level", str(level)] if not seconds else ["--game-ms", str(round(seconds * 1000))]
-        if not seconds and os.environ.get("DEFT_ENDGAME"):
+        args = fixed if not seconds else ["--game-ms", str(round(seconds * 1000))]
+        if mode.startswith("level") and os.environ.get("DEFT_ENDGAME"):
             args += ["--endgame", os.environ["DEFT_ENDGAME"]]
         # DEFT_GTP_LOG=FILE を指定すると Deft の stderr をそこへ書き出す。
         # `trace` feature 付きでビルドした CLI は各手の配分時間と消費時間を記録する。
         return Gtp([*DEFT, *args, "--tt-mib", "64", "--threads", THREADS], cpu, log=os.environ.get("DEFT_GTP_LOG"))
     if kind == "deft-opp":
-        args = ["--level", str(level)] if not seconds else ["--game-ms", str(round(seconds * 1000))]
-        return Gtp([os.environ.get("OPP_GTP", DEFT[0]), "gtp", "--model", os.environ["OPP_MODEL"], *args, "--tt-mib", "64", "--threads", THREADS], cpu)
+        args = fixed if not seconds else ["--game-ms", str(round(seconds * 1000))]
+        overrides = {key: os.environ["OPP_" + key.removeprefix("DEFT_")] or None for key in ("DEFT_FUSED_PHASES", "DEFT_FUSED_MIB") if "OPP_" + key.removeprefix("DEFT_") in os.environ}
+        return Gtp([os.environ.get("OPP_GTP", DEFT[0]), "gtp", "--model", os.environ["OPP_MODEL"], *args, "--tt-mib", "64", "--threads", THREADS], cpu, env=overrides)
     if kind.startswith("edax"):
         edax = str(TOOLS[kind])
         # EDAX_MOVE_TIME=S が設定されている場合は 1 局単位ではなく 1 手あたりの秒数を使う。
@@ -307,6 +318,9 @@ def main():
         sys.exit("time modes must run one game at a time: other games change the speed")
     if opp != "deft" and not (opp.startswith(("edax", "egaroucid")) and opp in TOOLS):
         sys.exit(f"unknown opponent {opp!r}")
+    if mode.startswith("depth"):
+        if opp != "deft" or not mode[5:].isdigit() or not 0 <= int(mode[5:]) <= 60:
+            sys.exit("depthN requires two Deft engines and depth 0..60")
     # XOT が指定されている場合は、ランダム手順の代わりに XOT リストから開始局面を抽出する。
     # XOT_FIRST があれば、番号付きの一覧の XOT_FIRST 番から n 個を使い、番号を opening 列に書く。
     if os.environ.get("XOT") and os.environ.get("XOT_FIRST"):
@@ -327,19 +341,25 @@ def main():
         out.write_text("opening\tdeft_color\tdeft_diff\tdeft_seconds\topp_seconds\tmoves\n")
     todo = [g for g in games if g not in done]
     lock = threading.Lock()
+    errors = []
 
     def worker(cpu):
-        engines = {"deft": engine("deft", mode, cpu), "opp": engine("deft-opp" if opp == "deft" else opp, mode, cpu)}
+        engines = {}
         try:
+            engines["deft"] = engine("deft", mode, cpu)
+            engines["opp"] = engine("deft-opp" if opp == "deft" else opp, mode, cpu)
             while True:
                 with lock:
-                    if not todo:
+                    if not todo or errors:
                         return
                     i, deft_black = todo.pop(0)
                 diff, ds, os_, rec = play_game(engines, deft_black, lines[i], mode)
                 with lock:
                     with open(out, "a") as w:
                         w.write(f"{i}\t{'black' if deft_black else 'white'}\t{diff}\t{ds:.3f}\t{os_:.3f}\t{rec}\n")
+        except Exception as error:
+            with lock:
+                errors.append(error)
         finally:
             for e in engines.values():
                 e.close()
@@ -355,6 +375,8 @@ def main():
     threads = [threading.Thread(target=worker, args=(cpu,)) for cpu in cpus[:workers]]
     [t.start() for t in threads]
     [t.join() for t in threads]
+    if errors:
+        raise RuntimeError(f"match worker failed: {errors[0]}") from errors[0]
     summary(out, opp, mode)
 
 

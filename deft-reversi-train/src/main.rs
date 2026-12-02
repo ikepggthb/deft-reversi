@@ -10,6 +10,7 @@ mod convert;
 mod eval;
 mod model;
 mod mpc;
+mod oriented;
 mod pen;
 mod phase;
 mod rd;
@@ -38,6 +39,8 @@ enum Command {
     Convert(convert::ConvertArgs),
     /// 全フェーズを学習してモデルファイルを書き出す。
     Train(train::TrainArgs),
+    /// 全フェーズ共有の直接埋め込みと、方向共有 PEN ヘッドを共同学習する。
+    TrainOriented(oriented::TrainArgs),
     /// 学習途中のチェックポイントからモデルファイルを書き出す。
     Export(train::ExportArgs),
     /// データセットの評価誤差（MAE）を計測してモデル同士を比較する。
@@ -52,6 +55,7 @@ fn main() {
     let result = match Cli::parse().command {
         Command::Convert(args) => convert::run(args),
         Command::Train(args) => train::run(args),
+        Command::TrainOriented(args) => oriented::run(args),
         Command::Export(args) => train::export(&args),
         Command::Eval(args) => eval::run(args),
         Command::Mpc(args) => mpc::run(args),

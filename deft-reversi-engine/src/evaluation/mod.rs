@@ -7,6 +7,7 @@
 
 #[cfg(feature = "endgame-pattern-ordering")]
 mod end_ordering;
+pub mod oriented;
 mod pattern;
 mod pen;
 use crate::Board;
@@ -131,6 +132,8 @@ pub struct PatternModel {
     phases: Arc<[PatternPhase]>,
     /// 各フェーズの補助ニューラルネットパラメータ（存在する場合）。
     pen: Option<Arc<[PenPhase]>>,
+    oriented: Option<Arc<oriented::OrientedNetwork>>,
+    fused: Arc<[Option<Arc<oriented::FusedPhase>>]>,
 }
 /// 1 フェーズ分の線形評価パラメータ（パターン重み・モビリティ重み・バイアス）です。
 #[derive(Clone)]
@@ -185,6 +188,8 @@ impl PatternModel {
         Ok(Self {
             phases: phases.into(),
             pen: None,
+            oriented: None,
+            fused: Vec::new().into(),
         })
     }
     /// 60 フェーズ分の補助ニューラルネットをモデルに付加します。
@@ -193,11 +198,82 @@ impl PatternModel {
             return Err("PEN requires 60 phases");
         }
         self.pen = Some(pen.into());
+        self.oriented = None;
+        self.fused = Vec::new().into();
         Ok(self)
+    }
+    /// 全フェーズ共有の状態埋め込みと、60 個の方向共有ヘッドを付加します。
+    pub fn with_oriented(
+        mut self,
+        network: oriented::OrientedNetwork,
+    ) -> Result<Self, &'static str> {
+        network.validate()?;
+        self.oriented = Some(Arc::new(network));
+        self.pen = None;
+        self.fused = Vec::new().into();
+        Ok(self)
+    }
+
+    /// 起動時に指定フェーズの埋め込み×第1層を融合します。重みと出力値は変えません。
+    /// 研究用の明示的なメモリ予算であり、読み込み時に自動では有効にしません。
+    #[cfg(feature = "tuning")]
+    pub fn with_fused_pen(
+        mut self,
+        phases: &[usize],
+        budget_mib: usize,
+    ) -> Result<Self, &'static str> {
+        let network = self
+            .oriented
+            .as_ref()
+            .ok_or("fusion requires an oriented PEN")?;
+        if network.architecture.directions() != 4 {
+            return Err("pooled PEN fusion is not supported");
+        }
+        let mut selected = [false; PHASE_COUNT];
+        for &p in phases {
+            if p >= PHASE_COUNT {
+                return Err("invalid fusion phase");
+            }
+            selected[p] = true;
+        }
+        let count = selected.iter().filter(|&&b| b).count();
+        if count == 0 {
+            self.fused = Vec::new().into();
+            return Ok(self);
+        }
+        let layout = network.fusion_layout();
+        let bytes = count
+            .checked_mul(layout.phase_bytes(network.architecture.block()))
+            .and_then(|n| n.checked_add(layout.index_bytes()))
+            .ok_or("fused PEN size overflow")?;
+        if bytes > budget_mib.saturating_mul(1024 * 1024) {
+            return Err("fused PEN exceeds memory budget; increase --fused-mib");
+        }
+        let tables = (0..PHASE_COUNT)
+            .map(|p| selected[p].then(|| Arc::new(network.fuse_phase(p, &layout))))
+            .collect::<Vec<_>>();
+        self.fused = tables.into();
+        Ok(self)
+    }
+
+    /// 融合表の実データ量（アロケータ・元モデルを含まないバイト数）。
+    #[cfg(feature = "tuning")]
+    pub fn fused_pen_bytes(&self) -> usize {
+        self.fused
+            .iter()
+            .flatten()
+            .map(|f| f.bytes())
+            .sum::<usize>()
+            + self
+                .fused
+                .iter()
+                .flatten()
+                .next()
+                .map_or(0, |f| f.index_bytes())
     }
     /// 補助ニューラルネットを保持しているかを返します。
     pub fn has_pen(&self) -> bool {
-        self.pen.is_some()
+        self.pen.is_some() || self.oriented.is_some()
     }
     /// 全重みが 0 のダミーモデルを返します（ルール検証や探索テスト用であり、学習済み AI ではありません）。
     pub fn zero() -> Self {
@@ -263,20 +339,46 @@ impl PatternModel {
                 opponent_moves.count_ones(),
             );
         }
+        if let Some(network) = &self.oriented {
+            let mut features = Features {
+                phase: phase_of(board),
+                patterns: [0; FEATURE_COUNT],
+                mobility: 0,
+            };
+            let mut offset = 0;
+            for (p, size) in PATTERN_TABLE_SIZES.iter().enumerate() {
+                for r in 0..4 {
+                    features.patterns[p * 4 + r] = offset + u32::from(state.current[p * 4 + r]);
+                }
+                offset += *size as u32;
+            }
+            let globals = pen::global_inputs_with_moves(
+                board,
+                moves.count_ones(),
+                opponent_moves.count_ones(),
+            );
+            raw += match self.fused.get(features.phase).and_then(Option::as_deref) {
+                Some(table) => network.evaluate_fused(&features, globals, table),
+                None => network.evaluate(&features, globals),
+            };
+        }
         (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
     }
     /// この評価重みが対応する DPR2 バージョンを返します。
-    /// 石数入力を読むネットワーク（`PEN2`）を持つ場合は 4、それ以外のネットワーク（`PEN1`）を持つ場合は 3、
+    /// 方向共有ネットワーク（`OPN1`）を持つ場合は 5、石数入力を読むネットワーク（`PEN2`）を持つ場合は 4、それ以外のネットワーク（`PEN1`）を持つ場合は 3、
     /// ネットワークを持たない場合は 1 です。[`Model::write_to`](crate::Model::write_to) で較正データを末尾に書くと
     /// バージョン 1 はバージョン 2 になります。
     pub(crate) fn version(&self) -> u32 {
+        if self.oriented.is_some() {
+            return 5;
+        }
         match &self.pen {
             Some(pen) if pen.iter().any(PenPhase::needs_pen2) => 4,
             Some(_) => 3,
             None => 1,
         }
     }
-    /// 較正データを除いた評価モデル全体を書き出します（補助ニューラルネットを持つ場合は DPR2 バージョン 4 または 3、なければバージョン 1）。
+    /// 較正データを除いた評価モデル全体を書き出します（補助ニューラルネットを持つ場合は DPR2 バージョン 5・4・3、なければバージョン 1）。
     /// 較正データも含めた書き出しは [`Model::write_to`](crate::Model::write_to) を使用してください（レイアウトは `model.rs` 参照）。
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
         let version = self.version();
@@ -327,8 +429,11 @@ impl PatternModel {
         }
         Ok(())
     }
-    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`）と 60 フェーズ分のネットワークを書き出します（`pen.rs` 参照）。
+    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`、5 では `OPN1`）とネットワークのネットワークを書き出します（`pen.rs` 参照）。
     pub(crate) fn write_pen(&self, mut out: impl Write) -> io::Result<()> {
+        if let Some(network) = &self.oriented {
+            return network.write(&mut out);
+        }
         let (tag, inputs) = if self.version() == 4 {
             (b"PEN2", PEN_INPUTS)
         } else {
@@ -340,8 +445,12 @@ impl PatternModel {
         }
         Ok(())
     }
-    /// タグに続く 60 フェーズ分のネットワークを読み込みます（DPR2 バージョン 3 では `PEN1`、バージョン 4 では `PEN2`）。
+    /// タグに続く 60 フェーズ分のネットワークを読み込みます（DPR2 バージョン 3 では `PEN1`、4 では `PEN2`、5 では共有表と `OPN1`）。
     pub(crate) fn read_pen(mut self, mut input: impl Read, version: u32) -> io::Result<Self> {
+        if version == 5 {
+            self.oriented = Some(Arc::new(oriented::OrientedNetwork::read(&mut input)?));
+            return Ok(self);
+        }
         let (expected, inputs) = if version == 4 {
             (b"PEN2", PEN_INPUTS)
         } else {

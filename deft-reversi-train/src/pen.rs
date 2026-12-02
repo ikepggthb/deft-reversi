@@ -71,19 +71,19 @@ const HIDDEN_MAX: f32 = 127.0 / 64.0;
 const GLOBAL_INPUT: usize = PATTERN_COUNT * PEN_DIM;
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Adam {
+pub(crate) struct Adam {
     m: Vec<f32>,
     v: Vec<f32>,
 }
 
 impl Adam {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self {
             m: vec![0.0; n],
             v: vec![0.0; n],
         }
     }
-    fn step(&mut self, params: &mut [f32], grads: &[f32], lr: f32, t: u64) {
+    pub(crate) fn step(&mut self, params: &mut [f32], grads: &[f32], lr: f32, t: u64) {
         const B1: f32 = 0.9;
         const B2: f32 = 0.999;
         let c1 = 1.0 - B1.powi(t.min(1 << 20) as i32);

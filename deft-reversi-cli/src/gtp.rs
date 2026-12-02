@@ -76,8 +76,11 @@ pub struct GtpArgs {
     #[command(flatten)]
     engine: EngineArgs,
     /// 固定エンジンレベル（1〜60）。`--game-ms` とは排他。
-    #[arg(long, required_unless_present = "game_ms", conflicts_with = "game_ms", value_parser = clap::value_parser!(u8).range(1..=60))]
+    #[arg(long, required_unless_present_any = ["game_ms", "depth"], conflicts_with_all = ["game_ms", "depth"], value_parser = clap::value_parser!(u8).range(1..=60))]
     level: Option<u8>,
+    /// 固定 eval search 深さ（全幅、0〜60）。モデル間の固定深さ対局用。
+    #[arg(long, conflicts_with_all = ["game_ms", "level"], value_parser = clap::value_parser!(u8).range(0..=60))]
+    depth: Option<u8>,
     /// 1 人あたりの総持ち時間（ミリ秒）。
     #[arg(long)]
     game_ms: Option<u64>,
@@ -100,9 +103,16 @@ fn level_goal(level: u8, stages: &[crate::settings::EndgameStage]) -> Goal {
 
 /// 標準入力から GTP コマンドを 1 行ずつ読み取り、応答（`=id ...` / `?id ...`）を標準出力へ返す。
 pub fn run(args: GtpArgs) -> Result<()> {
-    let mut mode = match args.level {
-        Some(level) => Mode::Level(level_goal(level, &args.endgame)),
-        None => Mode::Time {
+    let mut mode = match (args.level, args.depth) {
+        (Some(level), _) => Mode::Level(level_goal(level, &args.endgame)),
+        (_, Some(depth)) => {
+            let mut plan = crate::settings::plan(Goal::Depth(depth));
+            for stage in &args.endgame {
+                plan = plan.endgame(stage.selectivity, stage.empties);
+            }
+            Mode::Level(Goal::Plan(plan))
+        }
+        _ => Mode::Time {
             remaining: [Duration::from_millis(args.game_ms.unwrap()); 2],
         },
     };
