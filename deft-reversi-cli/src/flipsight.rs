@@ -59,6 +59,9 @@ pub struct FlipsightArgs {
     /// 相手の手番中もバックグラウンドで先読み探索を行う。
     #[arg(long)]
     ponder: bool,
+    /// 探索レベルの上限（1〜60。既定は 60 で持ち時間内の全力探索）。
+    #[arg(short, long, default_value_t = 60, value_parser = clap::value_parser!(u8).range(1..=60))]
+    level: u8,
     /// 最終手より前の 1 手番あたりに通信遅延として差し引く予約時間（ミリ秒）。
     #[arg(long, default_value_t = DEFAULT_COMMUNICATION_PER_TURN_MS)]
     comm_ms: u64,
@@ -165,11 +168,13 @@ struct ReadyEngine {
     worker: EngineWorker,
     book: Option<BookPlayer>,
     ponder: Option<PonderState>,
+    max_level: u8,
 }
 
 impl ReadyEngine {
     /// モデルファイルと指定された Book を読み込む。
     fn load(args: FlipsightArgs) -> Result<Self> {
+        let max_level = args.level;
         let engine = args.engine.engine()?;
         let book = args
             .book
@@ -180,6 +185,7 @@ impl ReadyEngine {
             worker: EngineWorker::new(engine),
             book,
             ponder: None,
+            max_level,
         })
     }
 
@@ -188,7 +194,7 @@ impl ReadyEngine {
         if position.is_terminal() {
             return;
         }
-        let request = SearchRequest::timed_levels(60, PONDER_LIMIT).skip_pv_recovery();
+        let request = SearchRequest::timed_levels(self.max_level, PONDER_LIMIT).skip_pv_recovery();
         if let Ok(handle) = self.worker.start(position, request) {
             self.ponder = Some(PonderState { position, handle });
         }
@@ -437,7 +443,12 @@ fn choose(
     }
     let remaining =
         Duration::from_millis(turn.remaining_ms).saturating_sub(received.elapsed() + REPLY_MARGIN);
-    let mut budget = search_budget(position.empty_count(), remaining, time_left(), comm_per_turn);
+    let mut budget = search_budget(
+        position.empty_count(),
+        remaining,
+        time_left(),
+        comm_per_turn,
+    );
     if let Some(outcome) = ponder_outcome
         && outcome.hit
     {
@@ -446,10 +457,11 @@ fn choose(
     // 先読みが直前に走っていた場合は置換表の世代を引き継ぎ、ウォームスタートも有効化する。
     let reuse_pv = ponder_outcome.is_some();
     let keep_generation = ponder_outcome.is_some();
+    let max_level = engine.max_level;
     let result = engine.worker.with(|eng| {
         if budget.hard.is_zero() {
             if reuse_pv {
-                let cached = SearchRequest::timed_levels(60, Duration::ZERO)
+                let cached = SearchRequest::timed_levels(max_level, Duration::ZERO)
                     .skip_pv_recovery()
                     .reuse_pv()
                     .keep_generation();
@@ -460,7 +472,7 @@ fn choose(
             }
             game_clock::reflex(eng, position)
         } else {
-            budget.search_with_options(eng, position, reuse_pv, keep_generation, |_| {})
+            budget.search_with_options(eng, position, reuse_pv, keep_generation, max_level, |_| {})
         }
     })?;
     match (result.stop_reason, result.best_move) {
@@ -538,6 +550,7 @@ mod tests {
             worker: EngineWorker::new(engine),
             book: None,
             ponder: None,
+            max_level: 60,
         };
         let pos = Position::initial()
             .play(Action::Place(Square::new(19).unwrap()))
@@ -596,6 +609,7 @@ mod tests {
             worker: EngineWorker::new(engine),
             book: None,
             ponder: None,
+            max_level: 60,
         }))
         .unwrap();
         search_engine.on_model_ready().unwrap();
@@ -604,5 +618,31 @@ mod tests {
         };
         assert!(ready.ponder.is_some());
         let _ = search_engine.stop_ponder(None).unwrap();
+    }
+
+    #[test]
+    fn budget_search_respects_max_level() {
+        let model = Model::from_pattern(PatternModel::zero())
+            .with_calibration(
+                deft_reversi_engine::legacy_main_rules(),
+                deft_reversi_engine::ProbCutSigmas::default(),
+            )
+            .unwrap();
+        let mut engine = Engine::new(model, EngineOptions::default().threads(1).tt_mib(1)).unwrap();
+        let pos = Position::initial();
+        let budget = Budget::new(
+            pos.empty_count(),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        );
+        let res = budget
+            .search_with_options(&mut engine, pos, false, false, 4, |_| {})
+            .unwrap();
+        match res.kind {
+            Some(deft_reversi_engine::ResultKind::Depth { depth, .. }) => {
+                assert!(depth <= 4, "expected depth <= 4, got {depth}");
+            }
+            other => panic!("expected bounded depth result, got {other:?}"),
+        }
     }
 }

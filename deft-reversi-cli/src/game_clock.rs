@@ -66,19 +66,20 @@ impl Budget {
         reuse_pv: bool,
         report: impl FnMut(&Progress),
     ) -> Result<SearchResult, EngineError> {
-        self.search_with_options(engine, pos, reuse_pv, false, report)
+        self.search_with_options(engine, pos, reuse_pv, false, 60, report)
     }
 
-    /// `reuse_pv` と `keep_generation` を指定して反復深化探索を実行する。
+    /// `reuse_pv`・`keep_generation`・最大探索レベル `max_level` を指定して反復深化探索を実行する。
     pub fn search_with_options(
         self,
         engine: &mut Engine,
         pos: Position,
         reuse_pv: bool,
         keep_generation: bool,
+        max_level: u8,
         mut report: impl FnMut(&Progress),
     ) -> Result<SearchResult, EngineError> {
-        let mut request = SearchRequest::timed_levels(60, self.hard).skip_pv_recovery();
+        let mut request = SearchRequest::timed_levels(max_level, self.hard).skip_pv_recovery();
         if reuse_pv {
             request = request.reuse_pv();
         }
