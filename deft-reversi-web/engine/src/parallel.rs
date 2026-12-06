@@ -8,12 +8,13 @@
 //! 元の子の完了を待てなくなるデッドロックやスレッド枯渇が起きる恐れがあります。
 //! そのため、このプールでは子の完了を待つ親スレッド（[`Helper`]）が「自分の配下にある子孫のジョブ」だけを
 //! 直接引き受けて手伝う仕組みにして、デッドロックを防いでいます。
+#[cfg(test)]
+use std::thread;
 use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
     time::Duration,
 };
 /// ジョブの投入先種別です。
@@ -61,7 +62,7 @@ pub(crate) struct Pool {
 /// 探索用ワーカースレッド群のライフサイクルを管理し、Drop 時に全スレッドを終了して join します。
 pub(crate) struct Workers {
     pub pool: Arc<Pool>,
-    threads: Vec<JoinHandle<()>>,
+    threads: Vec<crate::thread::JoinHandle>,
 }
 impl Workers {
     /// 指定数 `count` のワーカースレッド（各 8 MiB スタック）を起動し、プールを生成します。
@@ -82,10 +83,8 @@ impl Workers {
                 busy: AtomicBool::new(false),
             });
             let worker = mailbox.clone();
-            let handle = thread::Builder::new()
-                .name(format!("deft-search-{index}"))
-                .stack_size(8 * 1024 * 1024)
-                .spawn(move || {
+            let handle =
+                crate::thread::spawn(format!("deft-search-{index}"), 8 * 1024 * 1024, move || {
                     loop {
                         let mut state = lock(&worker.state);
                         while state.job.is_none() && !state.shutdown {
@@ -117,7 +116,7 @@ impl Drop for Workers {
             mailbox.ready.notify_all();
         }
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            thread.join();
         }
     }
 }

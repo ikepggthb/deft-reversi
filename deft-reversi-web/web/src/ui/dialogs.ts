@@ -12,7 +12,7 @@ import { levelChart } from './level-chart';
 import { moveNumber } from './panels';
 import type { App } from './root';
 import { APP_VERSION, MODEL_NAME } from '../config';
-import { TT_SIZES_MIB, type SideForm } from './settings';
+import { LOGICAL_CPUS, TT_SIZES_MIB, type SideForm } from './settings';
 import { deleteGame, listGames, loadGame, type GameSummary } from './storage';
 import { caption, dialogBox, disc, formRow, heading, link, plainButton, primary, segmented, stepper, toggle } from './widgets';
 
@@ -169,6 +169,16 @@ function renderSettings(app: App): HTMLElement {
     app.update((x) => (x.analysis = { ...x.analysis, level: Math.max(1, Math.min(60, x.analysis.level + d)) }));
     app.run({ type: 'setAnalysisSettings', settings: app.settings.analysis });
   };
+  /** 置換表の大きさとスレッド数を変え、エンジンを組み直す。 */
+  const setResources = (ttMib: number, threads: number) => {
+    if (ttMib === app.settings.ttMib && threads === app.settings.threads) return;
+    app.update((x) => {
+      x.ttMib = ttMib;
+      x.threads = threads;
+    });
+    app.run({ type: 'setResources', ttMib, threads });
+  };
+  const threaded = info?.threaded ?? false;
   const bumpThreshold = (d: number) => {
     app.update((x) => (x.analysis = { ...x.analysis, lossThreshold: Math.max(1, Math.min(64, x.analysis.lossThreshold + d)) }));
     app.run({ type: 'setAnalysisSettings', settings: app.settings.analysis });
@@ -211,7 +221,7 @@ function renderSettings(app: App): HTMLElement {
     group(
       t.analysis,
       formRow(label, t.analysisLevel, div({ class: 'row-controls' }, stepper(`Lv ${level}`, () => bumpLevel(-1), () => bumpLevel(1)), link('−5', () => bumpLevel(-5)), link('+5', () => bumpLevel(5)))),
-      div({ style: { 'padding-left': label + 12 } }, levelChart(app.levels?.[level - 1], 420)),
+      div({ class: 'form-indent', style: { '--indent': `${label + 12}px` } }, levelChart(app.levels?.[level - 1], 420)),
       formRow(label, t.lossThreshold, stepper(String(st.analysis.lossThreshold), () => bumpThreshold(-1), () => bumpThreshold(1)), t.discsOrMore),
     ),
     group(
@@ -241,7 +251,18 @@ function renderSettings(app: App): HTMLElement {
     ),
     group(
       t.engineGroup,
-      formRow(label, t.threads, div({ class: 'secondary' }, '1'), t.singleThread),
+      threaded
+        ? formRow(
+            label,
+            t.threads,
+            stepper(
+              String(st.threads),
+              () => setResources(st.ttMib, Math.max(1, st.threads - 1)),
+              () => setResources(st.ttMib, Math.min(LOGICAL_CPUS, st.threads + 1)),
+            ),
+            t.logicalCpus(LOGICAL_CPUS),
+          )
+        : [formRow(label, t.threads, div({ class: 'secondary' }, '1')), caption(t.singleThread)],
       formRow(
         label,
         t.hashTable,
@@ -249,12 +270,9 @@ function renderSettings(app: App): HTMLElement {
           TT_SIZES_MIB.map((mib) => ({
             label: mib >= 1024 ? `${mib / 1024} GiB` : `${mib} MiB`,
             on: st.ttMib === mib,
-            onClick: () => {
-              if (app.settings.ttMib === mib) return;
-              app.update((x) => (x.ttMib = mib));
-              app.run({ type: 'setTtMib', ttMib: mib });
-            },
+            onClick: () => setResources(mib, st.threads),
           })),
+          { class: 'segmented-grid' },
         ),
       ),
       !app.engine.canInterrupt ? caption(t.interruptOff) : null,

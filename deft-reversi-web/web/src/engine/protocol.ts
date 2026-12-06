@@ -59,6 +59,10 @@ export interface EngineInfo {
   modelBytes: number;
   calibrated: boolean;
   ttMib: number;
+  /** 探索スレッド数。 */
+  threads: number;
+  /** マルチスレッド版の wasm で動いているか（スレッド数を変えられるか）。 */
+  threaded: boolean;
 }
 
 /** 読み込みの段階。download の間は loaded と total（不明なら null）で進み具合を知らせる。 */
@@ -69,15 +73,15 @@ export type LoadPhase =
   | { phase: 'build' };
 
 export type ToWorker =
-  | { type: 'init'; modelUrl: string; ttMib: number; stopFlag: SharedArrayBuffer | null }
+  | { type: 'init'; modelUrl: string; ttMib: number; threads: number; stopFlag: SharedArrayBuffer | null }
   | { type: 'search'; id: number; black: bigint; white: bigint; blackToMove: boolean; spec: SearchSpec }
   | { type: 'clear' }
-  | { type: 'setTt'; ttMib: number };
+  | { type: 'configure'; ttMib: number; threads: number };
 
 export type FromWorker =
   | { type: 'phase'; load: LoadPhase }
   | { type: 'ready'; info: EngineInfo; levels: LevelPhase[][]; initMs: number }
   | { type: 'progress'; id: number; report: Report }
   | { type: 'result'; id: number; report: Report }
-  | { type: 'tt'; ttMib: number; error: string | null }
+  | { type: 'configured'; info: EngineInfo; error: string | null }
   | { type: 'error'; id: number | null; message: string };

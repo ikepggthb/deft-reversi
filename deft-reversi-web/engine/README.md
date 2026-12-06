@@ -12,6 +12,7 @@ Web版が使うエンジン。[deft-reversi-engine](../../deft-reversi-engine/) 
 - パッケージ名を `deft_reversi_web_engine` に変えた（ソース中のクレート名も置き換えた）。
 - `src/clock.rs` を追加した。探索の時刻を、`wasm32-unknown-unknown` では `web-time`（`performance.now()`）、それ以外では `std::time::Instant` から取る。`src/search.rs` はここから `Instant` を読み込む。ブラウザでは `std::time::Instant::now()` がパニックするため。
 - `src/interrupt.rs` を追加した。探索の外から中断を求めるフック（`set_hook`）で、`search/session.rs` の `Control::check` が停止フラグと合わせて見る。ブラウザではWorkerがメッセージを受け取れないので、`SharedArrayBuffer` を読む関数をここに渡す。
+- `src/thread.rs` を追加した。探索スレッドの起動で、`src/parallel.rs` の `Workers` は `std::thread` の代わりにこれを使う。共有メモリ（`atomics`）を有効にしたwasm32では `std::thread::spawn` が使えないので、起動するクロージャのアドレスをバインディングが登録したフック（`set_spawn_hook`）に渡し、バインディングが立ち上げたWeb Workerの中で `run` が実行する。それ以外のビルドでは `std::thread` をそのまま使う。
 - `build.rs` はワークスペースの直下にあることを前提にしているので、ここではGitのリビジョンが `unknown` になる。
 
 ## wasm向けの最適化

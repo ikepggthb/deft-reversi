@@ -34,6 +34,8 @@ const TOOLBAR_HEIGHT = 36;
 /** 盤以外に縦に使う高さ（ツールバー、上下の余白、座標、ナビゲーション）。 */
 const BOARD_CHROME = TOOLBAR_HEIGHT + 32 + 18 + 56;
 const MIN_CELL = 28;
+/** 狭い画面で、盤のほかに縦に要る分（ツールバー、上下の余白、座標）。 */
+const NARROW_BOARD_CHROME = TOOLBAR_HEIGHT + 2 * 12 + 18;
 /** これより狭い画面では、左右の列を盤の下に並べる。 */
 const NARROW = 860;
 
@@ -85,7 +87,7 @@ export class App {
     this.applyTheme();
     this.media.addEventListener('change', () => this.applyTheme());
     this.controller.apply({ type: 'setAnalysisSettings', settings: this.settings.analysis });
-    this.engine = new EngineService(modelUrl, this.settings.ttMib, (event) => this.onEngine(event));
+    this.engine = new EngineService(modelUrl, this.settings.ttMib, this.settings.threads, (event) => this.onEngine(event));
     this.restore();
     document.addEventListener('keydown', (event) => this.onKey(event));
     document.addEventListener('paste', (event) => this.onPaste(event));
@@ -141,10 +143,10 @@ export class App {
         this.load = null;
         this.engineInfo = event.info;
         this.levels = event.levels;
-        console.info(`[startup] engine ready (TT ${event.info.ttMib} MiB) in ${Math.round(event.initMs)} ms`);
+        console.info(`[startup] engine ready (TT ${event.info.ttMib} MiB, ${event.info.threads} threads) in ${Math.round(event.initMs)} ms`);
         break;
       case 'reconfigured':
-        if (this.engineInfo) this.engineInfo = { ...this.engineInfo, ttMib: event.ttMib };
+        this.engineInfo = event.info;
         break;
       case 'loadFailed':
         this.loadError = event.error;
@@ -175,7 +177,7 @@ export class App {
           this.engine.clearTt();
           break;
         case 'reconfigure':
-          this.engine.reconfigure(effect.ttMib);
+          this.engine.reconfigure(effect.ttMib, effect.threads);
           break;
         case 'sound': {
           if (this.settings.sound && this.settings.volume > 0) play(effect.sound, this.settings.volume / 100);
@@ -497,7 +499,8 @@ export class App {
     const narrow = this.narrow();
     const width = narrow ? window.innerWidth - 24 - 18 : window.innerWidth - LEFT_WIDTH - RIGHT_WIDTH - 2 * GAP - 40 - 18;
     const graphSpace = graph === null ? 0 : graph + GRAPH_CHROME + GRAPH_GRIP;
-    const height = narrow ? Number.POSITIVE_INFINITY : window.innerHeight - BOARD_CHROME - graphSpace;
+    // 狭い画面は縦にスクロールできるので、盤が画面の高さに収まることだけを求める（横向きのスマホ）。
+    const height = narrow ? window.innerHeight - NARROW_BOARD_CHROME : window.innerHeight - BOARD_CHROME - graphSpace;
     const side = Math.min(width, height, narrow ? 560 : Number.POSITIVE_INFINITY) - 7 - 4;
     return Math.max(MIN_CELL, Math.floor(side / 8));
   }

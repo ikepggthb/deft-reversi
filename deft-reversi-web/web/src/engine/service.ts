@@ -21,7 +21,7 @@ export type EngineEvent =
   | { type: 'loading'; load: LoadPhase }
   | { type: 'ready'; info: EngineInfo; levels: LevelPhase[][]; initMs: number }
   | { type: 'loadFailed'; error: string }
-  | { type: 'reconfigured'; ttMib: number }
+  | { type: 'reconfigured'; info: EngineInfo }
   | { type: 'reconfigureFailed'; error: string }
   | { type: 'progress'; id: number; report: Report }
   | { type: 'finished'; id: number; report: Report }
@@ -46,13 +46,16 @@ export class EngineService {
   private deferred: ToWorker[] = [];
   private readonly flag: Int32Array | null;
   private ttMib: number;
+  private threads: number;
 
   constructor(
     private readonly modelUrl: string,
     ttMib: number,
+    threads: number,
     private readonly emit: (event: EngineEvent) => void,
   ) {
     this.ttMib = ttMib;
+    this.threads = threads;
     this.flag = globalThis.crossOriginIsolated && typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
     this.spawn();
   }
@@ -75,7 +78,13 @@ export class EngineService {
     };
     this.worker = worker;
     if (this.flag) Atomics.store(this.flag, 0, 0);
-    worker.postMessage({ type: 'init', modelUrl: this.modelUrl, ttMib: this.ttMib, stopFlag: this.flag ? (this.flag.buffer as SharedArrayBuffer) : null } satisfies ToWorker);
+    worker.postMessage({
+      type: 'init',
+      modelUrl: this.modelUrl,
+      ttMib: this.ttMib,
+      threads: this.threads,
+      stopFlag: this.flag ? (this.flag.buffer as SharedArrayBuffer) : null,
+    } satisfies ToWorker);
   }
 
   private post(message: ToWorker): void {
@@ -90,6 +99,7 @@ export class EngineService {
       case 'ready':
         this.ready = true;
         this.ttMib = data.info.ttMib;
+        this.threads = data.info.threads;
         if (!this.loadedOnce) {
           this.loadedOnce = true;
           this.emit({ type: 'ready', info: data.info, levels: data.levels, initMs: data.initMs });
@@ -110,9 +120,11 @@ export class EngineService {
         }
         this.flush();
         break;
-      case 'tt':
-        this.ttMib = data.ttMib;
-        this.emit(data.error ? { type: 'reconfigureFailed', error: data.error } : { type: 'reconfigured', ttMib: data.ttMib });
+      case 'configured':
+        this.ttMib = data.info.ttMib;
+        this.threads = data.info.threads;
+        this.emit({ type: 'reconfigured', info: data.info });
+        if (data.error) this.emit({ type: 'reconfigureFailed', error: data.error });
         break;
       case 'error':
         if (data.id === null) {
@@ -208,9 +220,9 @@ export class EngineService {
     this.send({ type: 'clear' });
   }
 
-  reconfigure(ttMib: number): void {
+  reconfigure(ttMib: number, threads: number): void {
     this.cancel();
-    this.send({ type: 'setTt', ttMib });
+    this.send({ type: 'configure', ttMib, threads });
   }
 
   private send(message: ToWorker): void {

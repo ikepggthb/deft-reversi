@@ -1,18 +1,20 @@
 //! Web 版から Deft Reversi エンジンを呼び出すための WebAssembly バインディングです。
 //! エンジンは本体の `deft-reversi-engine` ではなく、Web 版で持つコピー（`engine/`）を使います。
 //!
-//! ブラウザではスレッドを使わず、探索は Web Worker の中で 1 スレッドで実行します。
+//! 探索は Web Worker の中で実行します。共有メモリ（`atomics`）を有効にしたビルドでは、探索スレッドを
+//! それぞれ別の Web Worker で動かします（起動は JavaScript 側が [`set_thread_spawner`] で引き受けます）。
 //! 盤面は黒石・白石のビットボード（A1 が最下位ビット、H8 が最上位ビット）で受け取り、
 //! 評価値は手番側から見た石差で返します。
 use deft_reversi_web_engine::{
     Action, Color, Engine, EngineOptions, Goal, Model, MoveScore, Position, Progress, ResultKind,
     SEARCH_SEMANTICS_REVISION, SearchRequest, SearchResult, Selectivity, StopReason, interrupt,
-    level_reading,
+    level_reading, thread,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     io::Read,
+    sync::atomic::{AtomicI32, Ordering},
     time::Duration,
 };
 use wasm_bindgen::prelude::*;
@@ -208,13 +210,17 @@ fn js_error(error: impl std::fmt::Display) -> JsError {
 
 thread_local! {
     /// メインスレッドと共有する停止要求の旗（SharedArrayBuffer 上の Int32Array）です。
+    /// JavaScript の値はスレッドをまたげないので、探索スレッドごとに [`set_stop_flag`] で登録します。
     static STOP_FLAG: RefCell<Option<js_sys::Int32Array>> = const { RefCell::new(None) };
-    /// 実行中の探索の番号です。
-    static CURRENT_SEARCH: Cell<i32> = const { Cell::new(0) };
+    /// スレッドを起動する JavaScript の関数です。エンジンを持つスレッドだけが登録します。
+    static SPAWNER: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
 }
 
+/// 実行中の探索の番号です。どの探索スレッドからも読みます。
+static CURRENT_SEARCH: AtomicI32 = AtomicI32::new(0);
+
 fn stop_requested() -> bool {
-    let current = CURRENT_SEARCH.with(Cell::get);
+    let current = CURRENT_SEARCH.load(Ordering::Relaxed);
     STOP_FLAG.with(|flag| {
         flag.borrow()
             .as_ref()
@@ -229,6 +235,39 @@ pub fn set_stop_flag(flag: Option<js_sys::Int32Array>) {
     let registered = flag.is_some();
     STOP_FLAG.with(|slot| *slot.borrow_mut() = flag);
     interrupt::set_hook(registered.then_some(stop_requested as fn() -> bool));
+}
+
+/// このビルドで探索スレッドを増やせるか（共有メモリを使うビルドか）を返します。
+#[wasm_bindgen(js_name = threadsSupported)]
+pub fn threads_supported() -> bool {
+    cfg!(target_feature = "atomics")
+}
+
+fn spawn_thread(start: usize) -> bool {
+    SPAWNER.with(|spawner| {
+        spawner.borrow().as_ref().is_some_and(|spawner| {
+            spawner
+                .call1(&JsValue::NULL, &JsValue::from_f64(start as f64))
+                .is_ok_and(|ok| ok.as_bool() == Some(true))
+        })
+    })
+}
+
+/// 探索スレッドを起動する関数を登録します。関数は起動の番号（数値）を受け取り、同じモジュールと同じメモリで
+/// Web Worker を立ち上げてその中で [`thread_entry`] に番号を渡し、起動できたかを返します。`undefined` で解除します。
+#[wasm_bindgen(js_name = setThreadSpawner)]
+pub fn set_thread_spawner(spawner: Option<js_sys::Function>) {
+    let registered = spawner.is_some();
+    SPAWNER.with(|slot| *slot.borrow_mut() = spawner);
+    thread::set_spawn_hook(registered.then_some(spawn_thread as fn(usize) -> bool));
+}
+
+/// 探索スレッドの本体です。スレッド用の Web Worker が、起動の番号を受け取って呼びます。
+/// スレッドが終わる（エンジンがスレッドを減らすか破棄される）まで戻りません。
+#[wasm_bindgen(js_name = threadEntry)]
+pub fn thread_entry(start: f64) {
+    // SAFETY: 番号は `spawn_thread` が JavaScript に渡したもので、Worker は 1 つの番号で 1 回だけ呼びます。
+    unsafe { thread::run(start as usize) }
 }
 
 #[derive(Serialize)]
@@ -275,6 +314,7 @@ struct EngineInfo {
     model_bytes: f64,
     calibrated: bool,
     tt_mib: usize,
+    threads: usize,
 }
 
 /// ブラウザで使う探索エンジンです。
@@ -286,15 +326,17 @@ pub struct WebEngine {
 
 #[wasm_bindgen]
 impl WebEngine {
-    /// `.dpr2` モデル（gzip で圧縮したものでもよい）と置換表サイズ（MiB）からエンジンを作ります。
+    /// `.dpr2` モデル（gzip で圧縮したものでもよい）、置換表サイズ（MiB）、探索スレッド数からエンジンを作ります。
     ///
     /// `on_phase` は、展開を終えてモデルを読み始めるときに `"build"` を引数に呼ばれます。
     /// モデルを二重に持たないよう、最小の置換表でエンジンを作ってから広げます。
     /// 置換表を確保できなければ、半分ずつ減らして確保できる大きさで動かします。
+    /// スレッドを起動できなければ 1 スレッドで動かします。
     #[wasm_bindgen(constructor)]
     pub fn new(
         model: Vec<u8>,
         tt_mib: usize,
+        threads: usize,
         on_phase: &js_sys::Function,
     ) -> Result<WebEngine, JsError> {
         let model = inflate(model)?;
@@ -304,13 +346,19 @@ impl WebEngine {
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
         let parsed = Model::from_bytes(&model).map_err(js_error)?;
         let calibrated = parsed.has_calibration();
-        let options = |tt_mib| EngineOptions::default().threads(1).tt_mib(tt_mib);
-        let mut engine = Engine::new(parsed, options(MIN_TT_MIB)).map_err(js_error)?;
+        let options = |threads, tt_mib| EngineOptions::default().threads(threads).tt_mib(tt_mib);
+        let mut engine = Engine::new(parsed, options(1, MIN_TT_MIB)).map_err(js_error)?;
         let mut size = tt_mib.max(MIN_TT_MIB);
-        while size > MIN_TT_MIB && engine.set_resources(options(size)).is_err() {
+        while size > MIN_TT_MIB && engine.set_resources(options(1, size)).is_err() {
             size /= 2;
         }
         let size = engine.options().tt_mib;
+        let threads = clamp_threads(threads);
+        if threads > 1 && engine.set_resources(options(threads, size)).is_err() {
+            // スレッドを起動できなければ 1 スレッドで動かします。
+            let _ = engine.set_resources(options(1, size));
+        }
+        let threads = engine.options().threads;
         Ok(Self {
             engine,
             info: EngineInfo {
@@ -321,6 +369,7 @@ impl WebEngine {
                 model_bytes: model.len() as f64,
                 calibrated,
                 tt_mib: size,
+                threads,
             },
         })
     }
@@ -330,15 +379,18 @@ impl WebEngine {
         to_js(&self.info).map_err(js_error)
     }
 
-    /// 置換表の大きさ（MiB）を変えます。確保できなければ元の大きさのままにします。
-    #[wasm_bindgen(js_name = setTtMib)]
-    pub fn set_tt_mib(&mut self, tt_mib: usize) -> Result<usize, JsError> {
+    /// 置換表の大きさ（MiB）と探索スレッド数を変えます。
+    ///
+    /// 失敗したときもエンジンは使えます（置換表は元の大きさ、スレッドは 1 本になることがある）。
+    /// 今の大きさとスレッド数は [`WebEngine::info`] で分かります。
+    pub fn configure(&mut self, tt_mib: usize, threads: usize) -> Result<(), JsError> {
         let options = EngineOptions::default()
-            .threads(1)
+            .threads(clamp_threads(threads))
             .tt_mib(tt_mib.max(MIN_TT_MIB));
-        self.engine.set_resources(options).map_err(js_error)?;
+        let result = self.engine.set_resources(options);
         self.info.tt_mib = self.engine.options().tt_mib;
-        Ok(self.info.tt_mib)
+        self.info.threads = self.engine.options().threads;
+        result.map_err(js_error)
     }
 
     /// 局面を探索して結果を返します。
@@ -364,7 +416,7 @@ impl WebEngine {
         };
         let position = Position::from_colors(black, white, side)
             .ok_or_else(|| JsError::new("black and white discs overlap"))?;
-        CURRENT_SEARCH.with(|current| current.set(id));
+        CURRENT_SEARCH.store(id, Ordering::Relaxed);
         let result = self
             .engine
             .search_with(position, &request, |progress| {
@@ -380,6 +432,15 @@ impl WebEngine {
     /// 置換表を空にします（新しい対局を始めるときに使います）。
     pub fn clear(&mut self) -> Result<(), JsError> {
         self.engine.clear_tt().map_err(js_error)
+    }
+}
+
+/// スレッド数を、このビルドで使える範囲（共有メモリがなければ 1、あれば 1..=64）に収めます。
+fn clamp_threads(threads: usize) -> usize {
+    if threads_supported() {
+        threads.clamp(1, 64)
+    } else {
+        1
     }
 }
 

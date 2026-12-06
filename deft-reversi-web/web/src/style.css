@@ -194,6 +194,21 @@ textarea:focus-visible {
   background: var(--hover);
 }
 
+/* 項目の多い選択は、狭い画面では3列に折り返す。 */
+@media (max-width: 560px) {
+  .segmented.segmented-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 1px;
+    background: var(--border);
+  }
+
+  .segmented.segmented-grid > button {
+    border-left: 0;
+    background: var(--surface);
+  }
+}
+
 .segmented > button.on {
   background: var(--selected);
   color: var(--accent);
@@ -291,8 +306,22 @@ textarea:focus-visible {
   gap: 16px;
 }
 
-.workspace.narrow .center {
+/* 縦に並べた列は縮めず、はみ出す分は .main をスクロールさせる。 */
+.workspace.narrow .main > * {
   flex: none;
+}
+
+/* 狭い画面では、ツールバーを折り返して全部の項目を見せる。 */
+.workspace.narrow .toolbar {
+  height: auto;
+  min-height: 36px;
+  flex-wrap: wrap;
+  row-gap: 0;
+  padding: 2px 8px;
+}
+
+.workspace.narrow .toolbar .link {
+  padding: 8px 7px;
 }
 
 .workspace.narrow .record-panel,
@@ -890,6 +919,7 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  max-width: 100%;
 }
 
 /* 新規対局 */
@@ -999,6 +1029,16 @@ textarea:focus-visible {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.form-indent {
+  padding-left: var(--indent);
+}
+
+@media (max-width: 560px) {
+  .form-indent {
+    padding-left: 0;
+  }
 }
 
 .level-chart {

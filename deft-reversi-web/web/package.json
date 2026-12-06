@@ -4,7 +4,7 @@
   "version": "2.0.0-alpha.1",
   "type": "module",
   "scripts": {
-    "wasm": "wasm-pack build .. --release --target web --out-dir web/src/wasm --out-name deft_engine --no-pack",
+    "wasm": "sh scripts/wasm.sh",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",

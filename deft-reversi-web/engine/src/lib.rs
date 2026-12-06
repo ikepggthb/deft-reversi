@@ -45,6 +45,7 @@ mod position;
 mod search;
 #[cfg(test)]
 mod test_util;
+pub mod thread;
 mod transposition;
 mod types;
 mod worker;

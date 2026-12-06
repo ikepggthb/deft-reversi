@@ -11,6 +11,11 @@ export type Animation = 'normal' | 'short' | 'off';
 export const TT_SIZES_MIB = [16, 32, 64, 128, 256, 512] as const;
 export const DEFAULT_TT_MIB = 64;
 
+/** 論理 CPU の数。探索スレッド数はこれを上限にする（エンジンの上限は 64）。 */
+export const LOGICAL_CPUS = Math.max(1, Math.min(64, navigator.hardwareConcurrency || 1));
+/** 探索スレッド数の既定値。デスクトップ版と同じく、画面の処理に 1 つ残して最大 8 にする。 */
+export const DEFAULT_THREADS = Math.max(1, Math.min(8, LOGICAL_CPUS - 1));
+
 export const GRAPH_HEIGHT_MIN = 60;
 export const GRAPH_HEIGHT_MAX = 400;
 
@@ -66,6 +71,7 @@ export interface Settings {
   lang: Lang;
   showLegalMoves: boolean;
   ttMib: number;
+  threads: number;
   analysis: AnalysisSettings;
   candidateValues: boolean;
   theme: ThemeChoice;
@@ -82,6 +88,7 @@ export function defaultSettings(): Settings {
     lang: navigator.language?.toLowerCase().startsWith('ja') ? 'ja' : 'en',
     showLegalMoves: true,
     ttMib: DEFAULT_TT_MIB,
+    threads: DEFAULT_THREADS,
     analysis: { ...DEFAULT_ANALYSIS },
     candidateValues: true,
     theme: 'system',
@@ -132,6 +139,7 @@ export function loadSettings(): Settings {
     lang: pick(raw.lang, ['ja', 'en'] as const, base.lang),
     showLegalMoves: bool(raw.showLegalMoves, base.showLegalMoves),
     ttMib: (TT_SIZES_MIB as readonly number[]).includes(raw.ttMib as number) ? (raw.ttMib as number) : base.ttMib,
+    threads: int(raw.threads, 1, LOGICAL_CPUS, base.threads),
     analysis: {
       level: int(analysis.level, 1, 60, base.analysis.level),
       lossThreshold: int(analysis.lossThreshold, 1, 64, base.analysis.lossThreshold),

@@ -11,5 +11,5 @@ export type Effect =
   /** 実行中の探索を止め、それまでの結果を知らせる。 */
   | { type: 'moveNow' }
   | { type: 'clearTt' }
-  | { type: 'reconfigure'; ttMib: number }
+  | { type: 'reconfigure'; ttMib: number; threads: number }
   | { type: 'sound'; sound: Sound };

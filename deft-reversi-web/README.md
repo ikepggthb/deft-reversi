@@ -17,7 +17,7 @@ deft-reversi-web
     ├── index.html
     ├── public/         # favicon、COOP/COEP用のService Worker（coi-sw.js）。評価関数は public/models/ に置く（Git対象外）
     └── src/
-        ├── engine/     # Worker（worker.ts）、メインスレッド側のサービス（service.ts）、メッセージの型
+        ├── engine/     # Worker（worker.ts）、探索スレッドのWorker（thread.ts）、メインスレッド側のサービス（service.ts）、メッセージの型
         ├── game/       # ルール、手順と待った、強さ、定石名、棋譜ファイル、局面編集
         ├── app/        # コマンドを受けて状態を変えるコントローラと局面解析（desktop の app/ に当たる）
         └── ui/         # 画面。盤・グラフはcanvas、それ以外はDOM。文言（日本語／英語）、テーマ、効果音
@@ -40,20 +40,30 @@ deft-reversi-web
 - ヘッダを付けられない静的ホスティング（GitHub Pagesなど）では、`coi-sw.js` がヘッダを付け直す。初回だけページを1回読み直す。
 - どちらも効かないときは、中断のたびにWorkerを作り直す。評価関数を作り直すので数秒かかる。
 
+### マルチスレッド
+
+エンジンは2通りのwasmにビルドする。ページがcross-origin isolatedなら、共有メモリを使うマルチスレッド版（`src/wasm-mt/`）を読み込み、そうでなければ（または読み込めなければ）1スレッド版（`src/wasm/`）を使う。
+
+- 探索はエンジンのYBWCの並列探索をそのまま使う。探索スレッドはそれぞれ別のWorker（`thread.ts`）で動き、エンジンのWorkerと同じモジュール・同じメモリを使う。
+- エンジンがスレッドを起動するときは、先に初期化まで済ませておいたWorkerに起動の番号を渡す（エンジンの `thread` フック）。エンジンのWorkerが待機で止まっている間は、新しく作ったWorkerが動き出せないことがあるため。
+- 中断の旗（`SharedArrayBuffer`）は、スレッドごとに登録する。
+- スレッド数は設定で1から論理CPUの数まで選べる。既定はデスクトップ版と同じく、論理CPUの数 − 1（1〜8）。
+- 共有メモリの上限は2 GiB。
+
 ### 制限
 
-- 探索は1スレッド。wasmのスレッドにはnightlyのRustと標準ライブラリの再ビルドが要るので、まだ入れていない。
 - Bookは使わない。
 
 ## 開発
 
-必要なもの：Rust（`wasm32-unknown-unknown` ターゲット）、[wasm-pack](https://github.com/rustwasm/wasm-pack)、Node.js、pnpm。
+必要なもの：Rust（`wasm32-unknown-unknown` ターゲット）、マルチスレッド版用のnightlyのRust（`rust-src` 付き）、[wasm-pack](https://github.com/rustwasm/wasm-pack)、Node.js、pnpm。
 
 ```sh
 rustup target add wasm32-unknown-unknown
+rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
 cd deft-reversi-web/web
 pnpm install
-pnpm run wasm        # エンジンをwasmにビルドし、src/wasm/ にバインディングを出力
+pnpm run wasm        # scripts/wasm.sh：1スレッド版を src/wasm/、マルチスレッド版を src/wasm-mt/ に出力
 pnpm run dev         # 開発サーバ（http://localhost:5173/）
 ```
 

@@ -1,6 +1,7 @@
 node_modules/
 dist/
-# wasm-pack の出力（pnpm run wasm で生成する）
+# wasm-pack の出力（pnpm run wasm で生成する。wasm-mt はマルチスレッド版）
 src/wasm/
+src/wasm-mt/
 # 評価モデルはリポジトリに含めない（README の手順で配置する）
 public/models/

@@ -31,7 +31,7 @@ export type Command =
   | { type: 'pause' }
   | { type: 'stepAi' }
   | { type: 'moveNow' }
-  | { type: 'setTtMib'; ttMib: number }
+  | { type: 'setResources'; ttMib: number; threads: number }
   | { type: 'load'; game: LoadedGame }
   | { type: 'setAnalysis'; on: boolean }
   | { type: 'setStudy'; on: boolean }
@@ -171,11 +171,11 @@ export class Controller {
       case 'moveNow':
         if (this.thinking) effects.push({ type: 'moveNow' });
         break;
-      case 'setTtMib':
+      case 'setResources':
         this.cancel(effects);
         this.analyzer.cancel(effects);
         this.engine = { state: 'loading' };
-        effects.push({ type: 'reconfigure', ttMib: command.ttMib });
+        effects.push({ type: 'reconfigure', ttMib: command.ttMib, threads: command.threads });
         break;
       case 'load':
         this.cancel(effects);
