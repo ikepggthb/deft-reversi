@@ -29,7 +29,10 @@ async function openCache(): Promise<Cache | null> {
 
 /** 応答の本文を、進み具合を知らせながら読み切る。大きさが分かっていれば一度で確保する。 */
 async function readBody(response: Response, cached: boolean): Promise<Uint8Array<ArrayBuffer>> {
-  const header = Number(response.headers.get('Content-Length'));
+  // Content-Encoding が付いた応答はブラウザが展開して渡すので、Content-Length（圧縮後の大きさ）は本文の大きさと合わない。
+  // vite preview などは .gz を Content-Encoding: gzip で返す。
+  const encoding = response.headers.get('Content-Encoding');
+  const header = encoding && encoding !== 'identity' ? NaN : Number(response.headers.get('Content-Length'));
   const total = Number.isFinite(header) && header > 0 ? header : null;
   if (!response.body) return new Uint8Array(await response.arrayBuffer());
   const reader = response.body.getReader();

@@ -74,6 +74,25 @@ pnpm run build       # 型チェックの後、dist/ に出力
 
 `dist/` は相対パスで参照しているので、サブディレクトリにもそのまま置ける。`public/models/` に置いたモデルも `dist/models/` にコピーされる。
 
+### サーバへの公開
+
+`pnpm run deploy`（`scripts/deploy.sh`）は、wasmと本番ビルドを作り直し、`dist/` をSSHのrsyncでサーバへ送る。公開先はリポジトリの `local/web-deploy.env`（Git対象外）に書く。項目はスクリプトの先頭にある。
+
+サーバ側では、最初に一度だけ次を用意する。
+
+- 置き場所のディレクトリを、デプロイに使うユーザーの持ち物で作る（例：`sudo install -d -o <user> -g <user> /var/www/html/<dir>`）。
+- デプロイ用の鍵は、`authorized_keys` で `rrsync` によりそのディレクトリへのrsyncだけに絞る（`command="/usr/bin/rrsync /var/www/html/<dir>",restrict ssh-ed25519 …`）。このとき `DEPLOY_DIR` は `.` にする。
+- nginxで、そのパスにCOOP/COEPのヘッダを付ける。`.gz` には `Content-Encoding` を付けない（`gzip_static` を使わず、`mime.types` にも `gz` を足さない）。
+
+```nginx
+location ^~ /<dir>/ {
+    add_header Cross-Origin-Opener-Policy same-origin always;
+    add_header Cross-Origin-Embedder-Policy require-corp always;
+    add_header Referrer-Policy no-referrer always;
+    add_header X-Robots-Tag noindex always;
+}
+```
+
 ## ライセンス
 
 GPL-3.0-or-later。全文は [LICENSE](LICENSE)。
