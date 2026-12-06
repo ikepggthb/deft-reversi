@@ -1,0 +1,79 @@
+# deft-reversi-web
+
+ブラウザで動くDeft Reversi。デスクトップ版（`deft-reversi-desktop`）の機能をTypeScriptで移植したもので、対局・待った・検討・局面解析・評価値グラフ・全棋譜解析・局面編集・棋譜の入出力・対局一覧・AIログを備える。Bookは使わない。
+
+エンジンはWebAssemblyにビルドしてWeb Workerの中で動かす。本体の `deft-reversi-engine` には依存せず、`engine/` に置いたコピーを使う。コピーとの違いとwasm向けの最適化は [engine/README.md](engine/README.md) に書いた。
+
+開発中（2.0.0-alpha）。
+
+## 構成
+
+```text
+deft-reversi-web
+├── engine/             # エンジンのコピー（deft_reversi_web_engine）。本体とは別に管理する
+├── src/lib.rs          # エンジンのwasmバインディング（WebEngine）
+├── .cargo/config.toml  # wasm32 では simd128 を有効にする
+└── web/                # フロントエンド（Vite + TypeScript）
+    ├── index.html
+    ├── public/         # favicon、COOP/COEP用のService Worker（coi-sw.js）。評価関数は public/models/ に置く（Git対象外）
+    └── src/
+        ├── engine/     # Worker（worker.ts）、メインスレッド側のサービス（service.ts）、メッセージの型
+        ├── game/       # ルール、手順と待った、強さ、定石名、棋譜ファイル、局面編集
+        ├── app/        # コマンドを受けて状態を変えるコントローラと局面解析（desktop の app/ に当たる）
+        └── ui/         # 画面。盤・グラフはcanvas、それ以外はDOM。文言（日本語／英語）、テーマ、効果音
+```
+
+- 画面の構成と操作はデスクトップ版に合わせた。コントローラ（`app/controller.ts`）はコマンドを受けて状態を変え、エンジンの開始・中止や効果音を `Effect` として返す。
+- 盤面はエンジンと同じく `index = y * 8 + x`（A1 = 0、H8 = 63）。エンジンへは黒石・白石のビットボードを `bigint` で渡す。
+- 棋譜ファイル（`.dreversi`）はデスクトップ版と同じ形式。読み込みと書き出しはファイルの選択とダウンロードで行う。対局中の棋譜と設定は `localStorage` に自動で保存する。
+- 評価関数はv4（`deft-eval-v4.dpr2`、179 MB）をgzipで圧縮して配る（約68 MB）。展開はwasmの中で行う。取得したファイルはCache APIに保存し、次からは読み込まない。
+
+### 読み込み画面
+
+起動するとwasmの読み込み、評価関数のダウンロード（進み具合とMB）、展開、エンジンの作成を順に表示する。失敗したときは理由を出し、読み直すか、AIなしで続ける（人間同士の対局と棋譜の閲覧）かを選べる。
+
+### 探索の中断
+
+探索中のWorkerはメッセージを受け取れないので、中断の合図は `SharedArrayBuffer` で渡す（エンジンの `interrupt` フックが読む）。これにはページがcross-origin isolatedである必要がある。
+
+- 開発サーバと `vite preview` はCOOP/COEPのヘッダを返す。
+- ヘッダを付けられない静的ホスティング（GitHub Pagesなど）では、`coi-sw.js` がヘッダを付け直す。初回だけページを1回読み直す。
+- どちらも効かないときは、中断のたびにWorkerを作り直す。評価関数を作り直すので数秒かかる。
+
+### 制限
+
+- 探索は1スレッド。wasmのスレッドにはnightlyのRustと標準ライブラリの再ビルドが要るので、まだ入れていない。
+- Bookは使わない。
+
+## 開発
+
+必要なもの：Rust（`wasm32-unknown-unknown` ターゲット）、[wasm-pack](https://github.com/rustwasm/wasm-pack)、Node.js、pnpm。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cd deft-reversi-web/web
+pnpm install
+pnpm run wasm        # エンジンをwasmにビルドし、src/wasm/ にバインディングを出力
+pnpm run dev         # 開発サーバ（http://localhost:5173/）
+```
+
+評価関数は `web/public/models/deft-eval-v4.dpr2.gz` から読む。v4のモデルをgzipで圧縮して置く。
+
+```sh
+gzip -9 -c /path/to/deft-eval-v4.dpr2 > public/models/deft-eval-v4.dpr2.gz
+```
+
+ビルド時に環境変数 `VITE_MODEL_URL` を指定すれば、別のURLから読む（ページからの相対URLか絶対URL）。gzipでないDPR2もそのまま読める。モデルを差し替えるときはURLを変える。Cache APIのキャッシュはURLで引くので、同じURLのままだと古いモデルが使われる。
+
+## 公開用のビルド
+
+```sh
+pnpm run wasm
+pnpm run build       # 型チェックの後、dist/ に出力
+```
+
+`dist/` は相対パスで参照しているので、サブディレクトリにもそのまま置ける。`public/models/` に置いたモデルも `dist/models/` にコピーされる。
+
+## ライセンス
+
+GPL-3.0-or-later。全文は [LICENSE](LICENSE)。

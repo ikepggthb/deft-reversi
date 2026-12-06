@@ -1,0 +1,4 @@
+# Web版のwasmは、主要なブラウザがすべて対応している128ビットSIMD（simd128）を使ってビルドする。
+# この設定は deft-reversi-web/ 以下でcargoを実行したとき（pnpm run wasm など）だけ効く。
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

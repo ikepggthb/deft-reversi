@@ -34,12 +34,10 @@ deft-reversi
 ├── deft-reversi-book     # Book データの作成・拡張・対局時の参照（.dbook / .dbook-work）
 ├── deft-reversi-desktop  # GPUI 製のデスクトップアプリ（deft-reversi）
 ├── deft-reversi-cli      # 対局・解析・Book 管理・GTP / FlipSight 連携用の CLI
+├── deft-reversi-web      # ブラウザ版（エンジンを WebAssembly で動かす。UI は TypeScript）
 ├── deft-reversi-train    # 評価関数の学習・比較・ProbCut 校正を行う学習ツール
 └── tools/                # ベンチマーク（Python）と Windows 向け開発スクリプト（PowerShell）
 ```
-
-> [!NOTE]
-> `deft-reversi-web` は旧 API 向けのまま残しているため、ワークスペースのビルド対象からは外しています。
 
 <details>
 <summary>クレートとパッケージ名の対応</summary>
@@ -50,6 +48,7 @@ deft-reversi
 | [deft-reversi-book](deft-reversi-book/) | `deft_reversi_book` | Book の保存・自動生成・対局時の候補選択 |
 | [deft-reversi-desktop](deft-reversi-desktop/) | `deft_reversi_desktop` | 対局・棋譜編集・解析・Book 作成を行えるデスクトップアプリ（`deft-reversi`） |
 | [deft-reversi-cli](deft-reversi-cli/) | `deft-reversi-cli` | ターミナル対局、問題集の解答チェック、棋譜検討、自動対局プロトコル |
+| [deft-reversi-web](deft-reversi-web/) | `deft_reversi_web` | ブラウザ版（開発中）。エンジンの wasm バインディングと TypeScript の UI |
 | [deft-reversi-train](deft-reversi-train/) | `deft_reversi_train` | `.rd` データセット変換、評価モデルの学習、MPC 校正 |
 
 </details>

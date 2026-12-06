@@ -21,8 +21,7 @@ flowchart LR
 | `deft-reversi-train` | 棋譜データから評価モデルを学習し、枝刈り係数を調整する学習ツール |
 | `deft-reversi-cli` | ターミナル対局、棋譜検討、問題集の検証、外部対局プロトコル |
 | `deft-reversi-desktop` | GPUI で作ったデスクトップアプリ（バイナリ名 `deft-reversi`） |
-
-※ Web 向けの `deft-reversi-web` は旧 API のまま残しているため、ビルド対象からは外しています。
+| `deft-reversi-web` | ブラウザ版（開発中）。エンジンのコピー（`deft-reversi-web/engine`）を WebAssembly にして Web Worker で動かし、UI は TypeScript で書く |
 
 ## 1.2 エンジンを土台にした依存関係
 

@@ -1,7 +1,5 @@
 [workspace]
-members = ["deft-reversi-engine", "deft-reversi-book", "deft-reversi-train", "deft-reversi-cli", "deft-reversi-desktop"]
-# The web application still uses the legacy API and requires migration.
-exclude = ["deft-reversi-web"]
+members = ["deft-reversi-engine", "deft-reversi-book", "deft-reversi-train", "deft-reversi-cli", "deft-reversi-desktop", "deft-reversi-web", "deft-reversi-web/engine"]
 resolver = "2"
 
 # Versions are per crate (see README.md).
