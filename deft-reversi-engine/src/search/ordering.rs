@@ -9,7 +9,8 @@ use crate::board::CORNERS;
 
 impl Context {
     /// 終盤完全読み・終盤選択探索向けのムーブオーダリングスコアを計算します。
-    /// 浅い評価値・相手の合法手数（および隅への着手）・置換表への登録有無を重み付きで合算して返します。
+    /// Null-Window ノードは [`narrow_endgame_ordering`](Self::narrow_endgame_ordering) で、
+    /// それ以外は浅い評価値・相手の合法手数（および隅への着手）・置換表への登録有無を重み付きで合算して返します。
     pub(super) fn endgame_ordering(
         &mut self,
         parent: Position,
@@ -20,29 +21,17 @@ impl Context {
         beta: i32,
     ) -> Result<i32, Aborted> {
         let empties = parent.board.empty_count();
-        let narrow = beta - alpha == 1;
-        let depth = if narrow {
-            // 空き 20 マス以上では Null-Window（幅 1 の窓）探索時に各子局面を 1 手浅く先読みして順序の精度を上げます（Egaroucid 方式）。
-            if empties >= 20 { 2 } else { empties >> 4 }
-        } else {
-            (empties >> 3).max(1)
-        };
-        let (low, high, value_weight, mobility_weight) = if narrow {
-            (
-                (-alpha - 6).max(-64),
-                (-alpha + 16).min(64),
-                7 + 25 * i32::from(depth),
-                17,
-            )
-        } else {
-            (
-                (-beta - 8).max(-64),
-                (-alpha + 12).min(64),
-                269 + 94 * i32::from(depth),
-                35,
-            )
-        };
         let state = parent.state.played(bit, flips);
+        if beta - alpha == 1 {
+            // 空き 20 マス以上では Null-Window（幅 1 の窓）探索時に各子局面を 1 手浅く先読みして順序の精度を上げます（Egaroucid 方式）。
+            let depth = if empties >= 20 { 2 } else { empties >> 4 };
+            let (low, high) = ((-alpha - 6).max(-64), (-alpha + 16).min(64));
+            return self.narrow_endgame_ordering(child, state, empties, depth, low, high);
+        }
+        let depth = (empties >> 3).max(1);
+        let (low, high) = ((-beta - 8).max(-64), (-alpha + 12).min(64));
+        let value_weight = 269 + 94 * i32::from(depth);
+        let mobility_weight = 35;
         let (value, moves) = if depth <= 1 {
             if depth == 1 {
                 // depth == 0 の `ordering_search` と同様のノード訪問カウントとノード上限チェックを保ちます。
@@ -69,6 +58,54 @@ impl Context {
             0
         };
         Ok(-value * value_weight + mobility * mobility_weight + presence)
+    }
+
+    /// Null-Window ノードの終盤オーダリングスコアを 1/128 石単位で計算します。
+    ///
+    /// 子局面の評価値（丸める前の値）から、相手の隅重み付きモビリティ（1 手あたり 1.875 石）と
+    /// 潜在モビリティ（1 マスあたり 1 石）を引き、着手側の隅の確定石（1 個あたり 1 石）を足します。
+    /// 重みは Neural Reversi の終盤オーダリングと同じで、prof6 での調整でもこの値が最良でした。
+    /// 空き 14〜15 マスでは評価回数が多いため、補助ニューラルネットを省いて評価コストを下げます。
+    fn narrow_endgame_ordering(
+        &mut self,
+        child: Board,
+        state: EvalState,
+        empties: u8,
+        depth: u8,
+        low: i32,
+        high: i32,
+    ) -> Result<i32, Aborted> {
+        const MOBILITY: i32 = 240;
+        const POTENTIAL: i32 = 128;
+        const CORNER: i32 = 128;
+        let (value, moves) = if depth <= 1 {
+            if depth == 1 {
+                // depth == 0 の `ordering_search` と同様のノード訪問カウントとノード上限チェックを保ちます。
+                self.enter()?;
+            }
+            self.stats.evaluations += 1;
+            self.runtime
+                .model
+                .evaluate_raw_and_moves(&child, &state, empties >= 16)
+        } else {
+            let value = self.ordering_search(
+                Position {
+                    board: child,
+                    state,
+                },
+                low,
+                high,
+                depth - 1,
+            )?;
+            (value * 128, child.get_moves())
+        };
+        let mover = child.opponent_bits();
+        let empty = !(mover | child.player_bits());
+        let weighted = |m: u64| (m.count_ones() + (m & CORNERS).count_ones()) as i32;
+        Ok(-value
+            - weighted(moves) * MOBILITY
+            - weighted(potential_moves(mover, empty)) * POTENTIAL
+            + corner_stability(mover) * CORNER)
     }
 
     /// 中盤探索および終盤準備イテレーション向けのムーブオーダリングスコアを計算します。
@@ -164,6 +201,35 @@ impl Context {
     }
 }
 
+/// 相手石（`opponent`）に隣接する空きマス、つまり潜在的な着手候補です。
+#[inline(always)]
+fn potential_moves(opponent: u64, empty: u64) -> u64 {
+    let horizontal = opponent & 0x7e7e7e7e7e7e7e7e;
+    let vertical = opponent & 0x00ffffffffffff00;
+    let diagonal = opponent & 0x007e7e7e7e7e7e00;
+    ((horizontal << 1)
+        | (horizontal >> 1)
+        | (vertical << 8)
+        | (vertical >> 8)
+        | (diagonal << 7)
+        | (diagonal >> 7)
+        | (diagonal << 9)
+        | (diagonal >> 9))
+        & empty
+}
+
+/// 隅の石と、自分の隅に隣接する辺上の石の数です（Edax の `get_corner_stability` と同じ数え方）。
+#[inline(always)]
+fn corner_stability(discs: u64) -> i32 {
+    let stable = discs
+        & (((discs & 0x0100000000000001) << 1)
+            | ((discs & 0x8000000000000080) >> 1)
+            | ((discs & 0x0000000000000081) << 8)
+            | ((discs & 0x8100000000000000) >> 8)
+            | CORNERS);
+    stable.count_ones() as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::session::test_context;
@@ -192,6 +258,7 @@ mod tests {
                 .unwrap()
                 .control
                 .node_limit = Some(0);
+            limited.node_limited = true;
             let result = limited.midgame_ordering(parent, child, bit, flips, 0, depth);
             assert_eq!(result.is_err(), visits != 0);
             assert_eq!(limited.stats.nodes, 0);

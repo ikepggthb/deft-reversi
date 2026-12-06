@@ -17,8 +17,12 @@ struct LeafSearch<'a> {
 }
 impl LeafSearch<'_> {
     /// ノード訪問を計上し、中断条件に達した場合は `failed` フラグを立てます。
+    #[inline(always)]
     fn visit(&mut self) {
-        if !self.failed && self.context.enter().is_err() {
+        // ノード上限がない場合、中断チェックは空き 5 マス以上の呼び出し側に任せ、計上だけを行います。
+        if !self.context.node_limited {
+            self.context.stats.nodes += 1;
+        } else if !self.failed && self.context.enter().is_err() {
             self.failed = true;
         }
     }

@@ -240,6 +240,22 @@ impl PatternModel {
     }
     /// 差分更新された [`EvalState`] を用いて評価値を計算し、同時にモビリティ計算で求めた合法手マスクも返します。
     pub(crate) fn evaluate_state_and_moves(&self, board: &Board, state: &EvalState) -> (i32, u64) {
+        let (raw, moves) = self.evaluate_raw(board, state, true);
+        (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
+    }
+    /// 丸める前の評価値（1/128 石単位、±64 石に制限）と合法手マスクを返します。ムーブオーダリング用です。
+    /// `use_pen` が偽なら補助ニューラルネットを省き、パターンとモビリティだけで評価します。
+    pub(crate) fn evaluate_raw_and_moves(
+        &self,
+        board: &Board,
+        state: &EvalState,
+        use_pen: bool,
+    ) -> (i32, u64) {
+        let (raw, moves) = self.evaluate_raw(board, state, use_pen);
+        (raw.clamp(-64 * 128, 64 * 128), moves)
+    }
+    #[inline(always)]
+    fn evaluate_raw(&self, board: &Board, state: &EvalState, use_pen: bool) -> (i32, u64) {
         let weights = &self.phases[phase_of(board)];
         let mut raw = i32::from(weights.bias);
         let mut offset = 0;
@@ -255,7 +271,7 @@ impl PatternModel {
             weights.mobility
                 [64 + moves.count_ones() as usize - opponent_moves.count_ones() as usize],
         );
-        if let Some(pen) = &self.pen {
+        if use_pen && let Some(pen) = &self.pen {
             raw += pen[phase_of(board)].evaluate(
                 board,
                 state,
@@ -263,7 +279,7 @@ impl PatternModel {
                 opponent_moves.count_ones(),
             );
         }
-        (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
+        (raw, moves)
     }
     /// この評価重みが対応する DPR2 バージョンを返します。
     /// 石数入力を読むネットワーク（`PEN2`）を持つ場合は 4、それ以外のネットワーク（`PEN1`）を持つ場合は 3、

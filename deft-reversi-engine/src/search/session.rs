@@ -178,6 +178,8 @@ pub(super) struct Context {
     pub(super) ancestors: Vec<Arc<Helper>>,
     pub(super) cuts: Vec<Arc<Padded<AtomicBool>>>,
     pub(super) end_cache: EndgameCache,
+    /// ノード数上限が設定されているか（`enter` の高速経路用）。
+    pub(super) node_limited: bool,
     #[cfg(feature = "endgame-pattern-ordering")]
     pub(super) end_ordering: [Option<(Board, EvalState)>; 3],
 }

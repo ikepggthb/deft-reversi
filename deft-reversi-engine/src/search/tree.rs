@@ -57,6 +57,7 @@ impl Context {
         cuts: Vec<Arc<Padded<AtomicBool>>>,
     ) -> Self {
         Self {
+            node_limited: runtime.control.node_limit.is_some(),
             runtime,
             stats: SearchStats::default(),
             ancestors,
@@ -79,7 +80,20 @@ impl Context {
         self.runtime.control.check() || self.cuts.iter().any(|cut| cut.load(Ordering::Acquire))
     }
     /// ノード訪問時に呼び出し、中断チェックとノード数上限の予約を行います。
+    #[inline(always)]
     pub(super) fn enter(&mut self) -> Result<(), Aborted> {
+        if !self.node_limited {
+            if self.stats.nodes & 255 == 0 && self.aborted() {
+                return Err(Aborted);
+            }
+            self.stats.nodes += 1;
+            return Ok(());
+        }
+        self.enter_limited()
+    }
+    #[cold]
+    #[inline(never)]
+    fn enter_limited(&mut self) -> Result<(), Aborted> {
         // 停止要求・時間制限のポーリングは負荷軽減のため 256 ノードごとに間引きますが、
         // ハードなノード上限（`node_limit`）は訪問ノードごとに厳密に 1 ずつ予約します。
         if self.stats.nodes & 255 == 0 && self.aborted() {
