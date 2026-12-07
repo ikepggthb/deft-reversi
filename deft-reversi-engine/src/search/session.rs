@@ -178,6 +178,7 @@ pub(super) struct Context {
     pub(super) ancestors: Vec<Arc<Helper>>,
     pub(super) cuts: Vec<Arc<Padded<AtomicBool>>>,
     pub(super) end_cache: EndgameCache,
+    pub(super) direct_cache: Option<Box<crate::evaluation::oriented::DirectAccCache>>,
     #[cfg(feature = "endgame-pattern-ordering")]
     pub(super) end_ordering: [Option<(Board, EvalState)>; 3],
 }

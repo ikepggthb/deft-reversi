@@ -56,12 +56,18 @@ impl Context {
         ancestors: Vec<Arc<Helper>>,
         cuts: Vec<Arc<Padded<AtomicBool>>>,
     ) -> Self {
+        let uses_direct = runtime.model.uses_direct_cache();
         Self {
             runtime,
             stats: SearchStats::default(),
             ancestors,
             cuts,
             end_cache: EndgameCache::default(),
+            direct_cache: if uses_direct {
+                Some(Box::default())
+            } else {
+                None
+            },
             #[cfg(feature = "endgame-pattern-ordering")]
             end_ordering: [None; 3],
         }
@@ -104,12 +110,19 @@ impl Context {
     /// 差分評価状態を用いて静的評価値を計算します。
     pub(super) fn evaluate(&mut self, board: Board, state: &EvalState) -> i32 {
         self.stats.evaluations += 1;
-        self.runtime.model.evaluate_state(&board, state)
+        self.runtime
+            .model
+            .evaluate_state_and_moves_cached(&board, state, self.direct_cache.as_deref_mut())
+            .0
     }
     /// 静的評価値と、そのモビリティ計算で副産物として得られた合法手ビットマスクを返します。
     pub(super) fn evaluate_and_moves(&mut self, board: Board, state: &EvalState) -> (i32, u64) {
         self.stats.evaluations += 1;
-        self.runtime.model.evaluate_state_and_moves(&board, state)
+        self.runtime.model.evaluate_state_and_moves_cached(
+            &board,
+            state,
+            self.direct_cache.as_deref_mut(),
+        )
     }
     /// 子ノードで `EvalState` の差分更新が必要かを判定します（完全読みローカル領域では不要な場合が多いです）。
     fn child_needs_eval(&self, board: Board, exact: bool, narrow: bool) -> bool {

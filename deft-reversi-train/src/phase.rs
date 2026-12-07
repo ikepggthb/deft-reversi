@@ -65,7 +65,7 @@ impl Settings {
 
 /// 重みとその AdaGrad 状態を 1 構造体にまとめ、更新時に 1 キャッシュラインで済むようにする。
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
-struct Slot {
+pub(crate) struct Slot {
     weight: f32,
     grad_squares: f32,
     /// この重みが学習サンプルで参照された回数。
@@ -74,7 +74,7 @@ struct Slot {
 
 impl Slot {
     #[inline]
-    fn update(&mut self, grad: f32, s: &Settings) {
+    pub(crate) fn update(&mut self, grad: f32, s: &Settings) {
         let grad = grad + s.l2 * self.weight;
         self.grad_squares += grad * grad;
         self.weight -= s.lr * grad / (self.grad_squares.sqrt() + 1e-8);
@@ -210,6 +210,18 @@ impl PhaseWeights {
         crate::pen::for_each_read(&f.patterns, |i, _, times| {
             self.patterns[i as usize].update(grad * times as f32, s);
         });
+        self.mobility[f.mobility].update(grad, s);
+        self.bias.update(grad, s);
+    }
+
+    /// 並列パターン更新用にパターン重み配列の先頭生ポインタを返す。
+    pub(crate) fn patterns_mut_ptr(&mut self) -> *mut Slot {
+        self.patterns.as_mut_ptr()
+    }
+
+    /// 1 サンプル分のモビリティ重みとバイアスのみを更新する（パターン重みは並列更新済み）。
+    #[inline]
+    pub(crate) fn update_mobility_and_bias(&mut self, f: &Features, grad: f32, s: &Settings) {
         self.mobility[f.mobility].update(grad, s);
         self.bias.update(grad, s);
     }

@@ -49,7 +49,7 @@ impl Context {
                 self.enter()?;
             }
             self.stats.evaluations += 1;
-            self.runtime.model.evaluate_state_and_moves(&child, &state)
+            self.runtime.model.evaluate_state_and_moves_cached(&child, &state, self.direct_cache.as_deref_mut())
         } else {
             let value = self.ordering_search(
                 Position {
@@ -93,7 +93,7 @@ impl Context {
                 self.enter()?;
             }
             self.stats.evaluations += 1;
-            self.runtime.model.evaluate_state_and_moves(&child, &state)
+            self.runtime.model.evaluate_state_and_moves_cached(&child, &state, self.direct_cache.as_deref_mut())
         } else {
             let value = self.ordering_search(
                 Position {
