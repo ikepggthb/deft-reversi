@@ -163,13 +163,50 @@ impl RootSearch {
         if spec.depth <= 10 {
             return self.window(context, spec, -64, 64);
         }
-        let radius = if spec.exact {
-            (10 - i32::from(self.position.board.empty_count())).max(2 + prediction.rem_euclid(2))
-        } else if spec.depth > 16 {
-            2
-        } else {
-            6
-        };
+        if spec.exact {
+            let exact_stable = !context.runtime.selective();
+            let mut alpha = (prediction - 1).max(-64);
+            let mut beta = (prediction + 1).min(64);
+            let mut delta = 1;
+            let mut lower_bound = -64;
+            let mut upper_bound = 64;
+            for _ in 0..8 {
+                if alpha >= beta {
+                    alpha = -64;
+                    beta = 64;
+                }
+                let best = self.window(context, spec, alpha, beta)?;
+                let score = best.score;
+                if (score <= -64 && alpha == -64) || (score >= 64 && beta == 64) {
+                    return Ok(best);
+                }
+                if score <= alpha {
+                    if exact_stable {
+                        upper_bound = upper_bound.min(score);
+                        if lower_bound >= upper_bound {
+                            return Ok(best);
+                        }
+                    }
+                    beta = (score + 1).min(alpha + 1).min(64);
+                    alpha = (score - delta).max(-64);
+                    delta = (delta * 2).min(128);
+                } else if score >= beta {
+                    if exact_stable {
+                        lower_bound = lower_bound.max(score);
+                        if lower_bound >= upper_bound {
+                            return Ok(best);
+                        }
+                    }
+                    alpha = (score - 1).max(beta - 1).max(-64);
+                    beta = (score + delta).min(64);
+                    delta = (delta * 2).min(128);
+                } else {
+                    return Ok(best);
+                }
+            }
+            return self.window(context, spec, -64, 64);
+        }
+        let radius = if spec.depth > 16 { 2 } else { 6 };
         let mut score = prediction;
         let mut best = Line::leaf(score);
         for retry in 0..10 {
@@ -177,7 +214,7 @@ impl RootSearch {
             let width = retry.max(1) * radius;
             let (mut left, mut right) = (width, width);
             loop {
-                let (alpha, beta) = aspiration_window(score, left, right, spec.exact);
+                let (alpha, beta) = aspiration_window(score, left, right, false);
                 let (alpha, beta) = (alpha.max(-64), beta.min(64));
                 if alpha >= beta {
                     break;
