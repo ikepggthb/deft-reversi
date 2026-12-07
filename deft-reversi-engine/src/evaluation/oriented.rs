@@ -525,9 +525,9 @@ pub struct OrientedNetwork {
     /// Pre-packed SIMD layout derived from `heads` at load/construction time.
     #[serde(skip)]
     packed: Vec<PackedHead>,
-    /// Optional `i8`-quantized 16-dim direct embeddings (`direct-emb-i8` feature, 16 bytes/state).
+    /// Optional `i8`-quantized 16-dim direct embeddings (`direct-emb-i8` feature, 16 bytes/state, 2 MiB HugePage).
     #[serde(skip)]
-    embeddings_i8: Vec<[i8; 16]>,
+    embeddings_i8: std::sync::Arc<super::HugeSlice<[i8; 16]>>,
 }
 
 pub struct OrientedPass {
@@ -654,27 +654,30 @@ impl OrientedNetwork {
         Ok(net)
     }
 
-    fn pack_embeddings_i8(a: OrientedArchitecture, embeddings: &[[i16; PEN_DIM]]) -> Vec<[i8; 16]> {
+    fn pack_embeddings_i8(
+        a: OrientedArchitecture,
+        embeddings: &[[i16; PEN_DIM]],
+    ) -> std::sync::Arc<super::HugeSlice<[i8; 16]>> {
         #[cfg(feature = "direct-emb-i8")]
         {
             if a.is_direct() && a.emb_chunks() >= 2 && a.emb_chunks().is_multiple_of(2) {
                 let n = embeddings.len() / 2;
-                let mut out = Vec::with_capacity(n);
+                let mut out = super::HugeSlice::new_filled(n, [0i8; 16]);
+                let dst = out.as_mut_slice();
                 for i in 0..n {
                     let lo = embeddings[i * 2];
                     let hi = embeddings[i * 2 + 1];
-                    let mut row = [0i8; 16];
+                    let row = &mut dst[i];
                     for k in 0..8 {
                         row[k] = ((i32::from(lo[k]) + 4) >> 3).clamp(-127, 127) as i8;
                         row[8 + k] = ((i32::from(hi[k]) + 4) >> 3).clamp(-127, 127) as i8;
                     }
-                    out.push(row);
                 }
-                return out;
+                return std::sync::Arc::new(out);
             }
         }
         let _ = (a, embeddings);
-        Vec::new()
+        std::sync::Arc::new(super::HugeSlice::empty())
     }
 
     fn pack_heads(a: OrientedArchitecture, heads: &[Vec<i16>]) -> Vec<PackedHead> {

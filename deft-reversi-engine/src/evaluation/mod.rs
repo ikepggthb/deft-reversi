@@ -178,7 +178,7 @@ pub fn mirror_weights() -> Vec<u32> {
 }
 
 /// 2 MiB 境界アラインメント＋Linux `MADV_HUGEPAGE` で確保した読み取り中心の連続配列です。
-struct HugeSlice<T: Copy> {
+pub(super) struct HugeSlice<T: Copy> {
     ptr: std::ptr::NonNull<T>,
     len: usize,
     layout: std::alloc::Layout,
@@ -188,8 +188,33 @@ struct HugeSlice<T: Copy> {
 unsafe impl<T: Copy + Send> Send for HugeSlice<T> {}
 unsafe impl<T: Copy + Sync> Sync for HugeSlice<T> {}
 
+impl<T: Copy> Default for HugeSlice<T> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T: Copy> std::ops::Deref for HugeSlice<T> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
 impl<T: Copy> HugeSlice<T> {
-    fn new_filled(len: usize, fill: T) -> Self {
+    pub(super) fn empty() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling(),
+            len: 0,
+            layout: std::alloc::Layout::from_size_align(0, 1).unwrap(),
+        }
+    }
+
+    pub(super) fn new_filled(len: usize, fill: T) -> Self {
+        if len == 0 {
+            return Self::empty();
+        }
         let bytes = len
             .checked_mul(std::mem::size_of::<T>())
             .expect("HugeSlice size overflow")
@@ -232,23 +257,25 @@ impl<T: Copy> HugeSlice<T> {
     }
 
     #[inline(always)]
-    fn as_slice(&self) -> &[T] {
-        // SAFETY: `0..self.len` は初期化済みです。
+    pub(super) fn as_slice(&self) -> &[T] {
+        // SAFETY: `0..self.len` は初期化済みです（`len == 0` のときは `dangling` ポインタで長さ 0）。
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     #[inline(always)]
-    fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: `0..self.len` は初期化済みです。
+    pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `0..self.len` は初期化済みです（`len == 0` のときは `dangling` ポインタで長さ 0）。
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl<T: Copy> Drop for HugeSlice<T> {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` は `alloc(self.layout)` で確保された領域です。
-        unsafe {
-            std::alloc::dealloc(self.ptr.as_ptr().cast(), self.layout);
+        if self.layout.size() > 0 {
+            // SAFETY: `self.ptr` は `alloc(self.layout)` で確保された領域です。
+            unsafe {
+                std::alloc::dealloc(self.ptr.as_ptr().cast(), self.layout);
+            }
         }
     }
 }
