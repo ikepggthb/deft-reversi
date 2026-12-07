@@ -127,6 +127,12 @@ enum Weights {
 }
 
 impl Weights {
+    fn pattern_len(&self) -> usize {
+        match self {
+            Self::Linear(w) => w.pattern_len(),
+            Self::Pen(w) | Self::PenOnly(w) => w.linear.pattern_len(),
+        }
+    }
     fn train(&mut self, records: &[rd::Record], identity: &Identity) -> Metrics {
         match (self, &identity.pen) {
             (Self::Linear(w), _) => w.train(records, &identity.settings),
@@ -232,6 +238,15 @@ fn read_checkpoint(path: &Path) -> Result<Option<Checkpoint>> {
         bincode::deserialize(&fs::read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
     if checkpoint.version != CHECKPOINT_VERSION {
         return Err(format!("{}: unsupported checkpoint", path.display()).into());
+    }
+    if checkpoint.weights.pattern_len() != deft_reversi_engine::PATTERN_WEIGHT_COUNT {
+        return Err(format!(
+            "{}: incompatible pattern weight count (expected {}, got {})",
+            path.display(),
+            deft_reversi_engine::PATTERN_WEIGHT_COUNT,
+            checkpoint.weights.pattern_len()
+        )
+        .into());
     }
     Ok(Some(checkpoint))
 }

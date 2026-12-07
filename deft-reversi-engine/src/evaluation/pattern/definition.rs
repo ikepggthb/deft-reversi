@@ -1,34 +1,27 @@
-//! 14 種類の線形評価パターン（各 4 回転 = 計 56 特徴量）と、
-//! 3 進数の上位桁から除算で切り出す 10 種類の NN パターン（40 特徴量）をコンパイル時に定義します。
+//! 14 種類の線形評価パターン（各 4 回転 = 計 56 特徴量）をコンパイル時に定義します。
+//! M3（`Direct128PwB6W2_16`）では線形テーブルと同一の 14 パターン（586,116 状態/方向）を NN 入力にも直接使用します。
 
 use crate::board::pos::*;
 
-#[cfg(all(feature = "nn-full-14", feature = "nn-cap8-14"))]
-compile_error!("features `nn-full-14` and `nn-cap8-14` are mutually exclusive");
-
-/// 14 種類の線形評価パターンの座標並び（回転 0 の向き、先頭が 3 進数の最上位桁）。
-///
-/// NN 用に直線を取り出すパターンは直線を先頭桁に配置しているため、
-/// 3 の累乗で割るだけで直線の 3 進インデックスを取り出せます。
-#[cfg(not(feature = "nn-cap8-14"))]
+/// 14 種類の評価パターンの座標並び（回転 0 の向き、先頭が 3 進数の最上位桁）。
 pub const PATTERN_COORDS: [&[u8]; N_PATTERNS] = [
     // 0: edge+2X (10)
     &[A1, B1, C1, D1, E1, F1, G1, H1, B2, G2],
-    // 1: 2行目＋両角 (10) -> ÷9 で 行2 (8)
+    // 1: 2行目＋両角 (10)
     &[A2, B2, C2, D2, E2, F2, G2, H2, A1, H1],
     // 2: 3行目 (8)
     &[A3, B3, C3, D3, E3, F3, G3, H3],
     // 3: 4行目 (8)
     &[A4, B4, C4, D4, E4, F4, G4, H4],
-    // 4: 対角8＋2C (10) -> ÷9 で 対角8 (8)
+    // 4: 対角8＋2C (10)
     &[H1, G2, F3, E4, D5, C6, B7, A8, G1, H2],
-    // 5: 対角7＋2隅 (9) -> ÷9 で 対角7 (7)
+    // 5: 対角7＋2隅 (9)
     &[G1, F2, E3, D4, C5, B6, A7, H1, A8],
-    // 6: 対角6＋2C＋X (9) -> ÷27 で 対角6 (6)
+    // 6: 対角6＋2C＋X (9)
     &[F1, E2, D3, C4, B5, A6, G1, A7, B2],
-    // 7: 対角5＋2X (7) -> ÷9 で 対角5 (5)
+    // 7: 対角5＋2X (7)
     &[E1, D2, C3, B4, A5, G2, B7],
-    // 8: 角三角 (10) -> ÷729 で 対角4 (4)
+    // 8: 角三角 (10)
     &[D1, C2, B3, A4, A1, B1, C1, A2, B2, A3],
     // 9: 辺＋内側4 (10)
     &[A1, C1, D1, E1, F1, H1, C2, D2, E2, F2],
@@ -42,39 +35,6 @@ pub const PATTERN_COORDS: [&[u8]; N_PATTERNS] = [
     &[C1, D1, E1, F1, D2, E2, C3, D3, E3, F3],
 ];
 
-/// `nn-cap8-14` 用: 全 14 パターンで先頭 6〜8 マスが綺麗な対称形になる座標並び。
-#[cfg(feature = "nn-cap8-14")]
-pub const PATTERN_COORDS: [&[u8]; N_PATTERNS] = [
-    // 0: edge+2X (10) -> ÷9 で 辺8 (A1..H1)
-    &[A1, B1, C1, D1, E1, F1, G1, H1, B2, G2],
-    // 1: 2行目＋両角 (10) -> ÷9 で 行2 (A2..H2)
-    &[A2, B2, C2, D2, E2, F2, G2, H2, A1, H1],
-    // 2: 3行目 (8)
-    &[A3, B3, C3, D3, E3, F3, G3, H3],
-    // 3: 4行目 (8)
-    &[A4, B4, C4, D4, E4, F4, G4, H4],
-    // 4: 対角8＋2C (10) -> ÷9 で 対角8 (H1..A8)
-    &[H1, G2, F3, E4, D5, C6, B7, A8, G1, H2],
-    // 5: 対角7＋2隅 (9) -> ÷9 で 対角7 (G1..A7)
-    &[G1, F2, E3, D4, C5, B6, A7, H1, A8],
-    // 6: 対角6＋2C＋X (9) -> ÷27 で 対角6 (F1..A6)
-    &[F1, E2, D3, C4, B5, A6, G1, A7, B2],
-    // 7: 対角5＋2X (7)
-    &[E1, D2, C3, B4, A5, G2, B7],
-    // 8: 角三角 (10) -> ÷9 で 角8マスブロック (3x3-1)
-    &[A1, B1, C1, A2, B2, C2, A3, B3, D1, A4],
-    // 9: 辺＋内側4 (10) -> ÷9 で 辺中央 2x4
-    &[C1, D1, E1, F1, C2, D2, E2, F2, A1, H1],
-    // 10: 中央の斜めブロック (10) -> ÷9 で 中央8マスブロック
-    &[F4, E5, F5, D6, E6, F6, G6, F7, A1, B2],
-    // 11: 4隅と隣のC・X (10) -> ÷9 で 4隅＋A2/H2/B3/G3 (8)
-    &[A1, H1, A2, H2, B3, G3, A8, H8, B7, G7],
-    // 12: cross (10) -> ÷9 で 角〜中央8マス (A1..D3)
-    &[A1, B1, A2, B2, C2, B3, C3, D3, C4, D4],
-    // 13: anvil (10) -> ÷9 で C1..F1 + C3..F3 (8)
-    &[C1, D1, E1, F1, C3, D3, E3, F3, D2, E2],
-];
-
 /// 3 のべき乗テーブル（`3^0` .. `3^10`）です。
 pub const POW3: [usize; 11] = [1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 59049];
 
@@ -82,53 +42,15 @@ pub const POW3: [usize; 11] = [1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 590
 pub const MAX_PATTERN_SQUARE: usize = 10;
 /// 盤面 90 度回転の数（4 方向）です。
 pub const N_ROTATIONS: usize = 4;
-/// 線形評価パターンの種類数（14 種類）です。
+/// 評価パターンの種類数（14 種類）です。
 pub const N_PATTERNS: usize = 14;
 
-/// NN 入力に使うパターンの種類数です（通常 10 種・除算切り出し、`nn-full-14` / `nn-cap8-14` で 14 種）。
-#[cfg(not(any(feature = "nn-full-14", feature = "nn-cap8-14")))]
-pub const NN_PATTERN_COUNT: usize = 10;
-#[cfg(any(feature = "nn-full-14", feature = "nn-cap8-14"))]
+/// NN 入力に使うパターンの種類数です（線形と同じ 14 種類）。
 pub const NN_PATTERN_COUNT: usize = 14;
-/// NN 入力の特徴量総数です。
+/// NN 入力の特徴量総数です（14 × 4 回転 = 56）。
 pub const NN_FEATURE_COUNT: usize = NN_PATTERN_COUNT * N_ROTATIONS;
 
 /// `(線形パターン番号, 3進インデックスの除数, NNテーブルサイズ)` の対応表です。
-#[cfg(all(
-    not(feature = "nn-full-14"),
-    not(feature = "nn-cap8-14"),
-    not(feature = "nn-raw-10")
-))]
-pub const NN_PATTERN_MAP: [(usize, u16, usize); NN_PATTERN_COUNT] = [
-    (0, 1, POW3[10]),  // edge+2X (10)
-    (1, 9, POW3[8]),   // 行2 (8) = 2行目＋両角 ÷ 9
-    (2, 1, POW3[8]),   // 行3 (8)
-    (3, 1, POW3[8]),   // 行4 (8)
-    (4, 9, POW3[8]),   // 対角8 (8) = 対角8＋2C ÷ 9
-    (5, 9, POW3[7]),   // 対角7 (7) = 対角7＋2隅 ÷ 9
-    (6, 27, POW3[6]),  // 対角6 (6) = 対角6＋2C＋X ÷ 27
-    (7, 9, POW3[5]),   // 対角5 (5) = 対角5＋2X ÷ 9
-    (8, 729, POW3[4]), // 対角4 (4) = 角三角 ÷ 729
-    (11, 1, POW3[10]), // 4隅と隣のC・X (10)
-];
-#[cfg(all(
-    feature = "nn-raw-10",
-    not(feature = "nn-full-14"),
-    not(feature = "nn-cap8-14")
-))]
-pub const NN_PATTERN_MAP: [(usize, u16, usize); NN_PATTERN_COUNT] = [
-    (0, 1, POW3[10]),  // edge+2X (10)
-    (1, 1, POW3[10]),  // 2行目＋両角 (10)
-    (2, 1, POW3[8]),   // 行3 (8)
-    (3, 1, POW3[8]),   // 行4 (8)
-    (4, 1, POW3[10]),  // 対角8＋2C (10)
-    (5, 1, POW3[9]),   // 対角7＋2隅 (9)
-    (6, 1, POW3[9]),   // 対角6＋2C＋X (9)
-    (7, 1, POW3[7]),   // 対角5＋2X (7)
-    (8, 1, POW3[10]),  // 角三角 (10)
-    (11, 1, POW3[10]), // 4隅と隣のC・X (10)
-];
-#[cfg(feature = "nn-full-14")]
 pub const NN_PATTERN_MAP: [(usize, u16, usize); NN_PATTERN_COUNT] = [
     (0, 1, POW3[10]),
     (1, 1, POW3[10]),
@@ -144,23 +66,6 @@ pub const NN_PATTERN_MAP: [(usize, u16, usize); NN_PATTERN_COUNT] = [
     (11, 1, POW3[10]),
     (12, 1, POW3[10]),
     (13, 1, POW3[10]),
-];
-#[cfg(feature = "nn-cap8-14")]
-pub const NN_PATTERN_MAP: [(usize, u16, usize); NN_PATTERN_COUNT] = [
-    (0, 9, POW3[8]),   // 辺8 (8)
-    (1, 9, POW3[8]),   // 行2 (8)
-    (2, 1, POW3[8]),   // 行3 (8)
-    (3, 1, POW3[8]),   // 行4 (8)
-    (4, 9, POW3[8]),   // 対角8 (8)
-    (5, 9, POW3[7]),   // 対角7 (7)
-    (6, 27, POW3[6]),  // 対角6 (6)
-    (7, 1, POW3[7]),   // 対角5+2X (7)
-    (8, 9, POW3[8]),   // 角8マスブロック (8)
-    (9, 9, POW3[8]),   // 辺中央2x4 (8)
-    (10, 9, POW3[8]),  // 中央8マスブロック (8)
-    (11, 9, POW3[8]),  // 4隅+A2/H2/B3/G3 (8)
-    (12, 9, POW3[8]),  // cross8 (8)
-    (13, 9, POW3[8]),  // anvil8 (8)
 ];
 
 /// NN パターンごとのテーブルサイズです。
@@ -400,22 +305,7 @@ mod tests {
             assert_eq!(pattern.n_squares, expected);
         }
         assert_eq!(TOTAL_PATTERN_WEIGHTS, 586_116);
-        #[cfg(all(
-            not(feature = "nn-full-14"),
-            not(feature = "nn-cap8-14"),
-            not(feature = "nn-raw-10")
-        ))]
-        assert_eq!(TOTAL_NN_WEIGHTS, 147_582);
-        #[cfg(all(
-            feature = "nn-raw-10",
-            not(feature = "nn-full-14"),
-            not(feature = "nn-cap8-14")
-        ))]
-        assert_eq!(TOTAL_NN_WEIGHTS, 349_920);
-        #[cfg(feature = "nn-full-14")]
         assert_eq!(TOTAL_NN_WEIGHTS, 586_116);
-        #[cfg(feature = "nn-cap8-14")]
-        assert_eq!(TOTAL_NN_WEIGHTS, 77_274);
     }
 
     #[test]

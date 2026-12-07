@@ -66,13 +66,6 @@ pub struct MpcArgs {
     /// 並列計測スレッド数。
     #[arg(short, long)]
     threads: Option<usize>,
-    /// 起動時に第1層まで融合する方向共有PENのフェーズ（0〜59、カンマ区切り）。
-    /// 未指定フェーズは通常の評価を使う。評価値と校正結果の意味は同じ。
-    #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u8).range(0..=59))]
-    fused_phases: Vec<u8>,
-    /// 融合表の最大MiB（全ワーカーが同じ表を共有）。
-    #[arg(long, default_value_t = 2560)]
-    fused_mib: usize,
 }
 
 /// 空きマス数範囲 `a..=b`（または両端含む `a..b`、単一値 `a`）。有効範囲は `1..=60`。
@@ -404,15 +397,7 @@ fn measure(args: &MpcArgs, path: &Path) -> Result<()> {
         HashSet::new()
     };
     let data = args.data.as_ref().ok_or("--data is required to measure")?;
-    let mut model = Model::weights_from_file(&args.model)?;
-    if !args.fused_phases.is_empty() {
-        let phases: Vec<_> = args.fused_phases.iter().map(|&p| usize::from(p)).collect();
-        model = model.with_fused_pen(&phases, args.fused_mib)?;
-        println!(
-            "fused first-layer bytes: {}",
-            model.pattern().fused_pen_bytes()
-        );
-    }
+    let model = Model::weights_from_file(&args.model)?;
     let mut jobs: Vec<(u8, Vec<(usize, Board)>)> = Vec::new();
     for empties in args.empties.first..=args.empties.last {
         let stones = 64 - empties;

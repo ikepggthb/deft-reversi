@@ -93,30 +93,6 @@ impl Features {
     }
 }
 
-/// 3 の累乗（1, 9, 27, 729）での除算をコンパイル時定数乗算シフトへ展開します。
-#[inline(always)]
-fn div_pow3_u16(v: u16, div: u16) -> u16 {
-    match div {
-        1 => v,
-        9 => v / 9,
-        27 => v / 27,
-        729 => v / 729,
-        _ => v / div,
-    }
-}
-
-/// 差分状態 `state.current` から 10 種（40 特徴量）の NN 埋め込みインデックスを直接切り出します。
-#[inline]
-fn nn_patterns_from_state(current: &[u16]) -> [u32; NN_FEATURE_COUNT] {
-    let mut out = [0u32; NN_FEATURE_COUNT];
-    for (k, &(lin_p, div, _)) in NN_PATTERN_MAP.iter().enumerate() {
-        let nn_off = NN_OFFSETS[k] as u32;
-        for r in 0..4 {
-            out[k * 4 + r] = nn_off + u32::from(div_pow3_u16(current[lin_p * 4 + r], div));
-        }
-    }
-    out
-}
 /// 空きマス数から 0..60 のフェーズインデックスを返します。
 fn phase_of(board: &Board) -> usize {
     usize::from(60u8.saturating_sub(board.empty_count())).min(59)
@@ -301,7 +277,6 @@ pub struct PatternModel {
     /// 各フェーズの補助ニューラルネット（線形重みと埋め込みを同一キャッシュラインへ統合したスラブ）。
     pen: Option<Arc<FusedPen>>,
     oriented: Option<Arc<oriented::OrientedNetwork>>,
-    fused: Arc<[Option<Arc<oriented::FusedPhase>>]>,
 }
 /// 1 フェーズ分の線形評価パラメータ（パターン重み・モビリティ重み・バイアス）です。
 #[derive(Clone)]
@@ -387,7 +362,6 @@ impl PatternModel {
             has_linear,
             pen: None,
             oriented: None,
-            fused: Vec::new().into(),
         })
     }
     /// 60 フェーズ分の補助ニューラルネットをモデルに付加します。
@@ -418,7 +392,6 @@ impl PatternModel {
             phases: metas.into_boxed_slice(),
         }));
         self.oriented = None;
-        self.fused = Vec::new().into();
         Ok(self)
     }
     /// 全フェーズ共有の状態埋め込みと、60 個の方向共有ヘッドを付加します。
@@ -430,66 +403,7 @@ impl PatternModel {
         network.ensure_packed();
         self.oriented = Some(Arc::new(network));
         self.pen = None;
-        self.fused = Vec::new().into();
         Ok(self)
-    }
-
-    /// 起動時に指定フェーズの埋め込み×第1層を融合します。重みと出力値は変えません。
-    /// 研究用の明示的なメモリ予算であり、読み込み時に自動では有効にしません。
-    #[cfg(feature = "tuning")]
-    pub fn with_fused_pen(
-        mut self,
-        phases: &[usize],
-        budget_mib: usize,
-    ) -> Result<Self, &'static str> {
-        let network = self
-            .oriented
-            .as_ref()
-            .ok_or("fusion requires an oriented PEN")?;
-        if network.architecture.w1_dirs() != 4 || network.architecture.block() > 16 {
-            return Err("PEN fusion is only supported for 4-dir block<=16 architectures");
-        }
-        let mut selected = [false; PHASE_COUNT];
-        for &p in phases {
-            if p >= PHASE_COUNT {
-                return Err("invalid fusion phase");
-            }
-            selected[p] = true;
-        }
-        let count = selected.iter().filter(|&&b| b).count();
-        if count == 0 {
-            self.fused = Vec::new().into();
-            return Ok(self);
-        }
-        let layout = network.fusion_layout();
-        let bytes = count
-            .checked_mul(layout.phase_bytes(network.architecture.block()))
-            .and_then(|n| n.checked_add(layout.index_bytes()))
-            .ok_or("fused PEN size overflow")?;
-        if bytes > budget_mib.saturating_mul(1024 * 1024) {
-            return Err("fused PEN exceeds memory budget; increase --fused-mib");
-        }
-        let tables = (0..PHASE_COUNT)
-            .map(|p| selected[p].then(|| Arc::new(network.fuse_phase(p, &layout))))
-            .collect::<Vec<_>>();
-        self.fused = tables.into();
-        Ok(self)
-    }
-
-    /// 融合表の実データ量（アロケータ・元モデルを含まないバイト数）。
-    #[cfg(feature = "tuning")]
-    pub fn fused_pen_bytes(&self) -> usize {
-        self.fused
-            .iter()
-            .flatten()
-            .map(|f| f.bytes())
-            .sum::<usize>()
-            + self
-                .fused
-                .iter()
-                .flatten()
-                .next()
-                .map_or(0, |f| f.index_bytes())
     }
     /// 補助ニューラルネットを保持しているかを返します。
     pub fn has_pen(&self) -> bool {
@@ -513,7 +427,6 @@ impl PatternModel {
             has_linear: false,
             pen: None,
             oriented: None,
-            fused: Vec::new().into(),
         }
     }
     /// 手番側から見た `board` の静的評価値（石差単位、-64..=64）を返します。
@@ -546,12 +459,6 @@ impl PatternModel {
         let (raw, _) = self.evaluate_raw(board, state, true);
         ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
     }
-    /// 差分更新された [`EvalState`] を用いて評価値を計算し、同時にモビリティ計算で求めた合法手マスクも返します。
-    #[cfg(test)]
-    pub(crate) fn evaluate_state_and_moves(&self, board: &Board, state: &EvalState) -> (i32, u64) {
-        let (raw, moves) = self.evaluate_raw(board, state, true);
-        (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
-    }
     /// 片側視点インデックスのみを用いて丸める前の評価値（1/128 石単位）と合法手マスクを返します。
     #[inline(always)]
     pub(crate) fn evaluate_raw_indices_and_moves(
@@ -579,18 +486,6 @@ impl PatternModel {
         let opponent_moves = board.get_opponent_moves();
         let my_m = moves.count_ones();
         let opp_m = opponent_moves.count_ones();
-        if let Some(network) = &self.oriented
-            && network.architecture.is_standalone()
-        {
-            let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
-            let raw = network.evaluate_direct_state(
-                phase,
-                &indices[..FEATURE_COUNT],
-                globals,
-                None,
-            );
-            return (raw, moves);
-        }
         let meta = &self.phase_meta[phase];
         let mob_idx = 64 + my_m as usize - opp_m as usize;
         // SAFETY: 合法手数は最大 33 のため `mob_idx` は常に `0..128` に収まります。
@@ -599,16 +494,10 @@ impl PatternModel {
         } else {
             0
         };
-        #[cfg(all(
-            feature = "direct-emb-i8",
-            feature = "direct-l2-i8",
-            feature = "nn-full-14"
-        ))]
         if use_pen
             && self.has_linear
             && self.pen.is_none()
             && let Some(network) = &self.oriented
-            && network.architecture == oriented::OrientedArchitecture::Direct128PwB6W2_16
         {
             let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
             raw += network.evaluate_m3_fused_linear(
@@ -651,30 +540,7 @@ impl PatternModel {
         }
         if use_pen && let Some(network) = &self.oriented {
             let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
-            if network.architecture.is_direct() {
-                raw += network.evaluate_direct_state(
-                    phase,
-                    &indices[..FEATURE_COUNT],
-                    globals,
-                    None,
-                );
-            } else if let Some(table) = self.fused.get(phase).and_then(Option::as_deref) {
-                let mut features = Features {
-                    phase,
-                    patterns: [0; FEATURE_COUNT],
-                    mobility: 0,
-                };
-                for (p, &offset) in PATTERN_OFFSETS.iter().enumerate() {
-                    let off = offset as u32;
-                    for r in 0..4 {
-                        features.patterns[p * 4 + r] = off + u32::from(indices[p * 4 + r]);
-                    }
-                }
-                raw += network.evaluate_fused(&features, globals, table);
-            } else {
-                let nn = nn_patterns_from_state(indices);
-                raw += network.evaluate_nn(&nn, phase, globals);
-            }
+            raw += network.evaluate_m3(phase, &indices[..FEATURE_COUNT], globals);
         }
         (raw, moves)
     }
@@ -836,7 +702,6 @@ impl PatternModel {
             has_linear,
             pen: None,
             oriented: None,
-            fused: Vec::new().into(),
         })
     }
 }

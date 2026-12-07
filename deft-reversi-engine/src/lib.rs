@@ -67,7 +67,7 @@ pub use {
         NN_WEIGHT_COUNT, PATTERN_COUNT, PATTERN_WEIGHT_COUNT, PEN_DIM, PEN_GLOBALS, PEN_HIDDEN,
         PEN_INPUTS, PHASE_COUNT, PatternModel, PatternPhase, PenPhase, global_inputs,
         mirror_weights, nn_table_sizes,
-        oriented::{OrientedArchitecture, OrientedNetwork, OrientedPass},
+        oriented::{OrientedArchitecture, OrientedNetwork},
         pattern_table_sizes,
     },
     search::{ProbCutRule, ProbCutSigmas},

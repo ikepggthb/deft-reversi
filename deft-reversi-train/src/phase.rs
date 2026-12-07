@@ -219,6 +219,11 @@ impl PhaseWeights {
         self.patterns.as_mut_ptr()
     }
 
+    /// チェックポイント互換性検査用にパターン重み要素数を返す。
+    pub(crate) fn pattern_len(&self) -> usize {
+        self.patterns.len()
+    }
+
     /// 1 サンプル分のモビリティ重みとバイアスのみを更新する（パターン重みは並列更新済み）。
     #[inline]
     pub(crate) fn update_mobility_and_bias(&mut self, f: &Features, grad: f32, s: &Settings) {

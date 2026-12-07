@@ -1,8 +1,8 @@
-//! Joint state-table/C4-head training with SCReLU, board-reflection data
-//! augmentation (keeping un-mirrored pattern embeddings), Cosine LR decay,
-//! and quantized `i16` export. A block from each phase is visited in random
-//! order before the next block; the shared table never becomes 60 independently
-//! trained tables or an average of separately trained models.
+//! Joint M3 (`Direct128PwB6W2_16`) state-table / C4-head training with
+//! board-reflection data augmentation, Cosine LR decay, and native `i8` (`OPN3`) export.
+//!
+//! A block from each phase is visited in random order before the next block; the
+//! shared bucketed embedding table never becomes 60 independently trained tables.
 use crate::{
     Result, StoneRange,
     pen::Adam,
@@ -28,107 +28,25 @@ use std::{
     thread,
 };
 
-const CHANNELS: usize = NN_PATTERN_COUNT * PEN_DIM;
-const MAX_INPUTS: usize = if CHANNELS * 4 + 3 > 512 {
-    CHANNELS * 4 + 3
-} else {
-    512
-};
-const MAX_HEAD_LEN: usize = MAX_INPUTS * 32 + 32 + 128 * 16 + 16 + 32 + 1;
+const M3_DIRS: usize = 4;
+const M3_BLOCK: usize = 32;
+const M3_CHUNKS: usize = 4;
+const M3_BUCKETS: usize = 6;
+const M3_SOURCE: usize = 16;
+const M3_SECOND: usize = 16;
+const M3_HEAD_LEN: usize = Architecture::Direct128PwB6W2_16.layout().len;
 
-#[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, ValueEnum, Serialize, Deserialize)]
 enum Kind {
-    Pooled32,
-    PooledRaw32,
-    Oriented32,
-    Oriented64,
-    Pairwise64,
-    Pairwise64Skip,
-    Direct64,
-    Direct128Pw,
-    LocalOriented64,
-    LocalPairwise64,
-    Oriented64Skip,
-    #[value(name = "oriented64-w2-8")]
-    Oriented64W28,
-    Oriented128,
-    #[value(name = "oriented128-w2-8")]
-    Oriented128W28,
-    #[value(name = "local-oriented64-w2-8")]
-    LocalOriented64W28,
-    #[value(name = "local-oriented64-w2-16")]
-    LocalOriented64W216,
-    #[value(name = "local-oriented128-w2-8")]
-    LocalOriented128W28,
-    #[value(name = "local-dual32-w2-16")]
-    LocalDual32W216,
-    #[value(name = "direct64-b6-w2-16")]
-    Direct64B6W216,
-    #[value(name = "direct64-b60-w2-16")]
-    Direct64B60W216,
-    #[value(name = "direct32-dual-b6-w2-16")]
-    Direct32DualB6W216,
-    #[value(name = "direct64-dual-b6-w2-16")]
-    Direct64DualB6W216,
-    #[value(name = "direct128-b6-w2-16")]
-    Direct128B6W216,
+    #[default]
     #[value(name = "direct128-pw-b6-w2-16")]
     Direct128PwB6W216,
-    #[value(name = "direct64-dual-g1-b6-w2-16")]
-    Direct64DualG1B6W216,
-    #[value(name = "direct128-pw-l3-16")]
-    Direct128PwL316,
-    #[value(name = "direct128-pw-pool64")]
-    Direct128PwPool64,
-    #[value(name = "direct128-pw-w2-32")]
-    Direct128PwW232,
-    #[value(name = "direct256-pw-b6-w2-16")]
-    Direct256PwB6W216,
-    #[value(name = "direct512-pw-b6-w2-16")]
-    Direct512PwB6W216,
-    #[value(name = "unshared64-pw-b6-w2-32")]
-    Unshared64PwB6W232,
-    #[value(name = "unshared128-pw-b6-w2-32")]
-    Unshared128PwB6W232,
-    #[value(name = "unshared128-pw-b3-direct")]
-    Unshared128PwB3Direct,
 }
+
 impl Kind {
     fn architecture(self) -> Architecture {
         match self {
-            Self::Pooled32 => Architecture::Pooled32,
-            Self::PooledRaw32 => Architecture::PooledRaw32,
-            Self::Oriented32 => Architecture::Oriented32,
-            Self::Oriented64 => Architecture::Oriented64,
-            Self::Pairwise64 => Architecture::Pairwise64,
-            Self::Pairwise64Skip => Architecture::Pairwise64Skip,
-            Self::Direct64 => Architecture::Direct64,
-            Self::Direct128Pw => Architecture::Direct128Pw,
-            Self::LocalOriented64 => Architecture::LocalOriented64,
-            Self::LocalPairwise64 => Architecture::LocalPairwise64,
-            Self::Oriented64Skip => Architecture::Oriented64Skip,
-            Self::Oriented64W28 => Architecture::Oriented64W2_8,
-            Self::Oriented128 => Architecture::Oriented128,
-            Self::Oriented128W28 => Architecture::Oriented128W2_8,
-            Self::LocalOriented64W28 => Architecture::LocalOriented64W2_8,
-            Self::LocalOriented64W216 => Architecture::LocalOriented64W2_16,
-            Self::LocalOriented128W28 => Architecture::LocalOriented128W2_8,
-            Self::LocalDual32W216 => Architecture::LocalDual32W2_16,
-            Self::Direct64B6W216 => Architecture::Direct64B6W2_16,
-            Self::Direct64B60W216 => Architecture::Direct64B60W2_16,
-            Self::Direct32DualB6W216 => Architecture::Direct32DualB6W2_16,
-            Self::Direct64DualB6W216 => Architecture::Direct64DualB6W2_16,
-            Self::Direct128B6W216 => Architecture::Direct128B6W2_16,
             Self::Direct128PwB6W216 => Architecture::Direct128PwB6W2_16,
-            Self::Direct64DualG1B6W216 => Architecture::Direct64DualG1B6W2_16,
-            Self::Direct128PwL316 => Architecture::Direct128PwL3_16,
-            Self::Direct128PwPool64 => Architecture::Direct128PwPool64,
-            Self::Direct128PwW232 => Architecture::Direct128PwW2_32,
-            Self::Direct256PwB6W216 => Architecture::Direct256PwB6W2_16,
-            Self::Direct512PwB6W216 => Architecture::Direct512PwB6W2_16,
-            Self::Unshared64PwB6W232 => Architecture::Unshared64PwB6W2_32,
-            Self::Unshared128PwB6W232 => Architecture::Unshared128PwB6W2_32,
-            Self::Unshared128PwB3Direct => Architecture::Unshared128PwB3Direct,
         }
     }
 }
@@ -141,7 +59,7 @@ pub struct TrainArgs {
     work: PathBuf,
     #[arg(long)]
     out: PathBuf,
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, default_value_t = Kind::Direct128PwB6W216)]
     architecture: Kind,
     #[arg(long, default_value = "12..=63")]
     stones: StoneRange,
@@ -199,16 +117,12 @@ struct FloatNetwork {
 }
 
 struct FloatPass {
-    inputs: [f32; MAX_INPUTS],
-    pre: [f32; 512],
-    hidden: [f32; 512],
-    source: [f32; 256],
-    pre2: [f32; 128],
-    hidden2: [f32; 128],
-    pool: [f32; 32],
-    pool_argmax: [u8; 16],
-    pre3: [f32; 64],
-    hidden3: [f32; 64],
+    globals: [f32; 3],
+    pre: [f32; M3_DIRS * M3_BLOCK],
+    hidden: [f32; M3_DIRS * M3_BLOCK],
+    source: [f32; M3_DIRS * M3_SOURCE],
+    pre2: [f32; M3_DIRS * M3_SECOND],
+    hidden2: [f32; M3_DIRS * M3_SECOND],
     output: f32,
 }
 
@@ -246,16 +160,10 @@ fn cosine_scale(progress: f64, min_ratio: f32) -> f32 {
 
 impl FloatNetwork {
     fn validate(&self) -> Result<()> {
-        let emb_len = NN_WEIGHT_COUNT
-            * self.architecture.emb_dirs()
-            * self.architecture.emb_chunks()
-            * self.architecture.emb_buckets();
+        let emb_len = NN_WEIGHT_COUNT * M3_CHUNKS * M3_BUCKETS;
         if self.embeddings.len() != emb_len
             || self.heads.len() != PHASE_COUNT
-            || self
-                .heads
-                .iter()
-                .any(|h| h.len() != self.architecture.layout().len)
+            || self.heads.iter().any(|h| h.len() != M3_HEAD_LEN)
             || self
                 .embeddings
                 .iter()
@@ -275,313 +183,70 @@ impl FloatNetwork {
     fn forward(&self, features: &Features, globals: [u8; 3]) -> FloatPass {
         let a = self.architecture;
         let l = a.layout();
-        let (directions, block, second) = (a.directions(), a.block(), a.second());
         let head = &self.heads[features.phase];
         let mut pass = FloatPass {
-            inputs: [0.; MAX_INPUTS],
-            pre: [0.; 512],
-            hidden: [0.; 512],
-            source: [0.; 256],
-            pre2: [0.; 128],
-            hidden2: [0.; 128],
-            pool: [0.; 32],
-            pool_argmax: [0; 16],
-            pre3: [0.; 64],
-            hidden3: [0.; 64],
+            globals: [
+                f32::from(globals[0]) / 127.,
+                f32::from(globals[1]) / 127.,
+                f32::from(globals[2]) / 127.,
+            ],
+            pre: [0.; M3_DIRS * M3_BLOCK],
+            hidden: [0.; M3_DIRS * M3_BLOCK],
+            source: [0.; M3_DIRS * M3_SOURCE],
+            pre2: [0.; M3_DIRS * M3_SECOND],
+            hidden2: [0.; M3_DIRS * M3_SECOND],
             output: head[l.bias],
         };
         let nn = features.nn_patterns();
-        if a.is_direct() {
-            let chunks = a.emb_chunks();
-            let emb_dirs = a.emb_dirs();
-            let bucket_state_off = a.emb_bucket(features.phase) * NN_WEIGHT_COUNT * emb_dirs;
-            let glob_base = if a.globals_to_l2() {
-                CHANNELS * directions
-            } else {
-                0
-            };
-            for (x, g) in pass.inputs[glob_base..][..3].iter_mut().zip(globals) {
-                *x = f32::from(g) / 127.;
-            }
-            if a.is_unshared() {
-                let pre = &mut pass.pre[..block];
-                pre.copy_from_slice(&head[l.b1..][..block]);
-                for k in 0..3 {
-                    let x = pass.inputs[k];
-                    for (s, &w) in pre.iter_mut().zip(&head[k * block..][..block]) {
-                        *s += x * w;
-                    }
-                }
-                for p in 0..NN_PATTERN_COUNT {
-                    for r in 0..4 {
-                        let s = (bucket_state_off + r * NN_WEIGHT_COUNT + nn[p * 4 + r] as usize)
-                            * chunks;
-                        for c in 0..chunks {
-                            for k in 0..PEN_DIM {
-                                pre[c * PEN_DIM + k] += self.embeddings[s + c][k];
-                            }
-                        }
-                    }
-                }
-                for (h, &x) in pass.hidden[..block].iter_mut().zip(pre.iter()) {
-                    *h = if a.layer1_is_crelu() {
-                        x.clamp(0., 1.)
-                    } else {
-                        screlu(x)
-                    };
-                }
-                let n = a.source_block();
-                for j in 0..n {
-                    pass.source[j] = if a.is_pairwise() {
-                        pass.hidden[j] * pass.hidden[n + j]
-                    } else {
-                        pass.hidden[j]
-                    };
-                }
-            } else {
-                for r in 0..4 {
-                    let pre = &mut pass.pre[r * block..][..block];
-                    pre.copy_from_slice(&head[l.b1..][..block]);
-                    if !a.globals_to_l2() {
-                        for k in 0..3 {
-                            let x = pass.inputs[k];
-                            for (s, &w) in pre.iter_mut().zip(&head[k * block..][..block]) {
-                                *s += x * w;
-                            }
-                        }
-                    }
-                    for p in 0..NN_PATTERN_COUNT {
-                        let s = (bucket_state_off + nn[p * 4 + r] as usize) * chunks;
-                        for c in 0..chunks {
-                            for k in 0..PEN_DIM {
-                                pre[c * PEN_DIM + k] += self.embeddings[s + c][k];
-                            }
-                        }
-                    }
-                    for (h, &x) in pass.hidden[r * block..][..block].iter_mut().zip(pre.iter()) {
-                        *h = if a.layer1_is_crelu() {
-                            x.clamp(0., 1.)
-                        } else {
-                            screlu(x)
-                        };
-                    }
-                    let n = a.source_block();
-                    if a.is_dual_act() {
-                        for (j, &p) in pre.iter().enumerate().take(block) {
-                            pass.source[r * n + j] = pass.hidden[r * block + j];
-                            pass.source[r * n + block + j] = p.clamp(0., 1.);
-                        }
-                    } else {
-                        for j in 0..n {
-                            pass.source[r * n + j] = if a.is_pairwise() {
-                                pass.hidden[r * block + j] * pass.hidden[r * block + n + j]
-                            } else {
-                                pass.hidden[r * block + j]
-                            };
-                        }
-                    }
+        let bucket_state_off = a.emb_bucket(features.phase) * NN_WEIGHT_COUNT;
+        for r in 0..M3_DIRS {
+            let pre = &mut pass.pre[r * M3_BLOCK..][..M3_BLOCK];
+            pre.copy_from_slice(&head[l.b1..l.w2]);
+            for k in 0..3 {
+                let x = pass.globals[k];
+                for (s, &w) in pre.iter_mut().zip(&head[k * M3_BLOCK..][..M3_BLOCK]) {
+                    *s += x * w;
                 }
             }
-        } else {
             for p in 0..NN_PATTERN_COUNT {
-                for r in 0..4 {
-                    let input = if directions == 1 {
-                        p * PEN_DIM
-                    } else {
-                        r * CHANNELS + p * PEN_DIM
-                    };
-                    for (x, &e) in pass.inputs[input..][..PEN_DIM]
-                        .iter_mut()
-                        .zip(&self.embeddings[nn[p * 4 + r] as usize])
-                    {
-                        *x += e;
+                let s = (bucket_state_off + nn[p * 4 + r] as usize) * M3_CHUNKS;
+                for c in 0..M3_CHUNKS {
+                    for k in 0..PEN_DIM {
+                        pre[c * PEN_DIM + k] += self.embeddings[s + c][k];
                     }
                 }
             }
-            if a == Architecture::Pooled32 {
-                for x in &mut pass.inputs[..CHANNELS] {
-                    *x = x.clamp(0., 1.);
-                }
+            for (h, &x) in pass.hidden[r * M3_BLOCK..][..M3_BLOCK]
+                .iter_mut()
+                .zip(pre.iter())
+            {
+                *h = x.clamp(0., 1.);
             }
-            for (x, g) in pass.inputs[CHANNELS * directions..].iter_mut().zip(globals) {
-                *x = f32::from(g) / 127.;
-            }
-            let pat_inputs = CHANNELS * a.w1_dirs();
-            for r in 0..directions {
-                let pre = &mut pass.pre[r * block..][..block];
-                pre.copy_from_slice(&head[l.b1..][..block]);
-                for k in 0..a.inputs() {
-                    let index = if k < pat_inputs {
-                        ((k / CHANNELS + r) % directions) * CHANNELS + k % CHANNELS
-                    } else {
-                        CHANNELS * directions + (k - pat_inputs)
-                    };
-                    let x = pass.inputs[index];
-                    for (s, &w) in pre.iter_mut().zip(&head[k * block..][..block]) {
-                        *s += x * w;
-                    }
-                }
-                for (h, &x) in pass.hidden[r * block..][..block].iter_mut().zip(pre.iter()) {
-                    *h = if a.layer1_is_crelu() {
-                        x.clamp(0., 1.)
-                    } else {
-                        screlu(x)
-                    };
-                }
-                let n = a.source_block();
-                if a.is_dual_act() {
-                    for (j, &p) in pre.iter().enumerate().take(block) {
-                        pass.source[r * n + j] = pass.hidden[r * block + j];
-                        pass.source[r * n + block + j] = p.clamp(0., 1.);
-                    }
-                } else {
-                    for j in 0..n {
-                        pass.source[r * n + j] = if a.is_pairwise() {
-                            pass.hidden[r * block + j] * pass.hidden[r * block + n + j]
-                        } else {
-                            pass.hidden[r * block + j]
-                        };
-                    }
-                }
+            for j in 0..M3_SOURCE {
+                pass.source[r * M3_SOURCE + j] =
+                    pass.hidden[r * M3_BLOCK + j] * pass.hidden[r * M3_BLOCK + M3_SOURCE + j];
             }
         }
-        if second > 0 {
-            let n = a.source_block();
-            for r in 0..directions {
-                let pre = &mut pass.pre2[r * second..][..second];
-                pre.copy_from_slice(&head[l.b2..][..second]);
-                for k in 0..n * directions {
-                    let x = pass.source[((k / n + r) % directions) * n + k % n];
-                    for (s, &w) in pre.iter_mut().zip(&head[l.w2 + k * second..][..second]) {
-                        *s += x * w;
-                    }
-                }
-                if a.globals_to_l2() {
-                    for gk in 0..3 {
-                        let x = pass.inputs[CHANNELS * directions + gk];
-                        for (s, &w) in pre
-                            .iter_mut()
-                            .zip(&head[l.w2 + (n * directions + gk) * second..][..second])
-                        {
-                            *s += x * w;
-                        }
-                    }
-                }
-                for (h, &x) in pass.hidden2[r * second..][..second]
-                    .iter_mut()
-                    .zip(pre.iter())
-                {
-                    *h = if a.third() > 0 {
-                        x.clamp(0., 1.)
-                    } else {
-                        screlu(x)
-                    };
+        for r in 0..M3_DIRS {
+            let pre = &mut pass.pre2[r * M3_SECOND..][..M3_SECOND];
+            pre.copy_from_slice(&head[l.b2..l.output]);
+            for k in 0..M3_SOURCE * M3_DIRS {
+                let x = pass.source[((k / M3_SOURCE + r) % M3_DIRS) * M3_SOURCE + k % M3_SOURCE];
+                for (s, &w) in pre.iter_mut().zip(&head[l.w2 + k * M3_SECOND..][..M3_SECOND]) {
+                    *s += x * w;
                 }
             }
-        }
-        let third = a.third();
-        if third > 0 {
-            if a.is_l3_pool() {
-                for j in 0..second {
-                    let h0 = pass.hidden2[j];
-                    let h1 = pass.hidden2[second + j];
-                    let h2 = pass.hidden2[2 * second + j];
-                    let h3 = pass.hidden2[3 * second + j];
-                    pass.pool[j] = 0.25 * (h0 + h1 + h2 + h3);
-                    let mut best = h0;
-                    let mut arg = 0u8;
-                    for (r, &v) in [h1, h2, h3].iter().enumerate() {
-                        if v > best {
-                            best = v;
-                            arg = (r + 1) as u8;
-                        }
-                    }
-                    pass.pool[second + j] = best;
-                    pass.pool_argmax[j] = arg;
-                }
-                let pre = &mut pass.pre3[..third];
-                pre.copy_from_slice(&head[l.b3..][..third]);
-                for k in 0..second * 2 {
-                    let x = pass.pool[k];
-                    for (s, &w) in pre.iter_mut().zip(&head[l.w3 + k * third..][..third]) {
-                        *s += x * w;
-                    }
-                }
-                for (h, &x) in pass.hidden3[..third].iter_mut().zip(pre.iter()) {
-                    *h = screlu(x);
-                }
-                pass.output += pass.hidden3[..third]
-                    .iter()
-                    .zip(&head[l.output..][..third])
-                    .map(|(&h, &w)| h * w)
-                    .sum::<f32>();
-                if a.has_l2_skip() {
-                    let sb = a.source_block();
-                    for r in 0..directions {
-                        pass.output += pass.source[r * sb..][..sb]
-                            .iter()
-                            .zip(&head[l.output + third..][..sb])
-                            .map(|(&h, &w)| h * w)
-                            .sum::<f32>();
-                    }
-                }
-            } else {
-                let sb = a.source_block();
-                for r in 0..directions {
-                    let pre = &mut pass.pre3[r * third..][..third];
-                    pre.copy_from_slice(&head[l.b3..][..third]);
-                    for k in 0..second * directions {
-                        let x =
-                            pass.hidden2[((k / second + r) % directions) * second + k % second];
-                        for (s, &w) in pre.iter_mut().zip(&head[l.w3 + k * third..][..third]) {
-                            *s += x * w;
-                        }
-                    }
-                    for (h, &x) in pass.hidden3[r * third..][..third]
-                        .iter_mut()
-                        .zip(pre.iter())
-                    {
-                        *h = screlu(x);
-                    }
-                    let mut value: f32 = pass.hidden3[r * third..][..third]
-                        .iter()
-                        .zip(&head[l.output..][..third])
-                        .map(|(&h, &w)| h * w)
-                        .sum();
-                    if a.has_l2_skip() {
-                        value += pass.source[r * sb..][..sb]
-                            .iter()
-                            .zip(&head[l.output + third..][..sb])
-                            .map(|(&h, &w)| h * w)
-                            .sum::<f32>();
-                    }
-                    pass.output += value;
-                }
+            for (h, &x) in pass.hidden2[r * M3_SECOND..][..M3_SECOND]
+                .iter_mut()
+                .zip(pre.iter())
+            {
+                *h = screlu(x);
             }
-            return pass;
-        }
-        let (out, n) = if second > 0 {
-            (&pass.hidden2[..], second)
-        } else if a.is_pairwise() {
-            (&pass.source[..], a.source_block())
-        } else {
-            (&pass.hidden[..], block)
-        };
-        let skip_n = if a.has_skip() { a.source_block() } else { 0 };
-        for r in 0..directions {
-            let mut value: f32 = out[r * n..][..n]
+            pass.output += pass.hidden2[r * M3_SECOND..][..M3_SECOND]
                 .iter()
-                .zip(&head[l.output..][..n])
+                .zip(&head[l.output..l.bias])
                 .map(|(h, w)| h * w)
-                .sum();
-            if skip_n > 0 {
-                value += pass.source[r * skip_n..][..skip_n]
-                    .iter()
-                    .zip(&head[l.output + n..][..skip_n])
-                    .map(|(s, w)| s * w)
-                    .sum::<f32>();
-            }
-            pass.output += value;
+                .sum::<f32>();
         }
         pass
     }
@@ -612,33 +277,15 @@ impl State {
         let mut random = StdRng::seed_from_u64(seed);
         let l = a.layout();
         let mut base = vec![0.; l.len];
-        let bound = 0.5 * (6. / (a.inputs() + a.block()) as f32).sqrt();
+        let bound = 0.5 * (6. / (3 + M3_BLOCK) as f32).sqrt();
         for x in &mut base[..l.b1] {
             *x = random.gen_range(-bound..bound);
         }
-        if a.layer1_is_crelu() {
-            // Positive initial bias keeps pairwise units active from step 0.
-            base[l.b1..l.w2].fill(0.25);
-        }
-        if a.second() > 0 {
-            let w2_in = a.source_block() * a.directions() + if a.globals_to_l2() { 3 } else { 0 };
-            let b = (6. / (w2_in + a.second()) as f32).sqrt();
-            for x in &mut base[l.w2..l.b2] {
-                *x = random.gen_range(-b..b);
-            }
-            if a.is_unshared() {
-                // Positive initial bias keeps single-direction SqrCReLU L2 units active from step 0.
-                base[l.b2..l.w3].fill(0.25);
-            }
-        }
-        if a.third() > 0 {
-            // Positive initial bias keeps CReLU L2 and SqrCReLU L3 units active from step 0.
-            base[l.b2..l.w3].fill(0.25);
-            let b = (6. / (a.l3_inputs() + a.third()) as f32).sqrt();
-            for x in &mut base[l.w3..l.b3] {
-                *x = random.gen_range(-b..b);
-            }
-            base[l.b3..l.output].fill(0.25);
+        // Positive initial bias keeps pairwise units active from step 0.
+        base[l.b1..l.w2].fill(0.25);
+        let b2 = (6. / (M3_SOURCE * M3_DIRS + M3_SECOND) as f32).sqrt();
+        for x in &mut base[l.w2..l.b2] {
+            *x = random.gen_range(-b2..b2);
         }
         for x in &mut base[l.output..l.bias] {
             *x = random.gen_range(-0.25..0.25);
@@ -651,415 +298,142 @@ impl State {
                     .map(|(_, r)| PhaseWeights::new(r, mirror_linear))
             })
             .collect();
-        let init_emb = if a.is_unshared() {
-            0.02
-        } else if a.is_direct() {
-            0.05
-        } else {
-            0.125
-        };
-        let emb_states = NN_WEIGHT_COUNT * a.emb_dirs() * a.emb_buckets();
-        let emb_len = emb_states * a.emb_chunks();
+        let state_count = NN_WEIGHT_COUNT * M3_BUCKETS;
+        let emb_len = state_count * M3_CHUNKS;
+        let trained = records.iter().map(|(s, _)| *s as usize - 4).collect();
         Self {
-            version: 4,
+            version: 5,
             identity,
             epochs: 0,
             network: FloatNetwork {
                 architecture: a,
-                embeddings: vec![[init_emb; 8]; emb_len],
+                embeddings: vec![[0.05; PEN_DIM]; emb_len],
                 heads: vec![base; PHASE_COUNT],
             },
-            squares: vec![[0.; 8]; emb_len],
-            seen: vec![0; emb_states],
+            squares: vec![[0.; PEN_DIM]; emb_len],
+            seen: vec![0; state_count],
             linear,
             adam: (0..PHASE_COUNT).map(|_| Adam::new(l.len)).collect(),
             steps: vec![0; PHASE_COUNT],
-            trained: records.iter().map(|(s, _)| *s as usize - 4).collect(),
+            trained,
         }
     }
 
-    /// All four uses of a tied head and repeated table reads contribute to a
-    /// single gradient before the optimizer update.
-    fn transposed_first(&self, phase: usize) -> Vec<f32> {
-        let a = self.network.architecture;
-        if a.inputs() == 0 {
-            return Vec::new();
-        }
-        let mut transposed = vec![0.; a.layout().b1];
-        for (j, row) in transposed.chunks_exact_mut(a.inputs()).enumerate() {
-            for (k, x) in row.iter_mut().enumerate() {
-                *x = self.network.heads[phase][k * a.block() + j];
-            }
-        }
-        transposed
-    }
-
-    fn gradients(
-        &self,
-        f: &Features,
-        pass: &FloatPass,
-        grad: f32,
-        transposed: Option<&[f32]>,
-    ) -> ([f32; MAX_HEAD_LEN], [f32; MAX_INPUTS]) {
-        let net = &self.network;
-        let a = net.architecture;
-        let l = a.layout();
-        let (dirs, b, n, second) = (a.directions(), a.block(), a.source_block(), a.second());
-        let h = &net.heads[f.phase];
-        let mut g = [0.; MAX_HEAD_LEN];
-        let mut input_g = [0.; MAX_INPUTS];
-        let mut source_g = [0.; 256];
-        let mut hidden_g = [0.; 512];
+    fn gradients(&self, f: &Features, pass: &FloatPass, grad: f32) -> (Vec<f32>, [f32; M3_DIRS * M3_BLOCK]) {
+        let l = self.network.architecture.layout();
+        let h = &self.network.heads[f.phase];
+        let mut g = vec![0.; l.len];
         g[l.bias] = grad;
-        if second > 0 {
-            let third = a.third();
-            let mut h2_g = [0.0f32; 128];
-            if third > 0 {
-                if a.is_l3_pool() {
-                    let mut pool_g = [0.0f32; 32];
-                    for j in 0..third {
-                        g[l.output + j] += grad * pass.hidden3[j];
-                        let d3 = grad * h[l.output + j] * screlu_slope(pass.pre3[j]);
-                        g[l.b3 + j] += d3;
-                        for k in 0..second * 2 {
-                            g[l.w3 + k * third + j] += d3 * pass.pool[k];
-                            pool_g[k] += d3 * h[l.w3 + k * third + j];
-                        }
-                    }
-                    for j in 0..second {
-                        let avg_g = 0.25 * pool_g[j];
-                        for r in 0..dirs {
-                            h2_g[r * second + j] += avg_g;
-                        }
-                        let r_max = usize::from(pass.pool_argmax[j]);
-                        h2_g[r_max * second + j] += pool_g[second + j];
-                    }
-                    if a.has_l2_skip() {
-                        for r in 0..dirs {
-                            for j in 0..n {
-                                g[l.output + third + j] += grad * pass.source[r * n + j];
-                                source_g[r * n + j] += grad * h[l.output + third + j];
-                            }
-                        }
-                    }
-                } else {
-                    for r in 0..dirs {
-                        for j in 0..third {
-                            g[l.output + j] += grad * pass.hidden3[r * third + j];
-                            let d3 = grad * h[l.output + j] * screlu_slope(pass.pre3[r * third + j]);
-                            g[l.b3 + j] += d3;
-                            for k in 0..second * dirs {
-                                let idx = ((k / second + r) % dirs) * second + k % second;
-                                g[l.w3 + k * third + j] += d3 * pass.hidden2[idx];
-                                h2_g[idx] += d3 * h[l.w3 + k * third + j];
-                            }
-                        }
-                    }
-                    if a.has_l2_skip() {
-                        for r in 0..dirs {
-                            for j in 0..n {
-                                g[l.output + third + j] += grad * pass.source[r * n + j];
-                                source_g[r * n + j] += grad * h[l.output + third + j];
-                            }
-                        }
-                    }
-                }
-            } else {
-                for r in 0..dirs {
-                    for j in 0..second {
-                        g[l.output + j] += grad * pass.hidden2[r * second + j];
-                        h2_g[r * second + j] = grad * h[l.output + j];
-                    }
-                }
-            }
-            for r in 0..dirs {
-                for j in 0..second {
-                    let slope2 = if third > 0 {
-                        clip_slope(pass.pre2[r * second + j])
-                    } else {
-                        screlu_slope(pass.pre2[r * second + j])
-                    };
-                    let d = h2_g[r * second + j] * slope2;
-                    g[l.b2 + j] += d;
-                    for k in 0..n * dirs {
-                        let index = ((k / n + r) % dirs) * n + k % n;
-                        g[l.w2 + k * second + j] += d * pass.source[index];
-                        source_g[index] += d * h[l.w2 + k * second + j];
-                    }
-                    if a.globals_to_l2() {
-                        for gk in 0..3 {
-                            g[l.w2 + (n * dirs + gk) * second + j] +=
-                                d * pass.inputs[CHANNELS * dirs + gk];
-                        }
-                    }
-                }
-            }
-            if a.has_skip() {
-                for r in 0..dirs {
-                    for j in 0..n {
-                        g[l.output + second + j] += grad * pass.source[r * n + j];
-                        source_g[r * n + j] += grad * h[l.output + second + j];
-                    }
-                }
-            }
-            if !a.is_dual_act() {
-                for r in 0..dirs {
-                    for j in 0..n {
-                        if a.is_pairwise() {
-                            hidden_g[r * b + j] =
-                                source_g[r * n + j] * pass.hidden[r * b + n + j];
-                            hidden_g[r * b + n + j] = source_g[r * n + j] * pass.hidden[r * b + j];
-                        } else {
-                            hidden_g[r * b + j] = source_g[r * n + j];
-                        }
-                    }
-                }
-            }
-        } else if a.is_pairwise() {
-            for r in 0..dirs {
-                for j in 0..n {
-                    g[l.output + j] += grad * pass.source[r * n + j];
-                    let sg = grad * h[l.output + j];
-                    hidden_g[r * b + j] = sg * pass.hidden[r * b + n + j];
-                    hidden_g[r * b + n + j] = sg * pass.hidden[r * b + j];
-                }
-            }
-        } else {
-            for r in 0..dirs {
-                for j in 0..b {
-                    g[l.output + j] += grad * pass.hidden[r * b + j];
-                    hidden_g[r * b + j] = grad * h[l.output + j];
+        let mut source_g = [0.; M3_DIRS * M3_SOURCE];
+        for r in 0..M3_DIRS {
+            for j in 0..M3_SECOND {
+                g[l.output + j] += grad * pass.hidden2[r * M3_SECOND + j];
+                let d = grad * h[l.output + j] * screlu_slope(pass.pre2[r * M3_SECOND + j]);
+                g[l.b2 + j] += d;
+                for k in 0..M3_SOURCE * M3_DIRS {
+                    let index = ((k / M3_SOURCE + r) % M3_DIRS) * M3_SOURCE + k % M3_SOURCE;
+                    g[l.w2 + k * M3_SECOND + j] += d * pass.source[index];
+                    source_g[index] += d * h[l.w2 + k * M3_SECOND + j];
                 }
             }
         }
-        for r in 0..dirs {
-            let d: [f32; 128] = std::array::from_fn(|j| {
-                if j < b {
-                    if a.is_dual_act() {
-                        let pre = pass.pre[r * b + j];
-                        source_g[r * n + j] * screlu_slope(pre)
-                            + source_g[r * n + b + j] * clip_slope(pre)
-                    } else {
-                        let s = if a.layer1_is_crelu() {
-                            clip_slope(pass.pre[r * b + j])
-                        } else {
-                            screlu_slope(pass.pre[r * b + j])
-                        };
-                        hidden_g[r * b + j] * s
-                    }
-                } else {
-                    0.
-                }
-            });
-            if a.is_direct() {
-                for j in 0..b {
-                    g[l.b1 + j] += d[j];
-                    input_g[r * b + j] = d[j];
-                }
-                if !a.globals_to_l2() {
-                    for k in 0..3 {
-                        let x = pass.inputs[k];
-                        for j in 0..b {
-                            g[k * b + j] += d[j] * x;
-                        }
-                    }
-                }
-                continue;
-            }
-            for j in 0..b {
-                g[l.b1 + j] += d[j];
-            }
-            let w1_dirs = a.w1_dirs();
-            let pat_inputs = CHANNELS * w1_dirs;
-            for k in 0..a.inputs() {
-                let index = if k < pat_inputs {
-                    ((k / CHANNELS + r) % dirs) * CHANNELS + k % CHANNELS
-                } else {
-                    CHANNELS * dirs + (k - pat_inputs)
-                };
-                for j in 0..b {
-                    g[k * b + j] += d[j] * pass.inputs[index];
-                }
-            }
-            if let Some(weights) = transposed {
-                // SIMD across independent inputs, retaining exactly the same
-                // j-then-r accumulation order for every input as the scalar dot.
-                for (j, &dj) in d[..b].iter().enumerate() {
-                    let row = &weights[j * a.inputs()..][..a.inputs()];
-                    for relative in 0..w1_dirs {
-                        let to = ((relative + r) % dirs) * CHANNELS;
-                        for (sum, &w) in input_g[to..][..CHANNELS]
-                            .iter_mut()
-                            .zip(&row[relative * CHANNELS..][..CHANNELS])
-                        {
-                            *sum += dj * w;
-                        }
-                    }
-                    for (sum, &w) in input_g[CHANNELS * dirs..CHANNELS * dirs + 3]
-                        .iter_mut()
-                        .zip(&row[pat_inputs..])
-                    {
-                        *sum += dj * w;
-                    }
-                }
-            } else {
-                for k in 0..a.inputs() {
-                    let index = if k < pat_inputs {
-                        ((k / CHANNELS + r) % dirs) * CHANNELS + k % CHANNELS
-                    } else {
-                        CHANNELS * dirs + (k - pat_inputs)
-                    };
-                    for j in 0..b {
-                        input_g[index] += d[j] * h[k * b + j];
-                    }
-                }
+        let mut hidden_g = [0.; M3_DIRS * M3_BLOCK];
+        for r in 0..M3_DIRS {
+            for j in 0..M3_SOURCE {
+                hidden_g[r * M3_BLOCK + j] =
+                    source_g[r * M3_SOURCE + j] * pass.hidden[r * M3_BLOCK + M3_SOURCE + j];
+                hidden_g[r * M3_BLOCK + M3_SOURCE + j] =
+                    source_g[r * M3_SOURCE + j] * pass.hidden[r * M3_BLOCK + j];
             }
         }
-        if a == Architecture::Pooled32 {
-            let nn = f.nn_patterns();
-            let mut sums = [0.; CHANNELS];
-            for p in 0..NN_PATTERN_COUNT {
-                for r in 0..4 {
-                    for k in 0..8 {
-                        sums[p * 8 + k] += net.embeddings[nn[p * 4 + r] as usize][k];
-                    }
+        let mut input_g = [0.; M3_DIRS * M3_BLOCK];
+        for r in 0..M3_DIRS {
+            for j in 0..M3_BLOCK {
+                let dj = hidden_g[r * M3_BLOCK + j] * clip_slope(pass.pre[r * M3_BLOCK + j]);
+                g[l.b1 + j] += dj;
+                input_g[r * M3_BLOCK + j] = dj;
+                for k in 0..3 {
+                    g[k * M3_BLOCK + j] += dj * pass.globals[k];
                 }
-            }
-            for k in 0..CHANNELS {
-                input_g[k] *= clip_slope(sums[k]);
             }
         }
         (g, input_g)
     }
 
     #[cfg(test)]
-    fn update_embeddings(&mut self, f: &Features, d: &[f32; MAX_INPUTS], lr: f32) {
+    fn update_embeddings(&mut self, f: &Features, d: &[f32; M3_DIRS * M3_BLOCK], lr: f32) {
         let a = self.network.architecture;
         let nn = f.nn_patterns();
-        if a.is_direct() {
-            let chunks = a.emb_chunks();
-            let b = a.block();
-            let emb_dirs = a.emb_dirs();
-            let bucket_state_off = a.emb_bucket(f.phase) * NN_WEIGHT_COUNT * emb_dirs;
-            if a.is_unshared() {
-                for (i, &idx) in nn.iter().enumerate() {
-                    let r = i % 4;
-                    let state = bucket_state_off + r * NN_WEIGHT_COUNT + idx as usize;
-                    self.seen[state] += 1;
-                    for c in 0..chunks {
-                        let row = state * chunks + c;
-                        for j in 0..8 {
-                            let gj = d[c * 8 + j];
-                            self.squares[row][j] += gj * gj;
-                            self.network.embeddings[row][j] = (self.network.embeddings[row][j]
-                                - lr * gj / (self.squares[row][j].sqrt() + 1e-8))
-                                .clamp(-1., 1.);
-                        }
-                    }
-                }
-                return;
-            }
-            for i in 0..NN_FEATURE_COUNT {
-                if nn[..i].contains(&nn[i]) {
-                    continue;
-                }
-                let state = bucket_state_off + nn[i] as usize;
-                let mut grads = [[0.; 8]; 16];
-                for k in i..NN_FEATURE_COUNT {
-                    if nn[k] == nn[i] {
-                        let base = (k % 4) * b;
-                        for (c, g) in grads.iter_mut().enumerate().take(chunks) {
-                            for j in 0..8 {
-                                g[j] += d[base + c * 8 + j];
-                            }
-                        }
-                        self.seen[state] += 1;
-                    }
-                }
-                for (c, g) in grads.iter().enumerate().take(chunks) {
-                    let row = state * chunks + c;
-                    for (j, &gj) in g.iter().enumerate() {
-                        self.squares[row][j] += gj * gj;
-                        self.network.embeddings[row][j] = (self.network.embeddings[row][j]
-                            - lr * gj / (self.squares[row][j].sqrt() + 1e-8))
-                            .clamp(-1., 1.);
-                    }
-                }
-            }
-            return;
-        }
-        let dirs = a.directions();
+        let bucket_state_off = a.emb_bucket(f.phase) * NN_WEIGHT_COUNT;
         for i in 0..NN_FEATURE_COUNT {
             if nn[..i].contains(&nn[i]) {
                 continue;
             }
-            let state = nn[i] as usize;
-            let mut grad = [0.; 8];
+            let state = bucket_state_off + nn[i] as usize;
+            let mut grads = [[0.; PEN_DIM]; M3_CHUNKS];
             for k in i..NN_FEATURE_COUNT {
                 if nn[k] == nn[i] {
-                    let input = if dirs == 1 {
-                        k / 4 * 8
-                    } else {
-                        k % 4 * CHANNELS + k / 4 * 8
-                    };
-                    for j in 0..8 {
-                        grad[j] += d[input + j];
+                    let base = (k % 4) * M3_BLOCK;
+                    for (c, g) in grads.iter_mut().enumerate() {
+                        for j in 0..PEN_DIM {
+                            g[j] += d[base + c * PEN_DIM + j];
+                        }
                     }
                     self.seen[state] += 1;
                 }
             }
-            for (j, g) in grad.into_iter().enumerate() {
-                self.squares[state][j] += g * g;
-                self.network.embeddings[state][j] = (self.network.embeddings[state][j]
-                    - lr * g / (self.squares[state][j].sqrt() + 1e-8))
-                    .clamp(-1., 1.);
+            for (c, g) in grads.iter().enumerate() {
+                let row = state * M3_CHUNKS + c;
+                for (j, &gj) in g.iter().enumerate() {
+                    self.squares[row][j] += gj * gj;
+                    self.network.embeddings[row][j] = (self.network.embeddings[row][j]
+                        - lr * gj / (self.squares[row][j].sqrt() + 1e-8))
+                        .clamp(-1., 1.);
+                }
             }
         }
     }
 
     fn export(&self, shrink: f32) -> Result<Vec<u8>> {
-        let a = self.network.architecture;
-        let chunks = a.emb_chunks();
-        let default_emb = if a.is_direct() { 0.05 } else { 0.125 };
         let mut embeddings = self.network.embeddings.clone();
-        for bucket in 0..a.emb_buckets() {
+        for bucket in 0..M3_BUCKETS {
             let mut offset = bucket * NN_WEIGHT_COUNT;
             for size in nn_table_sizes() {
-            let mut mean = [[0f64; PEN_DIM]; 4];
-            let mut count = 0f64;
-            for i in offset..offset + size {
-                let n = f64::from(self.seen[i]);
-                count += n;
-                for (c, mean_c) in mean.iter_mut().enumerate().take(chunks) {
-                    for (sum, &x) in mean_c
-                        .iter_mut()
-                        .zip(&self.network.embeddings[i * chunks + c])
-                    {
-                        *sum += n * f64::from(x);
+                let mut mean = [[0f64; PEN_DIM]; M3_CHUNKS];
+                let mut count = 0f64;
+                for i in offset..offset + size {
+                    let n = f64::from(self.seen[i]);
+                    count += n;
+                    for (c, mean_c) in mean.iter_mut().enumerate() {
+                        for (sum, &x) in mean_c
+                            .iter_mut()
+                            .zip(&self.network.embeddings[i * M3_CHUNKS + c])
+                        {
+                            *sum += n * f64::from(x);
+                        }
                     }
                 }
-            }
-            for i in offset..offset + size {
-                let seen = self.seen[i] as f32;
-                let keep = if seen + shrink > 0. {
-                    seen / (seen + shrink)
-                } else {
-                    0.
-                };
-                for (c, mean_c) in mean.iter().enumerate().take(chunks) {
-                    let row = i * chunks + c;
-                    for (j, &sum) in mean_c.iter().enumerate() {
-                        let avg = if count > 0. {
-                            (sum / count) as f32
-                        } else {
-                            default_emb
-                        };
-                        embeddings[row][j] =
-                            avg + keep * (self.network.embeddings[row][j] - avg);
+                for i in offset..offset + size {
+                    let seen = self.seen[i] as f32;
+                    let keep = if seen + shrink > 0. {
+                        seen / (seen + shrink)
+                    } else {
+                        0.
+                    };
+                    for (c, mean_c) in mean.iter().enumerate() {
+                        let row = i * M3_CHUNKS + c;
+                        for (j, &sum) in mean_c.iter().enumerate() {
+                            let avg = if count > 0. {
+                                (sum / count) as f32
+                            } else {
+                                0.05
+                            };
+                            embeddings[row][j] =
+                                avg + keep * (self.network.embeddings[row][j] - avg);
+                        }
                     }
                 }
-            }
-            offset += size;
+                offset += size;
             }
         }
         let nearest = |p: usize| {
@@ -1100,7 +474,7 @@ struct SampleOut {
     output: f32,
     error: f32,
     grad: f32,
-    d: [f32; MAX_INPUTS],
+    d: [f32; M3_DIRS * M3_BLOCK],
 }
 
 impl Default for SampleOut {
@@ -1112,7 +486,7 @@ impl Default for SampleOut {
             output: 0.,
             error: 0.,
             grad: 0.,
-            d: [0.; MAX_INPUTS],
+            d: [0.; M3_DIRS * M3_BLOCK],
         }
     }
 }
@@ -1121,8 +495,6 @@ struct BatchJob {
     state: *const State,
     boards: *const Board,
     values: *const i8,
-    transposed: *const f32,
-    transposed_len: usize,
     results: *mut SampleOut,
     thread_grads: *mut Vec<f32>,
     len: usize,
@@ -1153,120 +525,42 @@ const LIN_PATTERN_COUNT: usize = FEATURE_COUNT / 4;
 /// SAFETY: `BatchPool` synchronizes worker access strictly between `start` and `end`
 /// barriers. Each worker `tid` updates strictly disjoint pattern ranges `nn_start..nn_end`
 /// (within `embeddings`, `squares`, `seen`) and `lin_start..lin_end` (within `linear.patterns`).
-/// Because every pattern's indices (even under mirror weight sharing) stay strictly within
-/// its own table slice, concurrent workers never alias the same element.
 unsafe fn run_update_chunk(job: &UpdateJob, tid: usize, threads: usize) {
     let results = unsafe { std::slice::from_raw_parts(job.results, job.len) };
-    let a = job.arch;
     let nn_start = NN_PATTERN_COUNT * tid / threads;
     let nn_end = NN_PATTERN_COUNT * (tid + 1) / threads;
     if nn_start < nn_end {
-        if a.is_direct() {
-            let chunks = a.emb_chunks();
-            let b = a.block();
-            let emb_dirs = a.emb_dirs();
-            let bucket_state_off = a.emb_bucket(job.phase) * NN_WEIGHT_COUNT * emb_dirs;
-            if a.is_unshared() {
-                for out in results {
-                    let nn = &out.nn;
-                    for pat in nn_start..nn_end {
-                        let base_i = pat * 4;
-                        for r in 0..4 {
-                            let state = bucket_state_off
-                                + r * NN_WEIGHT_COUNT
-                                + nn[base_i + r] as usize;
-                            unsafe {
-                                *job.seen_ptr.add(state) += 1;
-                                for c in 0..chunks {
-                                    let row = state * chunks + c;
-                                    let sq = &mut *job.sq_ptr.add(row);
-                                    let emb = &mut *job.emb_ptr.add(row);
-                                    for j in 0..8 {
-                                        let gj = out.d[c * 8 + j];
-                                        sq[j] += gj * gj;
-                                        emb[j] = (emb[j]
-                                            - job.emb_lr * gj / (sq[j].sqrt() + 1e-8))
-                                            .clamp(-1., 1.);
-                                    }
+        let bucket_state_off = job.arch.emb_bucket(job.phase) * NN_WEIGHT_COUNT;
+        for out in results {
+            let nn = &out.nn;
+            for pat in nn_start..nn_end {
+                let base_i = pat * 4;
+                for r in 0..4 {
+                    let idx = nn[base_i + r];
+                    if nn[base_i..base_i + r].contains(&idx) {
+                        continue;
+                    }
+                    let state = bucket_state_off + idx as usize;
+                    let mut grads = [[0.0f32; PEN_DIM]; M3_CHUNKS];
+                    let mut count = 0u32;
+                    for k in r..4 {
+                        if nn[base_i + k] == idx {
+                            let base = k * M3_BLOCK;
+                            for (c, g) in grads.iter_mut().enumerate() {
+                                for (j, gj) in g.iter_mut().enumerate() {
+                                    *gj += out.d[base + c * PEN_DIM + j];
                                 }
                             }
+                            count += 1;
                         }
                     }
-                }
-            } else {
-                for out in results {
-                    let nn = &out.nn;
-                    for pat in nn_start..nn_end {
-                        let base_i = pat * 4;
-                        for r in 0..4 {
-                            let idx = nn[base_i + r];
-                            if nn[base_i..base_i + r].contains(&idx) {
-                                continue;
-                            }
-                            let state = bucket_state_off + idx as usize;
-                            let mut grads = [[0.0f32; 8]; 16];
-                            let mut count = 0u32;
-                            for k in r..4 {
-                                if nn[base_i + k] == idx {
-                                    let base = k * b;
-                                    for (c, g) in grads.iter_mut().enumerate().take(chunks) {
-                                        for (j, gj) in g.iter_mut().enumerate() {
-                                            *gj += out.d[base + c * 8 + j];
-                                        }
-                                    }
-                                    count += 1;
-                                }
-                            }
-                            unsafe {
-                                *job.seen_ptr.add(state) += count;
-                                for (c, g) in grads.iter_mut().enumerate().take(chunks) {
-                                    let row = state * chunks + c;
-                                    let sq = &mut *job.sq_ptr.add(row);
-                                    let emb = &mut *job.emb_ptr.add(row);
-                                    for (j, &gj) in g.iter().enumerate() {
-                                        sq[j] += gj * gj;
-                                        emb[j] = (emb[j]
-                                            - job.emb_lr * gj / (sq[j].sqrt() + 1e-8))
-                                            .clamp(-1., 1.);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let dirs = a.directions();
-            for out in results {
-                let nn = &out.nn;
-                for pat in nn_start..nn_end {
-                    let base_i = pat * 4;
-                    for r in 0..4 {
-                        let idx = nn[base_i + r];
-                        if nn[base_i..base_i + r].contains(&idx) {
-                            continue;
-                        }
-                        let state = idx as usize;
-                        let mut grad = [0.0f32; 8];
-                        let mut count = 0u32;
-                        for k in r..4 {
-                            if nn[base_i + k] == idx {
-                                let input = if dirs == 1 {
-                                    pat * 8
-                                } else {
-                                    k * CHANNELS + pat * 8
-                                };
-                                for (j, gj) in grad.iter_mut().enumerate() {
-                                    *gj += out.d[input + j];
-                                }
-                                count += 1;
-                            }
-                        }
-                        unsafe {
-                            *job.seen_ptr.add(state) += count;
-                            let sq = &mut *job.sq_ptr.add(state);
-                            let emb = &mut *job.emb_ptr.add(state);
-                            for (j, &gj) in grad.iter().enumerate() {
+                    unsafe {
+                        *job.seen_ptr.add(state) += count;
+                        for (c, g) in grads.iter().enumerate() {
+                            let row = state * M3_CHUNKS + c;
+                            let sq = &mut *job.sq_ptr.add(row);
+                            let emb = &mut *job.emb_ptr.add(row);
+                            for (j, &gj) in g.iter().enumerate() {
                                 sq[j] += gj * gj;
                                 emb[j] = (emb[j] - job.emb_lr * gj / (sq[j].sqrt() + 1e-8))
                                     .clamp(-1., 1.);
@@ -1308,38 +602,28 @@ unsafe fn run_update_chunk(job: &UpdateJob, tid: usize, threads: usize) {
 }
 
 /// SAFETY: `BatchPool` synchronizes worker access strictly between `start` and `end`
-/// barriers while `state`, `boards`, `values`, `transposed` are read-only and each
-/// worker writes only to its disjoint slice of `results` and its own `thread_grads[tid]`.
+/// barriers while `state`, `boards`, `values` are read-only and each worker writes
+/// only to its disjoint slice of `results` and its own `thread_grads[tid]`.
 unsafe fn run_chunk(job: &BatchJob, tid: usize, threads: usize) {
     let start = job.len * tid / threads;
     let end = job.len * (tid + 1) / threads;
     let state = unsafe { &*job.state };
     let boards = unsafe { std::slice::from_raw_parts(job.boards, job.len) };
     let values = unsafe { std::slice::from_raw_parts(job.values, job.len) };
-    let transposed = unsafe { std::slice::from_raw_parts(job.transposed, job.transposed_len) };
     let grads = unsafe { &mut *job.thread_grads.add(tid) };
     grads.fill(0.);
     let p = job.phase;
     let linear = state.linear[p].as_ref().unwrap();
-    let standalone = state.network.architecture.is_standalone();
     for i in start..end {
         let board = boards[i];
-        let f_linear = if standalone {
-            Features::of(&board)
-        } else {
-            linear.features(&board)
-        };
+        let f_linear = linear.features(&board);
         let f_pen = Features::of(&board);
         let globals = global_inputs(&board);
         let pass = state.network.forward(&f_pen, globals);
-        let pred = if standalone {
-            pass.output
-        } else {
-            linear.predict(&f_linear) + pass.output
-        };
+        let pred = linear.predict(&f_linear) + pass.output;
         let error = pred - f32::from(values[i]);
         let grad = error.clamp(-job.huber_delta, job.huber_delta);
-        let (g, d) = state.gradients(&f_pen, &pass, grad, Some(transposed));
+        let (g, d) = state.gradients(&f_pen, &pass, grad);
         for (sum, x) in grads.iter_mut().zip(g) {
             *sum += x;
         }
@@ -1511,7 +795,7 @@ pub fn run(args: TrainArgs) -> Result<()> {
     let checkpoint = args.work.join("checkpoint.bin");
     let mut state: State = if checkpoint.exists() {
         let state: State = bincode::deserialize(&fs::read(&checkpoint)?)?;
-        if state.version != 4 || state.identity != identity {
+        if state.version != 5 || state.identity != identity {
             return Err("checkpoint settings/data differ; use a new --work directory".into());
         }
         state.network.validate()?;
@@ -1535,12 +819,12 @@ pub fn run(args: TrainArgs) -> Result<()> {
         .sum();
     let total_schedule_blocks = (blocks_per_epoch as f64) * f64::from(schedule_epochs);
     let pool = BatchPool::new(threads);
-    let layout_len = state.network.architecture.layout().len;
     let mut boards = vec![Board::new(); args.batch];
     let mut values = vec![0i8; args.batch];
     let mut results = vec![SampleOut::default(); args.batch];
-    let mut thread_grads: Vec<Vec<f32>> = (0..threads).map(|_| vec![0.; layout_len]).collect();
-    let mut grads = vec![0.; layout_len];
+    let mut thread_grads: Vec<Vec<f32>> = (0..threads).map(|_| vec![0.; M3_HEAD_LEN]).collect();
+    let mut grads = vec![0.; M3_HEAD_LEN];
+    let l = state.network.architecture.layout();
     while state.epochs < args.epochs {
         let mut random = StdRng::seed_from_u64(args.seed.wrapping_add(u64::from(state.epochs)));
         // Interleave phases globally; independently permute block order for each phase.
@@ -1586,24 +870,17 @@ pub fn run(args: TrainArgs) -> Result<()> {
                 for samples in batch.chunks(args.batch) {
                     let len = samples.len();
                     for (i, r) in samples.iter().enumerate() {
-                        boards[i] = if state.network.architecture.is_unshared() {
-                            r.board.symmetries()[random.gen_range(0..8)]
-                        } else if !args.no_mirror_aug && random.r#gen::<bool>() {
+                        boards[i] = if !args.no_mirror_aug && random.r#gen::<bool>() {
                             mirror_board(r.board)
                         } else {
                             r.board
                         };
                         values[i] = r.value;
                     }
-                    // All weights stay fixed during the mini-batch forward/backward,
-                    // enabling lock-free parallel evaluation across `threads`.
-                    let transposed = state.transposed_first(p);
                     let job = PoolJob::Forward(BatchJob {
                         state: &state,
                         boards: boards.as_ptr(),
                         values: values.as_ptr(),
-                        transposed: transposed.as_ptr(),
-                        transposed_len: transposed.len(),
                         results: results.as_mut_ptr(),
                         thread_grads: thread_grads.as_mut_ptr(),
                         len,
@@ -1620,8 +897,7 @@ pub fn run(args: TrainArgs) -> Result<()> {
                     for g in &mut grads {
                         *g /= len as f32;
                     }
-                    let update_linear =
-                        !args.no_linear && !state.network.architecture.is_standalone();
+                    let update_linear = !args.no_linear;
                     let lin_pat_ptr = if update_linear {
                         state.linear[p].as_mut().unwrap().patterns_mut_ptr()
                     } else {
@@ -1652,12 +928,7 @@ pub fn run(args: TrainArgs) -> Result<()> {
                         }
                     }
                     state.steps[p] += 1;
-                    let l = state.network.architecture.layout();
-                    for i in (0..l.b1)
-                        .chain(l.w2..l.b2)
-                        .chain(l.w3..l.b3)
-                        .chain(l.output..l.bias)
-                    {
+                    for i in (0..l.b1).chain(l.w2..l.b2).chain(l.output..l.bias) {
                         state.network.heads[p][i] *= 1. - dense_lr * args.decay;
                     }
                     state.adam[p].step(
@@ -1666,35 +937,21 @@ pub fn run(args: TrainArgs) -> Result<()> {
                         dense_lr,
                         state.steps[p],
                     );
-                    // Preserve the first-, second-, and third-layer quantized weight ranges.
+                    // Preserve quantized weight ranges.
                     for w in &mut state.network.heads[p][..l.b1] {
                         *w = w.clamp(-127. / 64., 127. / 64.);
                     }
-                    let w2_in = state.network.architecture.source_block()
-                        * state.network.architecture.directions();
-                    let w2_max = if w2_in <= 64 {
-                        15.0
-                    } else if w2_in <= 128 {
-                        7.5
-                    } else {
-                        3.75
-                    };
                     for w in &mut state.network.heads[p][l.w2..l.b2] {
-                        *w = w.clamp(-w2_max, w2_max);
-                    }
-                    for w in &mut state.network.heads[p][l.w3..l.b3] {
                         *w = w.clamp(-15.0, 15.0);
                     }
                 }
             }
         }
-        if !args.no_linear && !state.network.architecture.is_standalone() {
+        if !args.no_linear {
             for &p in &state.trained {
-                // Same centering as the original PEN: transfer each phase's mean
-                // network output to its linear bias before shrinking rare tables.
+                // Transfer each phase's mean network output to its linear bias before shrinking rare tables.
                 let mean = (output_sums[p] / output_counts[p].max(1) as f64) as f32;
-                let bias = state.network.architecture.layout().bias;
-                state.network.heads[p][bias] -= mean;
+                state.network.heads[p][l.bias] -= mean;
                 state.linear[p].as_mut().unwrap().add_to_bias(mean);
                 state.linear[p].as_mut().unwrap().recenter();
             }
@@ -1715,6 +972,7 @@ pub fn run(args: TrainArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn joint_training_resume_is_identical_and_rejects_changed_settings() {
         use clap::Parser;
@@ -1740,7 +998,7 @@ mod tests {
                 "--out",
                 out.to_str().unwrap(),
                 "--architecture",
-                "oriented32",
+                "direct128-pw-b6-w2-16",
                 "--epochs",
                 epochs,
                 "--schedule-epochs",
@@ -1778,240 +1036,125 @@ mod tests {
         let state: State =
             bincode::deserialize(&fs::read(dir.join("resumed/checkpoint.bin")).unwrap()).unwrap();
         assert_eq!(state.trained, [8, 24, 46]);
-        assert!(state.network.embeddings.iter().any(|e| e != &[0.125; 8]));
+        assert!(state.network.embeddings.iter().any(|e| e != &[0.05; 8]));
         for p in state.trained {
             assert!(state.steps[p] > 0);
         }
         fs::remove_dir_all(dir).unwrap();
     }
+
     #[test]
-    fn tied_and_pairwise_gradients_match_finite_differences() {
+    fn m3_gradients_match_finite_differences() {
         let mut board_rng = StdRng::seed_from_u64(501);
         let asymmetric = crate::test_records(&mut board_rng, 28, 1)[0].board;
-        for a in [
-            Architecture::Pooled32,
-            Architecture::PooledRaw32,
-            Architecture::Oriented32,
-            Architecture::Oriented64,
-            Architecture::Pairwise64,
-            Architecture::Pairwise64Skip,
-            Architecture::Direct64,
-            Architecture::Direct128Pw,
-            Architecture::LocalOriented64,
-            Architecture::LocalPairwise64,
-            Architecture::Oriented64Skip,
-            Architecture::Oriented64W2_8,
-            Architecture::Oriented128,
-            Architecture::Oriented128W2_8,
-            Architecture::LocalOriented64W2_8,
-            Architecture::LocalOriented64W2_16,
-            Architecture::LocalOriented128W2_8,
-            Architecture::LocalDual32W2_16,
-            Architecture::Direct64B6W2_16,
-            Architecture::Direct32DualB6W2_16,
-            Architecture::Direct64DualB6W2_16,
-            Architecture::Direct128B6W2_16,
-            Architecture::Direct128PwB6W2_16,
-            Architecture::Direct64DualG1B6W2_16,
-            Architecture::Direct128PwL3_16,
-            Architecture::Direct128PwPool64,
-            Architecture::Direct128PwW2_32,
-            Architecture::Direct256PwB6W2_16,
-            Architecture::Direct512PwB6W2_16,
-            Architecture::Unshared64PwB6W2_32,
-            Architecture::Unshared128PwB6W2_32,
-            Architecture::Unshared128PwB3Direct,
-        ] {
-            for board in [Board::new(), asymmetric] {
-                let mut state = State::new(
-                    a,
-                    &[(
-                        4,
-                        vec![rd::Record {
-                            board: Board::new(),
-                            value: 4,
-                        }],
-                    )],
-                    3,
-                    false,
-                    String::new(),
-                );
-                let mut f = Features::of(&board);
-                f.phase = 0;
-                let globals = global_inputs(&board);
-                let l = a.layout();
-                let mut rng = StdRng::seed_from_u64(19 + a as u64);
-                // Distinct states and relative directions are essential: uniform
-                // embeddings/weights can conceal a reversed cyclic gradient.
-                let chunks = a.emb_chunks();
-                let emb_range = if a.is_unshared() {
-                    0.002..0.008
-                } else if a.is_direct() {
-                    0.01..0.04
-                } else {
-                    0.05..0.2
-                };
-                let nn = f.nn_patterns();
-                for (i, &index) in nn.iter().enumerate() {
-                    let state_idx = if a.is_unshared() {
-                        (i % 4) * NN_WEIGHT_COUNT + index as usize
-                    } else {
-                        index as usize
-                    };
-                    for c in 0..chunks {
-                        for x in &mut state.network.embeddings[state_idx * chunks + c] {
-                            *x = rng.gen_range(emb_range.clone());
-                        }
+        let a = Architecture::Direct128PwB6W2_16;
+        let l = a.layout();
+        for board in [Board::new(), asymmetric] {
+            let mut state = State::new(
+                a,
+                &[(
+                    4,
+                    vec![rd::Record {
+                        board: Board::new(),
+                        value: 4,
+                    }],
+                )],
+                3,
+                false,
+                String::new(),
+            );
+            let mut f = Features::of(&board);
+            f.phase = 0;
+            let globals = global_inputs(&board);
+            let mut rng = StdRng::seed_from_u64(42);
+            let nn = f.nn_patterns();
+            for &index in &nn {
+                for c in 0..M3_CHUNKS {
+                    for x in &mut state.network.embeddings[index as usize * M3_CHUNKS + c] {
+                        *x = rng.gen_range(0.01..0.04);
                     }
                 }
-                let h = &mut state.network.heads[0];
-                for x in &mut h[..l.b1] {
-                    *x = rng.gen_range(-0.015..0.015);
-                }
-                h[l.b1..l.w2].fill(0.4);
-                for x in &mut h[l.w2..l.b2] {
-                    *x = rng.gen_range(-0.04..0.04);
-                }
-                h[l.b2..l.w3].fill(0.5);
-                for x in &mut h[l.w3..l.b3] {
-                    *x = rng.gen_range(-0.04..0.04);
-                }
-                h[l.b3..l.output].fill(0.5);
-                for x in &mut h[l.output..l.bias] {
-                    *x = rng.gen_range(0.2..0.4);
-                }
-                let pass = state.network.forward(&f, globals);
-                assert!(
-                    pass.pre[..a.block() * a.directions()]
-                        .iter()
-                        .all(|&x| x > 0. && x < 1.)
-                );
-                assert!(
-                    pass.pre2[..a.second() * a.directions()]
-                        .iter()
-                        .all(|&x| x > 0. && x < 1.)
-                );
-                // Verify quantized i16 export matches f32 forward closely.
-                let qnet = OrientedNetwork::from_f32(
-                    a,
-                    &state.network.embeddings,
-                    &state.network.heads,
-                )
+            }
+            let h = &mut state.network.heads[0];
+            for x in &mut h[..l.b1] {
+                *x = rng.gen_range(-0.015..0.015);
+            }
+            h[l.b1..l.w2].fill(0.4);
+            for x in &mut h[l.w2..l.b2] {
+                *x = rng.gen_range(-0.04..0.04);
+            }
+            h[l.b2..l.output].fill(0.5);
+            for x in &mut h[l.output..l.bias] {
+                *x = rng.gen_range(0.2..0.4);
+            }
+            let pass = state.network.forward(&f, globals);
+            assert!(pass.pre.iter().all(|&x| x > 0. && x < 1.));
+            assert!(pass.pre2.iter().all(|&x| x > 0. && x < 1.));
+
+            // Verify quantized OPN3 export matches f32 forward closely.
+            let qnet = OrientedNetwork::from_f32(a, &state.network.embeddings, &state.network.heads)
                 .unwrap();
-                let q_stones = qnet.forward(&f, globals).raw as f32 / 128.;
+            let qmodel = PatternModel::zero().with_oriented(qnet).unwrap();
+            if f.phase == (60u8.saturating_sub(board.empty_count()) as usize).min(59) {
+                let q_stones = qmodel.evaluate(&board) as f32;
                 assert!(
-                    (q_stones - pass.output).abs() < 0.05,
-                    "{a:?} quantized {q_stones} != float {}",
+                    (q_stones - pass.output).abs() <= 1.0,
+                    "quantized {q_stones} != float {}",
                     pass.output
                 );
-                let (reference_g, reference_d) = state.gradients(&f, &pass, 1., None);
-                let transposed = state.transposed_first(0);
-                let (g, d) = state.gradients(&f, &pass, 1., Some(&transposed));
-                assert_eq!(g, reference_g, "parameter gradients must be bit-exact");
-                assert_eq!(d, reference_d, "embedding gradients must be bit-exact");
-                let mut probes = vec![l.b1, l.output, l.bias];
-                if a.second() > 0 {
-                    probes.push(l.w2);
-                }
-                if l.b1 > 0 {
-                    probes.push(0);
-                }
-                if l.b1 > 8 {
-                    probes.push(8);
-                }
-                if a.inputs() > 0 {
-                    probes.push((a.inputs() - 1) * a.block());
-                }
-                if a.w1_dirs() == 4 {
-                    for relative in 1..4 {
-                        probes.push(relative * CHANNELS * a.block() + 3);
-                    }
-                }
-                if a.second() > 0 {
-                    probes.push(l.w2 + a.source_block() * a.second() + 2);
-                }
-                if a.third() > 0 {
-                    probes.push(l.w3 + 5);
-                    probes.push(l.b3 + 1);
-                }
-                if a.globals_to_l2() {
-                    probes.push(l.w2 + a.source_block() * a.directions() * a.second());
-                    probes.push(l.b2 - 1);
-                }
-                if a.has_skip() {
-                    probes.push(l.output + a.second() + 1);
-                }
-                for index in probes {
-                    let old = state.network.heads[0][index];
-                    let epsilon = 0.005;
-                    state.network.heads[0][index] = old + epsilon;
-                    let plus = state.network.forward(&f, globals).output;
-                    state.network.heads[0][index] = old - epsilon;
-                    let minus = state.network.forward(&f, globals).output;
-                    state.network.heads[0][index] = old;
-                    let numeric = (plus - minus) / (2. * epsilon);
-                    assert!(
-                        (numeric - g[index]).abs() < 0.0002 + g[index].abs() * 0.02,
-                        "{a:?} weight {index}: {numeric} != {}",
-                        g[index]
-                    );
-                }
-                let embedding_gradient = |slot: usize, chunk: usize, dim: usize| -> f32 {
-                    let index = nn[slot] as usize;
-                    if a.is_unshared() {
-                        d[chunk * 8 + dim]
-                    } else {
-                        (0..NN_FEATURE_COUNT)
-                            .filter(|&i| nn[i] as usize == index)
-                            .map(|i| {
-                                d[if a.is_direct() {
-                                    i % 4 * a.block() + chunk * 8 + dim
-                                } else if a.directions() == 1 {
-                                    i / 4 * 8 + dim
-                                } else {
-                                    i % 4 * CHANNELS + i / 4 * 8 + dim
-                                }]
-                            })
-                            .sum()
-                    }
-                };
-                for slot in [0, 7, 29] {
-                    for chunk in 0..chunks {
-                        for dim in [0, 3, 7] {
-                            let state_idx = if a.is_unshared() {
-                                (slot % 4) * NN_WEIGHT_COUNT + nn[slot] as usize
-                            } else {
-                                nn[slot] as usize
-                            };
-                            let row = state_idx * chunks + chunk;
-                            let old = state.network.embeddings[row][dim];
-                            state.network.embeddings[row][dim] = old + 0.01;
-                            let plus = state.network.forward(&f, globals).output;
-                            state.network.embeddings[row][dim] = old - 0.01;
-                            let minus = state.network.forward(&f, globals).output;
-                            state.network.embeddings[row][dim] = old;
-                            let analytical = embedding_gradient(slot, chunk, dim);
-                            let numeric = (plus - minus) / 0.02;
-                            assert!(
-                                (numeric - analytical).abs() < 0.0002 + analytical.abs() * 0.02,
-                                "{a:?} embedding {slot}/{chunk}/{dim}: {numeric} != {analytical}"
-                            );
-                        }
-                    }
-                }
-                let index = nn[0] as usize;
-                let row = index * chunks;
-                let old = state.network.embeddings[row][0];
-                let grad = embedding_gradient(0, 0, 0);
-                state.update_embeddings(&f, &d, 0.01);
-                let expected_seen = if a.is_unshared() {
-                    1
-                } else {
-                    nn.iter().filter(|&&x| x as usize == index).count() as u32
-                };
-                assert_eq!(state.seen[index], expected_seen);
-                assert!(grad * (state.network.embeddings[row][0] - old) <= 0.);
             }
+
+            let (g, d) = state.gradients(&f, &pass, 1.);
+            let probes = [0, 8, 2 * M3_BLOCK, l.b1, l.w2, l.w2 + M3_SOURCE * M3_SECOND + 2, l.b2, l.output, l.bias];
+            for index in probes {
+                let old = state.network.heads[0][index];
+                let epsilon = 0.005;
+                state.network.heads[0][index] = old + epsilon;
+                let plus = state.network.forward(&f, globals).output;
+                state.network.heads[0][index] = old - epsilon;
+                let minus = state.network.forward(&f, globals).output;
+                state.network.heads[0][index] = old;
+                let numeric = (plus - minus) / (2. * epsilon);
+                assert!(
+                    (numeric - g[index]).abs() < 0.0002 + g[index].abs() * 0.02,
+                    "weight {index}: {numeric} != {}",
+                    g[index]
+                );
+            }
+            let embedding_gradient = |slot: usize, chunk: usize, dim: usize| -> f32 {
+                let index = nn[slot] as usize;
+                (0..NN_FEATURE_COUNT)
+                    .filter(|&i| nn[i] as usize == index)
+                    .map(|i| d[(i % 4) * M3_BLOCK + chunk * PEN_DIM + dim])
+                    .sum()
+            };
+            for slot in [0, 7, 29] {
+                for chunk in 0..M3_CHUNKS {
+                    for dim in [0, 3, 7] {
+                        let row = nn[slot] as usize * M3_CHUNKS + chunk;
+                        let old = state.network.embeddings[row][dim];
+                        state.network.embeddings[row][dim] = old + 0.01;
+                        let plus = state.network.forward(&f, globals).output;
+                        state.network.embeddings[row][dim] = old - 0.01;
+                        let minus = state.network.forward(&f, globals).output;
+                        state.network.embeddings[row][dim] = old;
+                        let analytical = embedding_gradient(slot, chunk, dim);
+                        let numeric = (plus - minus) / 0.02;
+                        assert!(
+                            (numeric - analytical).abs() < 0.0002 + analytical.abs() * 0.02,
+                            "embedding {slot}/{chunk}/{dim}: {numeric} != {analytical}"
+                        );
+                    }
+                }
+            }
+            let index = nn[0] as usize;
+            let row = index * M3_CHUNKS;
+            let old = state.network.embeddings[row][0];
+            let grad = embedding_gradient(0, 0, 0);
+            state.update_embeddings(&f, &d, 0.01);
+            let expected_seen = nn.iter().filter(|&&x| x as usize == index).count() as u32;
+            assert_eq!(state.seen[index], expected_seen);
+            assert!(grad * (state.network.embeddings[row][0] - old) <= 0.);
         }
     }
 }

@@ -14,14 +14,6 @@ publish.workspace = true
 tuning = []
 # Experimental: main-model pattern weights are not calibrated for ordering.
 endgame-pattern-ordering = []
-# Experimental: feed all 14 linear patterns directly to NN instead of 10 divided patterns.
-nn-full-14 = []
-# Experimental: feed all 14 linear patterns to NN capped at <= 8 squares via base-3 division (77,274 states/dir).
-nn-cap8-14 = []
-direct-emb-i8 = []
-direct-l2-i8 = []
-# Experimental: feed the same 10 selected patterns to NN without base-3 division.
-nn-raw-10 = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

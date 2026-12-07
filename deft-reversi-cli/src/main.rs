@@ -88,12 +88,6 @@ struct EngineArgs {
     /// 置換表（過去の探索結果を保持するハッシュ表）のサイズ（MiB）。
     #[arg(long, default_value_t = 256)]
     tt_mib: usize,
-    /// 起動時に第1層まで融合する方向共有PENのフェーズ（0〜59、カンマ区切り）。
-    #[arg(long, env = "DEFT_FUSED_PHASES", value_delimiter = ',', value_parser = clap::value_parser!(u8).range(0..=59))]
-    fused_phases: Vec<u8>,
-    /// 融合表の最大MiB。指定フェーズ以外は通常の評価を使う。
-    #[arg(long, env = "DEFT_FUSED_MIB", default_value_t = 2560)]
-    fused_mib: usize,
 }
 
 impl EngineArgs {
@@ -105,16 +99,7 @@ impl EngineArgs {
     }
 
     /// 読み込み済みの [`Model`] を使って [`Engine`] を構築する。
-    fn with_model(&self, mut model: Model) -> Result<Engine> {
-        if !self.fused_phases.is_empty() {
-            let phases: Vec<_> = self.fused_phases.iter().map(|&p| usize::from(p)).collect();
-            model = model.with_fused_pen(&phases, self.fused_mib)?;
-            eprintln!(
-                "PEN fusion: {} bytes (budget {} MiB); other phases use direct evaluation",
-                model.pattern().fused_pen_bytes(),
-                self.fused_mib
-            );
-        }
+    fn with_model(&self, model: Model) -> Result<Engine> {
         let threads = self
             .threads
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
@@ -294,22 +279,6 @@ mod tests {
         Cli::command_check();
         let cli = Cli::try_parse_from(["cli", "solve", "a.obf", "-m", "m.bin", "--exact"]).unwrap();
         assert!(matches!(cli.command, Command::Solve(_)));
-        assert!(
-            Cli::try_parse_from([
-                "cli",
-                "gtp",
-                "--depth",
-                "5",
-                "--fused-phases",
-                "24,25",
-                "--fused-mib",
-                "256"
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(["cli", "gtp", "--depth", "5", "--fused-phases", "60"]).is_err()
-        );
         assert!(
             Cli::try_parse_from(["cli", "solve", "a.obf", "-m", "m", "-l", "3", "-d", "4"])
                 .is_err()

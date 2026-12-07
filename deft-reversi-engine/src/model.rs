@@ -129,15 +129,6 @@ impl Model {
     pub fn pattern(&self) -> &PatternModel {
         &self.pattern
     }
-    /// 指定フェーズの方向共有 PEN を融合します。評価値・校正・保存する重みは不変です。
-    #[cfg(feature = "tuning")]
-    pub fn with_fused_pen(mut self, phases: &[usize], budget_mib: usize) -> io::Result<Self> {
-        self.pattern = self
-            .pattern
-            .with_fused_pen(phases, budget_mib)
-            .map_err(invalid_data)?;
-        Ok(self)
-    }
     /// 指定した ProbCut 較正データを検証のうえモデルへ組み込みます（[`Engine`](crate::Engine) と同じ検証を行います）。
     #[cfg(feature = "tuning")]
     pub fn with_calibration(

@@ -13,12 +13,6 @@ pub struct EvaluateArgs {
     /// Repetitions, excluding the warmup pass. Model loading is outside timing.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     repeat: u32,
-    /// OBFに現れるフェーズだけ、第1層までを起動時に融合する（方向共有PEN用）。
-    #[arg(long)]
-    fuse_pen: bool,
-    /// 融合表の最大MiB。モデル読込と融合表作成の時間は計時に含めない。
-    #[arg(long, default_value_t = 256)]
-    fused_mib: usize,
 }
 
 pub fn run(args: EvaluateArgs) -> Result<()> {
@@ -28,20 +22,7 @@ pub fn run(args: EvaluateArgs) -> Result<()> {
         return Err("empty position file".into());
     }
     let boards: Vec<_> = problems.iter().map(|p| p.position.board()).collect();
-    let mut pattern = model.pattern().clone();
-    if args.fuse_pen {
-        let phases: Vec<_> = boards
-            .iter()
-            .map(|b| (60u8.saturating_sub(b.empty_count()) as usize).min(59))
-            .collect();
-        let start = Instant::now();
-        pattern = pattern.with_fused_pen(&phases, args.fused_mib)?;
-        eprintln!(
-            "fused_bytes={} build_seconds={:.6}",
-            pattern.fused_pen_bytes(),
-            start.elapsed().as_secs_f64()
-        );
-    }
+    let pattern = model.pattern();
     println!("position\tscore");
     for (i, board) in boards.iter().enumerate() {
         println!("{}\t{}", i + 1, pattern.evaluate(board));
