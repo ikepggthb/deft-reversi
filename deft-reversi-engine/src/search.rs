@@ -118,7 +118,14 @@ impl Engine {
     }
     /// すべての置換表とローカル終盤キャッシュをクリアします（新規対局の開始時など）。
     pub fn clear_tt(&mut self) -> Result<(), EngineError> {
-        (self.table, self.pv_table) = new_tables(self.options.tt_mib)?;
+        if let (Some(table), Some(pv_table)) =
+            (Arc::get_mut(&mut self.table), Arc::get_mut(&mut self.pv_table))
+        {
+            table.clear();
+            pv_table.clear();
+        } else {
+            (self.table, self.pv_table) = new_tables(self.options.tt_mib)?;
+        }
         self.invalidate_end_caches();
         Ok(())
     }
@@ -264,6 +271,7 @@ impl Engine {
         Ok(Job {
             minimum_score: request.minimum_score,
             reuse_pv: request.reuse_pv,
+            keep_generation: request.keep_generation,
             recover_endgame_pv: request.recover_endgame_pv,
             recover_pv: request.recover_pv,
             skip_pv_recovery: request.skip_pv_recovery,
@@ -312,6 +320,7 @@ impl Engine {
             };
             let mut result = self.run(passed, &mut forward)?;
             result.score = result.score.map(|score| -score);
+            result.warm_score = result.warm_score.map(|score| -score);
             result.best_move = Some(Action::Pass);
             if result.kind.is_some_and(searched) {
                 result.pv.insert(0, Action::Pass);
@@ -341,7 +350,9 @@ impl Engine {
         // 各 TT エントリは自身の品質タグ (`quality`) と完全読みモードを保持しており、
         // 同一条件のエントリだけが枝刈りに使われます。そのため異なるステージ間でも置換表をクリアせずに維持できます
         // （較正パラメータが変更された場合だけクリアします）。
-        self.generation = self.generation.wrapping_add(1);
+        if !job.keep_generation {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let start = Instant::now();
         let deadline = match job.time_limit {
             Some(d) => Some(
@@ -381,6 +392,7 @@ impl Engine {
             // キャッシュされていない最初の反復中に時間切れになった場合、
             // 最小合法マスよりも互換性のあるキャッシュ済みの手のほうがよい暫定手になります。
             result.best_move = Some(Action::Place(square));
+            result.warm_score = Some(score);
             root.restrict(mask, Some(square));
             context.stats.reused_iterations += skip as u64;
             (skip, score)
@@ -563,6 +575,7 @@ impl Engine {
             pending_lock: Mutex::new(()),
             pending_ready: Padded(std::sync::Condvar::new()),
             parallel: self.options.threads > 1,
+            threads: self.options.threads,
             split_empties: tree::split_empties(self.options.threads),
             // 各イテレーションが開始前に自身の選択率ステージを設定します。
             quality: AtomicU8::new(0),
@@ -571,7 +584,19 @@ impl Engine {
             // 時間制限付きレベル（timed_levels）では、選択ステージをそれ自体が目標レベルとして扱い
             // 通常の ProbCut 範囲を使います。固定の完全読み探索では準備段階として扱います。
             cache_epoch: self.cache_epoch,
-            endgame_probcut_min: if job.mode == SearchMode::Exact && !job.timed_levels {
+            exact_preparation: job.mode == SearchMode::Exact && !job.timed_levels,
+            endgame_probcut_min: if (job.mode == SearchMode::Exact && !job.timed_levels)
+                || self
+                    .calibration
+                    .get(rule_index(
+                        true,
+                        endgame::PROBCUT_MIN_EMPTIES,
+                        endgame::PROBCUT_MIN_EMPTIES,
+                    ))
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
                 endgame::EXACT_PREPARATION_PROBCUT_MIN
             } else {
                 endgame::PROBCUT_MIN_EMPTIES
@@ -642,6 +667,7 @@ impl Engine {
 struct Job {
     minimum_score: Option<i32>,
     reuse_pv: bool,
+    keep_generation: bool,
     recover_endgame_pv: bool,
     recover_pv: bool,
     skip_pv_recovery: bool,
@@ -680,6 +706,7 @@ fn initial_result(board: Board) -> SearchResult {
     SearchResult {
         best_move,
         score: None,
+        warm_score: None,
         score_is_upper_bound: false,
         kind: None,
         pv: Vec::new(),
@@ -849,11 +876,14 @@ fn indexed_rules(rules: Vec<ProbCutRule>) -> Arc<[Option<ProbCutRule>]> {
 }
 
 /// `current`（85% 以上）の次の終盤選択ステージを返します。
-/// 空き 27 マス未満では即座に `target` へ飛び、30 マス未満では 95% の次に直接 `target` へ進みます。
+/// 空き 20 マス未満では即座に `target` へ飛び、20〜26 マスでは 85%→95%→`target`、
+/// 27 マス以上では 98% を飛ばして 85%→95%→99%→`target` の順で進めます。
 fn next_stage(current: Selectivity, target: Selectivity, empties: u8) -> Selectivity {
     let next = current.next();
-    if empties < 27 || (empties < 30 && next >= Selectivity::Percent98) {
+    if empties < 20 {
         target
+    } else if next == Selectivity::Percent98 {
+        Selectivity::Percent99.min(target)
     } else {
         next.min(target)
     }
@@ -999,6 +1029,7 @@ mod warm_start_tests {
         assert_eq!(stopped.best_move, Some(Action::Place(best)));
         assert_eq!(stopped.kind, None);
         assert_eq!(stopped.score, None);
+        assert_eq!(stopped.warm_score, Some(0));
 
         let excluded = engine
             .search(
@@ -1019,5 +1050,27 @@ mod warm_start_tests {
         );
         assert_eq!(warmed.score, Some(0));
         assert!(!warmed.score_is_upper_bound);
+    }
+
+    #[test]
+    fn keep_generation_preserves_tt_generation() {
+        let mut engine = Engine::new(
+            crate::Model::from_pattern(crate::PatternModel::zero()),
+            EngineOptions::default().tt_mib(1),
+        )
+        .unwrap();
+        let board = Board::new();
+        engine
+            .search(board, &SearchRequest::new(Goal::Depth(2)))
+            .unwrap();
+        let gen_after_first = engine.generation;
+        engine
+            .search(board, &SearchRequest::new(Goal::Depth(2)).keep_generation())
+            .unwrap();
+        assert_eq!(engine.generation, gen_after_first);
+        engine
+            .search(board, &SearchRequest::new(Goal::Depth(2)))
+            .unwrap();
+        assert_eq!(engine.generation, gen_after_first.wrapping_add(1));
     }
 }

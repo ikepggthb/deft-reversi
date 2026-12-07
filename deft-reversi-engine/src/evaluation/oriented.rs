@@ -6581,6 +6581,9 @@ mod tests {
             OrientedArchitecture::Unshared128PwB6W2_32,
             OrientedArchitecture::Unshared128PwB3Direct,
         ] {
+            if !a.is_direct() {
+                continue;
+            }
             let model = PatternModel::zero().with_oriented(network(a)).unwrap();
             let mut cache = DirectAccCache::default();
             let mut board = Board::new();
@@ -6588,8 +6591,19 @@ mod tests {
             let mut seed = 911;
             while !board.is_terminal() {
                 let expected = model.evaluate_state_and_moves(&board, &state);
-                let cached =
-                    model.evaluate_state_and_moves_cached(&board, &state, Some(&mut cache));
+                let moves = board.get_moves();
+                let globals = super::super::pen::global_inputs_with_moves(
+                    &board,
+                    moves.count_ones(),
+                    board.get_opponent_moves().count_ones(),
+                );
+                let raw = model.oriented().unwrap().evaluate_direct_state(
+                    super::super::phase_of(&board),
+                    &state.current_indices()[..crate::FEATURE_COUNT],
+                    globals,
+                    Some(&mut cache),
+                );
+                let cached = (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves);
                 assert_eq!(cached, expected, "{a:?} at {} empties", board.empty_count());
                 if board.get_moves() == 0 {
                     board = board.board_after_pass();

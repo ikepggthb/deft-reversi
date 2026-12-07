@@ -6,7 +6,7 @@
 pub mod bitboard;
 /// 四隅（A1, H1, A8, H8）を表すビットマスクです。
 pub(crate) const CORNERS: u64 = 0x8100000000000081;
-mod flip;
+pub(crate) mod flip;
 mod moves;
 pub mod pos;
 

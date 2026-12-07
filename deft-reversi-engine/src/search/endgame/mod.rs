@@ -1,27 +1,29 @@
 //! 終盤完全読みおよび終盤ローカル探索のディスパッチャ（振り分け役）です。
 //!
 //! 終盤の残り空きマス数が少なくなると、汎用探索木と共有置換表のオーバーヘッドが大きくなるため、
-//! 空きマス数に応じて 4 マス以下（`last_four` / `small`）・5〜6 マス（`shallow`）・7〜13 マス（`ordered`）の
+//! 空きマス数に応じて 4 マス以下（`last_four` / `small`）・5〜6 マス（`shallow`）・7〜12 マス（`ordered`）の
 //! 専用カーネルへ振り分けます。
-//! ムーブオーダリング・浅いカーネル・スレッドローカル置換表はそれぞれ別サブモジュールに分離しています。
-use super::{Aborted, Action, Board, Context, EvalState, Line, Ordering, Square};
+//! スレッドローカルキャッシュ（`local_tt`）は厳密な完全読みの上下界のみを保持します。
+use super::{Aborted, Action, Board, Context, Line, Square};
+#[cfg(feature = "endgame-pattern-ordering")]
+use super::EvalState;
 mod last_four;
 mod local_tt;
 mod ordered;
 pub(super) mod parity;
 mod shallow;
 mod small;
-use local_tt::EndProbe;
+pub(in crate::search) use local_tt::board_hash;
 pub(super) use local_tt::{EndgameCache, new_cache_epoch};
-#[cfg(test)]
-use ordered::EndMove;
-#[cfg(test)]
-use parity::{PARITY_REGIONS, SQUARE_PARITY};
-use parity::{odd_regions, tail_parity};
+pub(super) use ordered::endgame_ordering;
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+pub(super) use ordered::{endgame_ordering_sq, ordered_fast};
+use parity::{Empties, odd_quadrants, odd_regions, sort_last4};
+
 /// 浅い専用カーネル（5〜6 マス）の上限空きマス数です。
 pub(in crate::search) const TAIL_EMPTIES: u8 = 6;
 /// スレッドローカル終盤ソルバが担当する最大空きマス数です（これを超えると汎用探索木と共有置換表を使います）。
-pub(in crate::search) const LOCAL_END_MAX: u8 = 13;
+pub(in crate::search) const LOCAL_END_MAX: u8 = 12;
 /// 選択的終盤探索（MPC）が終盤 ProbCut を試行する最小空きマス数です。
 pub(in crate::search) const PROBCUT_MIN_EMPTIES: u8 = 12;
 /// 完全読み直前の選択的準備ステージでは 1 マス手前（13 マス）で終盤 ProbCut を打ち切ります。
@@ -81,84 +83,26 @@ impl Context {
         }
         Ok(best)
     }
+
     /// スコアだけを返す Null-Window 終盤探索のエントリポイントです（呼び出し元で既に `enter()` 済み）。
+    ///
+    /// 厳密完全読み（ProbCut なし）の局面でのみ呼び出す前提で、
+    /// 空き 4〜12 マスの結果をスレッドローカルキャッシュ（Deep / Shallow）へ格納します。
     pub(super) fn tail_score_entered(
         &mut self,
         board: Board,
         alpha: i32,
         beta: i32,
     ) -> Result<i32, Aborted> {
-        self.endgame_score_entered(board, alpha, beta, None, None)
-    }
-    /// ローカル終盤置換表を参照・更新しつつ、空きマス数に応じた専用カーネルへ振り分けます。
-    fn endgame_score_entered(
-        &mut self,
-        board: Board,
-        alpha: i32,
-        beta: i32,
-        known_moves: Option<u64>,
-        known_probe: Option<EndProbe>,
-    ) -> Result<i32, Aborted> {
-        let empties = board.empty_count();
-        if empties < TAIL_EMPTIES {
-            return self.tail_score_impl(board, alpha, beta);
-        }
-        debug_assert!(empties <= LOCAL_END_MAX);
-        self.end_cache.prepare(empties);
-        let quality = self.end_quality(empties);
-        // 親ノードで取得したスナップショットは、その後兄弟探索でスロットが上書きされても妥当な境界を保ちます。
-        // キャッシュはこの `Context` 専有であり、`quality` も現ステージの全ワーカー合流まで変わりません。
-        let probe = known_probe.unwrap_or_else(|| self.end_cache.probe(board, quality));
-        if probe.matched {
-            if known_probe.is_none() {
-                self.stats.tt_hits += 1;
-            }
-            if i32::from(probe.lower) >= beta {
-                self.stats.tt_cuts += 1;
-                return Ok(i32::from(probe.lower));
-            }
-            if i32::from(probe.upper) <= alpha {
-                self.stats.tt_cuts += 1;
-                return Ok(i32::from(probe.upper));
-            }
-        }
-        let mut best_move = probe.best;
-        let score = if empties > TAIL_EMPTIES {
-            self.ordered_endgame(board, alpha, beta, known_moves, &mut best_move)?
-        } else {
-            self.six_moves_score(
-                board,
-                alpha,
-                known_moves.unwrap_or_else(|| board.get_moves()),
-                tail_parity(board),
-            )?
-        };
-        self.end_cache
-            .store(board, quality, probe, score, beta, best_move);
-        Ok(score)
-    }
-    /// ProbCut 適用下限より少ない空きマス数では選択ステージ内でも結果が厳密になるため、
-    /// 完全読みタグ（quality 0）としてキャッシュします。
-    fn end_quality(&self, empties: u8) -> u8 {
-        if empties < self.runtime.endgame_probcut_min {
-            0
-        } else {
-            self.runtime.quality.load(Ordering::Relaxed)
-        }
-    }
-    /// 空き 5 マス以下のスコア専用ディスパッチです。
-    fn tail_score_impl(&mut self, board: Board, alpha: i32, beta: i32) -> Result<i32, Aborted> {
+        debug_assert_eq!(beta, alpha + 1);
         let empty = !(board.player_bits() | board.opponent_bits());
         let count = empty.count_ones() as u8;
-        if count == 4 {
-            return self.last_four_score(board, alpha);
-        }
         if count <= 3 {
             return self.small_score(
                 small::SmallPosition {
                     board,
                     empty,
-                    odd: odd_regions(board),
+                    odd: odd_quadrants(empty),
                     count,
                 },
                 alpha,
@@ -166,43 +110,113 @@ impl Context {
                 false,
             );
         }
-        debug_assert_eq!(count, 5);
-        debug_assert_eq!(beta, alpha + 1);
-        self.five_empty_score(board, alpha, tail_parity(board))
+        debug_assert!(count <= LOCAL_END_MAX);
+        self.end_cache.prepare(self.runtime.threads);
+        let empties = Empties::from_mask(empty);
+        #[cfg(not(feature = "endgame-pattern-ordering"))]
+        if !self.node_limited && self.cuts.is_empty() {
+            let mut nodes = 0u64;
+            let score = if count >= 7 {
+                let moves = board.get_moves();
+                ordered::ordered_fast(
+                    board,
+                    alpha,
+                    moves,
+                    empties,
+                    &mut self.end_cache,
+                    &mut nodes,
+                )
+            } else if count == 6 {
+                let moves = board.get_moves();
+                shallow::shallow_fast::<6>(
+                    board,
+                    alpha,
+                    moves,
+                    empties,
+                    &mut self.end_cache.shallow,
+                    &mut nodes,
+                )
+            } else if count == 5 {
+                let moves = board.get_moves();
+                shallow::shallow_fast::<5>(
+                    board,
+                    alpha,
+                    moves,
+                    empties,
+                    &mut self.end_cache.shallow,
+                    &mut nodes,
+                )
+            } else {
+                debug_assert_eq!(count, 4);
+                let sc = &mut self.end_cache.shallow;
+                let slot = sc.slot(board_hash(board));
+                if let Some(score) = sc.probe(slot, board, alpha) {
+                    score
+                } else if let Some(score) = crate::board::stability::null_window_upper(board, alpha)
+                {
+                    score
+                } else {
+                    let (sq1, sq2, sq3, sq4) = sort_last4(empties, odd_quadrants(empty));
+                    let score =
+                        last_four::solve_four_fast(board, alpha, sq1, sq2, sq3, sq4, &mut nodes);
+                    sc.store(slot, board, alpha, score);
+                    score
+                }
+            };
+            self.stats.nodes += nodes;
+            if nodes >= 256 && self.aborted() {
+                return Err(Aborted);
+            }
+            return Ok(score);
+        }
+        if count >= 7 {
+            let moves = board.get_moves();
+            self.ordered_endgame(board, alpha, moves, empties)
+        } else if count == 6 {
+            let moves = board.get_moves();
+            self.shallow_score::<6>(board, alpha, moves, empties)
+        } else if count == 5 {
+            let moves = board.get_moves();
+            self.shallow_score::<5>(board, alpha, moves, empties)
+        } else {
+            debug_assert_eq!(count, 4);
+            let slot = self.end_cache.shallow.slot(board_hash(board));
+            if let Some(score) = self.end_cache.shallow.probe(slot, board, alpha) {
+                self.stats.tt_hits += 1;
+                self.stats.tt_cuts += 1;
+                return Ok(score);
+            }
+            if let Some(score) = crate::board::stability::null_window_upper(board, alpha) {
+                self.stats.stability_cuts += 1;
+                return Ok(score);
+            }
+            let (sq1, sq2, sq3, sq4) = sort_last4(empties, odd_quadrants(empty));
+            let score = self.solve_four_sorted(board, alpha, sq1, sq2, sq3, sq4)?;
+            self.end_cache.shallow.store(slot, board, alpha, score);
+            Ok(score)
+        }
     }
 }
 
 /// 残り 1 マス（`empty` の単一ビット）を葉として即座に評価します（または上界カットオフを返します）。
-/// 自分が打てる場合は `base + doubled_flips - 62`、打てない場合は「相手が打つ」前に
-/// 自分の石数だけから求まる上界 `upper <= alpha` で早期リターンします。
 #[inline(always)]
 pub(super) fn last_square_bound(board: Board, empty: u64, alpha: i32) -> i32 {
     if empty == 0 {
         return board.final_score();
     }
-    let square = empty.trailing_zeros() as usize;
-    let base = 2 * board.player_bits().count_ones() as i32;
-    let flips = crate::board::last::doubled_flips(square, board.player_bits());
-    if flips != 0 {
-        return base + flips - 62;
-    }
-    let difference = base - 63;
-    let upper = difference + difference.signum();
-    if upper <= alpha {
-        return upper;
-    }
-    let flips = crate::board::last::doubled_flips(square, board.opponent_bits());
-    if flips != 0 {
-        return base - flips - 64;
-    }
-    upper
+    crate::board::last::solve_last_one(
+        board.player_bits(),
+        alpha,
+        empty.trailing_zeros() as usize,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::session::test_context as context;
     use super::*;
-    use crate::test_util::{random_board, random_move};
+    use crate::test_util::random_board;
+
     fn brute(board: Board) -> i32 {
         let mut moves = board.get_moves();
         if moves == 0 {
@@ -220,145 +234,65 @@ mod tests {
         }
         best
     }
-    fn seven_empty_board() -> Board {
+
+    #[test]
+    fn five_and_six_empty_kernels_match_exhaustive_for_both_turns_and_boundary_windows() {
+        for empties in [4u8, 5, 6] {
+            let empty_mask = (1u64 << empties) - 1;
+            let mut boards = vec![
+                Board::from_bits(!empty_mask, 0).unwrap(),
+                Board::from_bits(0, !empty_mask).unwrap(),
+            ];
+            for seed in 1..=48u64 {
+                let board = random_board(seed, empties);
+                if board.empty_count() == empties {
+                    boards.push(board);
+                    boards.push(board.board_after_pass());
+                }
+            }
+            let mut pass_positions = 0;
+            for board in boards {
+                if board.get_moves() == 0 && board.get_opponent_moves() != 0 {
+                    pass_positions += 1;
+                }
+                let expected = brute(board);
+                for alpha in [expected - 1, expected] {
+                    let mut context = context();
+                    let actual = context.tail_score_entered(board, alpha, alpha + 1).unwrap();
+                    if expected <= alpha {
+                        assert!(
+                            expected <= actual && actual <= alpha,
+                            "empties={empties} upper: board={board:?} alpha={alpha} actual={actual} expected={expected}"
+                        );
+                    } else {
+                        assert!(
+                            alpha < actual && actual <= expected,
+                            "empties={empties} lower: board={board:?} alpha={alpha} actual={actual} expected={expected}"
+                        );
+                    }
+                }
+            }
+            assert!(pass_positions > 0);
+        }
+    }
+
+    #[test]
+    fn deep_cache_preserves_bounds_and_supports_fail_low_etc() {
+        assert_eq!(std::mem::size_of::<ordered::EndMove>(), 32);
         let board = random_board(1, 7);
         assert_eq!(board.empty_count(), 7);
-        board
-    }
-    #[test]
-    fn carried_parity_matches_board_regions_through_moves_and_passes() {
-        for seed in 1..=32u64 {
-            let mut random = seed;
-            let mut board = Board::new();
-            while !board.is_terminal() {
-                let parity = tail_parity(board);
-                assert_eq!(PARITY_REGIONS[usize::from(parity)], odd_regions(board));
-                let moves = board.get_moves();
-                if moves == 0 {
-                    board = board.board_after_pass();
-                    assert_eq!(tail_parity(board), parity);
-                    continue;
-                }
-                let bit = random_move(moves, &mut random);
-                board = board.board_after_move(bit);
-                assert_eq!(
-                    tail_parity(board),
-                    parity ^ SQUARE_PARITY[bit.trailing_zeros() as usize],
-                );
-            }
-        }
-    }
-    #[test]
-    fn five_empty_kernel_matches_exhaustive_for_both_turns_and_boundary_windows() {
-        let empty = 0x1fu64;
-        let mut boards = vec![
-            Board::from_bits(!empty, 0).unwrap(),
-            Board::from_bits(0, !empty).unwrap(),
-        ];
-        for seed in 1..=64u64 {
-            let board = random_board(seed, 5);
-            if board.empty_count() == 5 {
-                boards.push(board);
-                boards.push(board.board_after_pass());
-            }
-        }
-        let mut pass_positions = 0;
-        for board in boards {
-            if board.get_moves() == 0 && board.get_opponent_moves() != 0 {
-                pass_positions += 1;
-            }
-            let expected = brute(board);
-            for alpha in [expected - 1, expected] {
-                let mut context = context();
-                let actual = context
-                    .five_empty_score(board, alpha, tail_parity(board))
-                    .unwrap();
-                assert_eq!(actual, expected, "board={board:?} alpha={alpha}");
-            }
-        }
-        assert!(pass_positions > 0);
-    }
-    #[test]
-    fn probe_snapshot_survives_replacement_and_rejects_other_quality() {
-        assert_eq!(std::mem::size_of::<EndProbe>(), 6);
-        assert_eq!(std::mem::size_of::<EndMove>(), 32);
-        let board = seven_empty_board();
         let expected = brute(board);
         let mut context = context();
-        context
+        let actual = context
             .tail_score_entered(board, expected, expected + 1)
             .unwrap();
-        let probe = context.end_cache.probe(board, 0);
-        assert!(probe.matched);
-        assert!(!context.end_cache.probe(board, 1).matched);
+        assert!(actual <= expected);
+        assert_eq!(context.end_cache.deep_fail_low(board, expected), Some(actual));
+        assert_eq!(context.end_cache.deep_fail_low(board, expected - 1), None);
         context.end_cache.clear();
-        assert!(!context.end_cache.probe(board, 0).matched);
-        assert_eq!(
-            context
-                .endgame_score_entered(board, expected, expected + 1, None, Some(probe))
-                .unwrap(),
-            expected
-        );
+        assert_eq!(context.end_cache.deep_fail_low(board, expected), None);
     }
-    #[test]
-    fn selective_stage_caches_results_below_probcut_as_exact() {
-        let board = seven_empty_board();
-        let expected = brute(board);
-        let mut context = context();
-        context.runtime.quality.store(3, Ordering::Relaxed);
-        let score = context
-            .tail_score_entered(board, expected - 1, expected)
-            .unwrap();
-        assert!(score >= expected);
-        // 空き 7 マスは ProbCut を使わないため、どのステージでも境界値は厳密です。
-        assert!(context.end_cache.probe(board, 0).matched);
-        assert!(!context.end_cache.probe(board, 3).matched);
-        // ProbCut の適用範囲内の局面は現在のステージのタグを保持します。
-        let deep = random_board(5, PROBCUT_MIN_EMPTIES);
-        assert_eq!(deep.empty_count(), PROBCUT_MIN_EMPTIES);
-        context.tail_score_entered(deep, 0, 1).unwrap();
-        assert!(context.end_cache.probe(deep, 3).matched);
-        assert!(!context.end_cache.probe(deep, 0).matched);
-    }
-    #[test]
-    fn child_tt_cut_saves_the_cutting_move() {
-        let board = seven_empty_board();
-        let expected = brute(board);
-        let mut context = context();
-        context
-            .tail_score_entered(board, expected, expected + 1)
-            .unwrap();
-        context.end_cache.clear();
-        let mut moves = board.get_moves();
-        let winning = loop {
-            assert_ne!(moves, 0);
-            let bit = moves.isolate_lowest_one();
-            moves &= moves - 1;
-            if -brute(board.board_after_move(bit)) == expected {
-                break bit;
-            }
-        };
-        let child = board.board_after_move(winning);
-        let probe = context.end_cache.probe(child, 0);
-        context.end_cache.prepare(child.empty_count());
-        context
-            .end_cache
-            .store(child, 0, probe, -expected, -expected, 64);
-        let probe = context.end_cache.probe(child, 0);
-        context
-            .end_cache
-            .store(child, 0, probe, -expected, -expected + 1, 64);
-        let mut best = 64;
-        assert_eq!(
-            context
-                .ordered_endgame(board, expected - 1, expected, None, &mut best)
-                .unwrap(),
-            expected
-        );
-        assert!(best < 64);
-        assert_ne!(board.get_moves() & (1u64 << best), 0);
-        assert!(-brute(board.board_after_move(1u64 << best)) >= expected);
-    }
+
     #[test]
     fn score_tail_preserves_upper_and_lower_bounds() {
         let mut context = context();

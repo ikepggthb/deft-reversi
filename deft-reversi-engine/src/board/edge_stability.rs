@@ -3,11 +3,27 @@
 //!
 //! ## 出典
 //!
-//! 辺の確定石の表とその作り方は、[Edax](https://github.com/abulmo/edax-reversi)（Richard Delorme・奥原俊彦、GPL-3.0）の `board.c`（`edge_stability_init`・`get_stable_edge`）を参考にして書いたものです。
+//! - 辺の確定石の表とその作り方は、[Edax](https://github.com/abulmo/edax-reversi)（Richard Delorme・奥原俊彦、GPL-3.0）の `board.c`（`edge_stability_init`・`get_stable_edge`）を Rust に移植したものです。
+//! - 占有マスク `occ = p | o` による索引付けおよび BMI2（`_pext_u64` / `_pdep_u64`）による縦辺のパック／展開は、
+//!   [Neural Reversi](https://github.com/natsutteatsuiyone/neural-reversi)（GPL-3.0-or-later）の `stability.rs` に基づいています。
+
+#[repr(align(64))]
+struct Align64<T>(T);
+
+const FILE_A: u64 = 0x0101_0101_0101_0101;
+const FILE_H: u64 = 0x8080_8080_8080_8080;
+const FILE_A_INNER: u64 = 0x0001_0101_0101_0100;
+const FILE_H_INNER: u64 = 0x0080_8080_8080_8000;
 
 /// 探索実行時の初期化コストをなくすため、コンパイル時に事前計算しておく 65,536 エントリの辺確定石テーブルです。
-/// 自分の石配置（8 ビット）と相手の石配置（8 ビット）の組をインデックスとして、確定石のビットマスクを返します。
-static EDGE_STABILITY: [u8; 256 * 256] = edge_stability_table();
+/// 辺の占有マスク（`p | o`、8 ビット）と自分の石配置（`p`、8 ビット）の組 `(occ << 8) | p` を
+/// インデックスとして、確定石のビットマスクを返します。
+static EDGE_STABILITY: Align64<[u8; 256 * 256]> = Align64(edge_stability_table());
+
+#[inline(always)]
+const fn edge_index(player_edge: u32, opponent_edge: u32) -> usize {
+    (((player_edge | opponent_edge) as usize) << 8) | (player_edge as usize)
+}
 
 /// 1 次元の辺（8 マス）において、自分（`by_player == true`）または相手が座標 `x` に打った後の石配置を返します。
 const fn edge_move(mut p: u32, mut o: u32, x: u32, by_player: bool) -> (u32, u32) {
@@ -36,7 +52,7 @@ const fn edge_move(mut p: u32, mut o: u32, x: u32, by_player: bool) -> (u32, u32
         while y < 8 && *other & (1 << y) != 0 {
             y += 1;
         }
-        if *mover & (1 << y) != 0 {
+        if y < 8 && *mover & (1 << y) != 0 {
             let mut y = x + 1;
             while y < 8 && *other & (1 << y) != 0 {
                 *other ^= 1 << y;
@@ -66,13 +82,13 @@ const fn edge_stability_table() -> [u8; 256 * 256] {
                     while x < 8 {
                         if empty & (1 << x) != 0 {
                             let (cp, co) = edge_move(p, o, x, true);
-                            stable &= table[(cp * 256 + co) as usize] as u32;
+                            stable &= table[edge_index(cp, co)] as u32;
                             let (cp, co) = edge_move(p, o, x, false);
-                            stable &= table[(cp * 256 + co) as usize] as u32;
+                            stable &= table[edge_index(cp, co)] as u32;
                         }
                         x += 1;
                     }
-                    table[(p * 256 + o) as usize] = stable as u8;
+                    table[edge_index(p, o)] = stable as u8;
                 }
                 o += 1;
             }
@@ -83,146 +99,180 @@ const fn edge_stability_table() -> [u8; 256 * 256] {
     table
 }
 
-#[cfg(test)]
-#[inline(always)]
-fn x_to_bit(x: i32) -> i32 {
-    1 << x
-}
-
-#[cfg(test)]
-fn find_edge_stable(old_p: i32, old_o: i32, mut stable: i32) -> i32 {
-    let empties = !(old_p | old_o) & 0xff;
-
-    stable &= old_p;
-    if stable == 0 || empties == 0 {
-        return stable;
-    }
-
-    for x in 0..8 {
-        if empties & x_to_bit(x) != 0 {
-            let mut o = old_o;
-            let mut p = old_p | x_to_bit(x);
-            if x > 1 {
-                let mut y = x - 1;
-                while y > 0 && (o & x_to_bit(y)) != 0 {
-                    y -= 1;
-                }
-                if p & x_to_bit(y) != 0 {
-                    y = x - 1;
-                    while y > 0 && (o & x_to_bit(y)) != 0 {
-                        o ^= x_to_bit(y);
-                        p ^= x_to_bit(y);
-                        y -= 1;
-                    }
-                }
-            }
-            if x < 6 {
-                let mut y = x + 1;
-                while y < 8 && (o & x_to_bit(y)) != 0 {
-                    y += 1;
-                }
-                if p & x_to_bit(y) != 0 {
-                    y = x + 1;
-                    while y < 8 && (o & x_to_bit(y)) != 0 {
-                        o ^= x_to_bit(y);
-                        p ^= x_to_bit(y);
-                        y += 1;
-                    }
-                }
-            }
-            stable = find_edge_stable(p, o, stable);
-            if stable == 0 {
-                return stable;
-            }
-
-            p = old_p;
-            o = old_o | x_to_bit(x);
-            if x > 1 {
-                let mut y = x - 1;
-                while y > 0 && (p & x_to_bit(y)) != 0 {
-                    y -= 1;
-                }
-                if o & x_to_bit(y) != 0 {
-                    y = x - 1;
-                    while y > 0 && (p & x_to_bit(y)) != 0 {
-                        o ^= x_to_bit(y);
-                        p ^= x_to_bit(y);
-                        y -= 1;
-                    }
-                }
-            }
-            if x < 6 {
-                let mut y = x + 1;
-                while y < 8 && (p & x_to_bit(y)) != 0 {
-                    y += 1;
-                }
-                if o & x_to_bit(y) != 0 {
-                    y = x + 1;
-                    while y < 8 && (p & x_to_bit(y)) != 0 {
-                        o ^= x_to_bit(y);
-                        p ^= x_to_bit(y);
-                        y += 1;
-                    }
-                }
-            }
-            stable = find_edge_stable(p, o, stable);
-            if stable == 0 {
-                return stable;
-            }
-        }
-    }
-
-    stable
-}
-
 /// A2..A7 の 6 ビット（`x` の bit1..bit6）を A 列のビットボード位置へ展開します。
 #[inline(always)]
 fn unpack_a2a7(x: u8) -> u64 {
-    ((x as u64) & 0x7e).wrapping_mul(0x0000_0408_1020_4080) & 0x0001_0101_0101_0100
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: BMI2 有効時のみコンパイルされます。
+        unsafe { std::arch::x86_64::_pdep_u64(u64::from((x & 0x7e) >> 1), FILE_A_INNER) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        ((x as u64) & 0x7e).wrapping_mul(0x0000_0408_1020_4080) & FILE_A_INNER
+    }
 }
 
 /// H2..H7 の 6 ビット（`x` の bit1..bit6）を H 列のビットボード位置へ展開します。
 #[inline(always)]
 fn unpack_h2h7(x: u8) -> u64 {
-    ((x as u64) & 0x7e).wrapping_mul(0x0002_0408_1020_4000) & 0x0080_8080_8080_8000
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: BMI2 有効時のみコンパイルされます。
+        unsafe { std::arch::x86_64::_pdep_u64(u64::from((x & 0x7e) >> 1), FILE_H_INNER) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        ((x as u64) & 0x7e).wrapping_mul(0x0002_0408_1020_4000) & FILE_H_INNER
+    }
 }
 
 /// A1..A8 列の 8 ビットを 1 バイトのインデックス（0..256）へ詰めます。
 #[inline(always)]
-fn pack_a1a8(x: u64) -> usize {
-    ((x & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as usize
+fn pack_a1a8(x: u64) -> u8 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: BMI2 有効時のみコンパイルされます。
+        unsafe { std::arch::x86_64::_pext_u64(x, FILE_A) as u8 }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        ((x & FILE_A).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+    }
 }
 
 /// H1..H8 列の 8 ビットを 1 バイトのインデックス（0..256）へ詰めます。
 #[inline(always)]
-fn pack_h1h8(x: u64) -> usize {
-    ((x & 0x8080_8080_8080_8080).wrapping_mul(0x0002_0408_1020_4081) >> 56) as usize
+fn pack_h1h8(x: u64) -> u8 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: BMI2 有効時のみコンパイルされます。
+        unsafe { std::arch::x86_64::_pext_u64(x, FILE_H) as u8 }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        ((x & FILE_H).wrapping_mul(0x0002_0408_1020_4081) >> 56) as u8
+    }
+}
+
+#[inline(always)]
+fn lookup_edge(player_edge: u8, occ_edge: u8) -> u8 {
+    let idx = (usize::from(occ_edge) << 8) | usize::from(player_edge);
+    // SAFETY: `idx < 65536 == EDGE_STABILITY.0.len()` が常に成り立ちます。
+    unsafe { *EDGE_STABILITY.0.get_unchecked(idx) }
 }
 
 /// 上下左右 4 辺の確定石を `EDGE_STABILITY` テーブルから引き、1 つのビットボードに合成して返します。
-pub(super) fn get_stable_edge(player: u64, opponent: u64) -> u64 {
-    let table = &EDGE_STABILITY;
-    table[((player & 0xff) * 256 + (opponent & 0xff)) as usize] as u64
-        | ((table[(((player >> 56) & 0xff) * 256 + ((opponent >> 56) & 0xff)) as usize] as u64)
-            << 56)
-        | unpack_a2a7(table[pack_a1a8(player) * 256 + pack_a1a8(opponent)])
-        | unpack_h2h7(table[pack_h1h8(player) * 256 + pack_h1h8(opponent)])
+/// `occ` は両者の石の論理和（`player | opponent`）を渡します。
+#[inline(always)]
+pub(super) fn get_stable_edge(player: u64, occ: u64) -> u64 {
+    u64::from(lookup_edge(player as u8, occ as u8))
+        | (u64::from(lookup_edge((player >> 56) as u8, (occ >> 56) as u8)) << 56)
+        | unpack_a2a7(lookup_edge(pack_a1a8(player), pack_a1a8(occ)))
+        | unpack_h2h7(lookup_edge(pack_h1h8(player), pack_h1h8(occ)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[inline(always)]
+    fn x_to_bit(x: i32) -> i32 {
+        1 << x
+    }
+
+    fn find_edge_stable(old_p: i32, old_o: i32, mut stable: i32) -> i32 {
+        let empties = !(old_p | old_o) & 0xff;
+        stable &= old_p;
+        if stable == 0 || empties == 0 {
+            return stable;
+        }
+        for x in 0..8 {
+            if empties & x_to_bit(x) != 0 {
+                let mut o = old_o;
+                let mut p = old_p | x_to_bit(x);
+                if x > 1 {
+                    let mut y = x - 1;
+                    while y > 0 && (o & x_to_bit(y)) != 0 {
+                        y -= 1;
+                    }
+                    if p & x_to_bit(y) != 0 {
+                        y = x - 1;
+                        while y > 0 && (o & x_to_bit(y)) != 0 {
+                            o ^= x_to_bit(y);
+                            p ^= x_to_bit(y);
+                            y -= 1;
+                        }
+                    }
+                }
+                if x < 6 {
+                    let mut y = x + 1;
+                    while y < 8 && (o & x_to_bit(y)) != 0 {
+                        y += 1;
+                    }
+                    if y < 8 && p & x_to_bit(y) != 0 {
+                        y = x + 1;
+                        while y < 8 && (o & x_to_bit(y)) != 0 {
+                            o ^= x_to_bit(y);
+                            p ^= x_to_bit(y);
+                            y += 1;
+                        }
+                    }
+                }
+                stable = find_edge_stable(p, o, stable);
+                if stable == 0 {
+                    return stable;
+                }
+
+                p = old_p;
+                o = old_o | x_to_bit(x);
+                if x > 1 {
+                    let mut y = x - 1;
+                    while y > 0 && (p & x_to_bit(y)) != 0 {
+                        y -= 1;
+                    }
+                    if o & x_to_bit(y) != 0 {
+                        y = x - 1;
+                        while y > 0 && (p & x_to_bit(y)) != 0 {
+                            o ^= x_to_bit(y);
+                            p ^= x_to_bit(y);
+                            y -= 1;
+                        }
+                    }
+                }
+                if x < 6 {
+                    let mut y = x + 1;
+                    while y < 8 && (p & x_to_bit(y)) != 0 {
+                        y += 1;
+                    }
+                    if y < 8 && o & x_to_bit(y) != 0 {
+                        y = x + 1;
+                        while y < 8 && (p & x_to_bit(y)) != 0 {
+                            o ^= x_to_bit(y);
+                            p ^= x_to_bit(y);
+                            y += 1;
+                        }
+                    }
+                }
+                stable = find_edge_stable(p, o, stable);
+                if stable == 0 {
+                    return stable;
+                }
+            }
+        }
+        stable
+    }
+
     #[test]
     fn compile_time_table_matches_reference_recursion() {
         for p in 0..256 {
             for o in 0..256 {
-                let expected = if p & o != 0 {
-                    0
-                } else {
-                    find_edge_stable(p, o, p) as u8
-                };
+                if p & o != 0 {
+                    continue;
+                }
+                let expected = find_edge_stable(p, o, p) as u8;
                 assert_eq!(
-                    EDGE_STABILITY[(p * 256 + o) as usize],
+                    lookup_edge(p as u8, (p | o) as u8),
                     expected,
                     "p={p:#x} o={o:#x}"
                 );
