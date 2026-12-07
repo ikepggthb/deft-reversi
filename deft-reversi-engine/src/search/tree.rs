@@ -29,9 +29,12 @@ pub(super) fn split_empties(threads: usize) -> u8 {
     if threads < 8 {
         SPLIT_EMPTIES
     } else {
-        13 + threads.min(20) as u8 / 4
+        13 + threads.min(16) as u8 / 4
     }
 }
+
+/// 公開レジストリへ事前に分割点を登録しておく上限数です（20 スレッド時の Late-Join 供給用）。
+const PROACTIVE_SPLIT_LIMIT: usize = 48;
 /// Null-Window（幅 1 の窓）の中盤ノードでこの深さ未満なら置換表をスキップし、`ORDERED_SEARCH_DEPTH` 未満なら
 /// ムーブオーダリング（候補手の並び替え）もスキップします。
 pub(super) const SIMPLE_SEARCH_DEPTH: u8 = 4;
@@ -632,7 +635,8 @@ impl Context {
             if can_split
                 && searched_eldest
                 && remaining_count - index >= 2
-                && self.runtime.pool.can_offer(&self.ancestors)
+                && (self.runtime.pool.can_offer(&self.ancestors)
+                    || (exact && self.runtime.pool.open_splits() < PROACTIVE_SPLIT_LIMIT))
             {
                 let st = *ensure_state!();
                 let split_line = self.split(
@@ -1367,7 +1371,12 @@ impl Context {
             } else {
                 count - index >= 2
             };
-            if can_split && enough && self.runtime.pool.can_offer(&self.ancestors) {
+            if can_split
+                && enough
+                && (self.runtime.pool.can_offer(&self.ancestors)
+                    || (child_spec.exact
+                        && self.runtime.pool.open_splits() < PROACTIVE_SPLIT_LIMIT))
+            {
                 return self.split(
                     position,
                     candidates[index..].to_vec(),

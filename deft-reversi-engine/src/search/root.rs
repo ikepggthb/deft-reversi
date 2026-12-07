@@ -302,7 +302,7 @@ impl RootSearch {
             } else {
                 spec.depth >= tree::SPLIT_DEPTH
             };
-        if split && context.runtime.pool.can_offer(&context.ancestors) {
+        if split {
             let bounds = reuse.then(|| Arc::new(Mutex::new(self.bounds)));
             let line = context.split(
                 self.position,

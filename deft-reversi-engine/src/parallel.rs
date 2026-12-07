@@ -194,6 +194,12 @@ impl Pool {
                 .any(|h| h.available.load(Ordering::Relaxed))
     }
 
+    /// 公開レジストリに登録されている現在の分割点数を返します。
+    #[inline(always)]
+    pub(crate) fn open_splits(&self) -> usize {
+        self.open_splits.load(Ordering::Relaxed)
+    }
+
     /// 分割点を公開レジストリへ登録し、待機中のワーカーと祖先へ通知します。
     pub(crate) fn register_split(
         &self,
