@@ -114,7 +114,7 @@ impl Context {
         self.end_cache.prepare(self.runtime.threads);
         let empties = Empties::from_mask(empty);
         #[cfg(not(feature = "endgame-pattern-ordering"))]
-        if !self.node_limited && self.cuts.is_empty() {
+        if !self.node_limited {
             let mut nodes = 0u64;
             let score = if count >= 7 {
                 let moves = board.get_moves();
