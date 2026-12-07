@@ -29,7 +29,7 @@ pub(super) fn split_empties(threads: usize) -> u8 {
     if threads < 8 {
         SPLIT_EMPTIES
     } else {
-        13 + threads.min(16) as u8 / 4
+        13 + threads.min(20) as u8 / 4
     }
 }
 /// Null-Window（幅 1 の窓）の中盤ノードでこの深さ未満なら置換表をスキップし、`ORDERED_SEARCH_DEPTH` 未満なら
