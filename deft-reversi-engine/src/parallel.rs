@@ -74,9 +74,24 @@ pub(crate) struct Pool {
     open_splits: Padded<AtomicUsize>,
     work_epoch: Padded<AtomicU64>,
     idle_workers: Padded<AtomicUsize>,
+    sleeping_workers: Padded<AtomicUsize>,
     direct_pending: Padded<AtomicUsize>,
+    /// 現在実行中の探索数です（0 より大きい間はワーカーを短時間スピンさせてから休眠します）。
+    thinking: Padded<AtomicUsize>,
     wake_state: Mutex<WakeState>,
     wake_cv: Condvar,
+}
+
+/// 探索中は [`Pool::thinking`] を加算しておき、Drop 時に自動で減算する RAII ガードです。
+pub(crate) struct ThinkingGuard {
+    pool: Arc<Pool>,
+}
+
+impl Drop for ThinkingGuard {
+    fn drop(&mut self) {
+        self.pool.thinking.fetch_sub(1, Ordering::AcqRel);
+        self.pool.work_epoch.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// 探索用ワーカースレッド群のライフサイクルを管理し、Drop 時に全スレッドを終了して join します。
@@ -93,7 +108,9 @@ impl Workers {
             open_splits: Padded(AtomicUsize::new(0)),
             work_epoch: Padded(AtomicU64::new(0)),
             idle_workers: Padded(AtomicUsize::new(0)),
+            sleeping_workers: Padded(AtomicUsize::new(0)),
             direct_pending: Padded(AtomicUsize::new(0)),
+            thinking: Padded(AtomicUsize::new(0)),
             wake_state: Mutex::new(WakeState {
                 shutdown: false,
                 direct_jobs: VecDeque::new(),
@@ -116,9 +133,13 @@ impl Workers {
 }
 
 fn worker_loop(pool: &Pool) {
+    const SPIN_ITERS: u32 = 1024;
+    const MAX_SPIN_ROUNDS: u32 = 512;
+    let mut spin_rounds = 0u32;
     loop {
-        let epoch = pool.work_epoch.load(Ordering::Acquire);
+        let epoch = pool.work_epoch.load(Ordering::SeqCst);
         if pool.steal_any() {
+            spin_rounds = 0;
             continue;
         }
         if pool.direct_pending.load(Ordering::Acquire) > 0 {
@@ -131,42 +152,55 @@ fn worker_loop(pool: &Pool) {
                 job
             };
             if let Some(job) = job {
+                spin_rounds = 0;
                 job();
                 continue;
             }
         }
 
-        // アイドル状態へ移行し、`work_epoch` の変化をロックなしで短時間スピン監視してから休眠します。
+        // アイドル状態へ移行します。探索中（`thinking > 0`）は一定回数まで短時間スピン＋yield で
+        // 即応待機し、それでも仕事が来ない場合は futex 休眠して CPU 資源を譲ります。
         pool.idle_workers.fetch_add(1, Ordering::AcqRel);
-        const SPIN_ITERS: u32 = 2000;
-        let mut found = false;
-        for _ in 0..SPIN_ITERS {
-            if pool.work_epoch.load(Ordering::Acquire) != epoch
-                || pool.direct_pending.load(Ordering::Acquire) > 0
-            {
-                found = true;
-                break;
+        if pool.thinking.load(Ordering::Acquire) > 0 && spin_rounds < MAX_SPIN_ROUNDS {
+            let mut found = false;
+            for _ in 0..SPIN_ITERS {
+                if pool.work_epoch.load(Ordering::Acquire) != epoch
+                    || pool.direct_pending.load(Ordering::Acquire) > 0
+                    || pool.thinking.load(Ordering::Acquire) == 0
+                {
+                    found = true;
+                    break;
+                }
+                std::hint::spin_loop();
             }
-            std::hint::spin_loop();
+            if found {
+                spin_rounds = 0;
+            } else {
+                spin_rounds += 1;
+                thread::yield_now();
+            }
+            pool.idle_workers.fetch_sub(1, Ordering::AcqRel);
+            continue;
         }
-        if !found {
+        {
             let mut state = lock(&pool.wake_state);
+            pool.sleeping_workers.fetch_add(1, Ordering::SeqCst);
             loop {
                 if state.shutdown && state.direct_jobs.is_empty() {
+                    pool.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                     drop(state);
                     pool.idle_workers.fetch_sub(1, Ordering::AcqRel);
                     return;
                 }
-                if !state.direct_jobs.is_empty() || pool.work_epoch.load(Ordering::Acquire) != epoch
+                if !state.direct_jobs.is_empty() || pool.work_epoch.load(Ordering::SeqCst) != epoch
                 {
                     break;
                 }
-                state = pool
-                    .wake_cv
-                    .wait(state)
-                    .unwrap_or_else(|p| p.into_inner());
+                state = pool.wake_cv.wait(state).unwrap_or_else(|p| p.into_inner());
             }
+            pool.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
         }
+        spin_rounds = 0;
         pool.idle_workers.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -185,6 +219,12 @@ impl Drop for Workers {
 }
 
 impl Pool {
+    /// 探索開始を宣言します。戻り値のガードを Drop すると終了し、スピン中のワーカーは休眠へ戻ります。
+    pub(crate) fn begin_thinking(self: &Arc<Self>) -> ThinkingGuard {
+        self.thinking.fetch_add(1, Ordering::AcqRel);
+        ThinkingGuard { pool: self.clone() }
+    }
+
     /// 空いているワーカーまたは待機中の祖先スレッドが存在するかをロックなしで概算判定します。
     #[inline(always)]
     pub(crate) fn can_offer(&self, ancestors: &[Arc<Helper>]) -> bool {
@@ -212,16 +252,16 @@ impl Pool {
             splits.push(split);
             self.open_splits.store(splits.len(), Ordering::Release);
         }
-        self.work_epoch.fetch_add(1, Ordering::Release);
+        self.work_epoch.fetch_add(1, Ordering::SeqCst);
         for ancestor in ancestors.iter().rev() {
             if ancestor.available.load(Ordering::Acquire) {
                 ancestor.wake();
             }
         }
-        let idle = self.idle_workers.load(Ordering::Acquire);
-        if idle > 0 && wake_workers > 0 {
+        let sleeping = self.sleeping_workers.load(Ordering::SeqCst);
+        if sleeping > 0 && wake_workers > 0 {
             let _guard = lock(&self.wake_state);
-            if wake_workers >= idle {
+            if wake_workers >= sleeping {
                 self.wake_cv.notify_all();
             } else {
                 for _ in 0..wake_workers {
@@ -242,38 +282,48 @@ impl Pool {
 
     /// 公開レジストリから最も優先度が高い参加可能分割点を 1 つ選んで実行します（ワーカー用）。
     pub(crate) fn steal_any(&self) -> bool {
-        if self.open_splits.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let candidate = {
-            let splits = lock(&self.splits);
-            splits
-                .iter()
-                .filter(|s| s.is_joinable())
-                .max_by_key(|s| s.priority())
-                .cloned()
-        };
-        if let Some(split) = candidate {
-            return split.try_run_helper();
+        for _ in 0..8 {
+            if self.open_splits.load(Ordering::Acquire) == 0 {
+                return false;
+            }
+            let candidate = {
+                let splits = lock(&self.splits);
+                splits
+                    .iter()
+                    .filter(|s| s.is_joinable())
+                    .max_by_key(|s| s.priority())
+                    .cloned()
+            };
+            let Some(split) = candidate else {
+                return false;
+            };
+            if split.try_run_helper() {
+                return true;
+            }
         }
         false
     }
 
     /// 指定された祖先 ID の配下にある最も優先度が高い参加可能分割点を 1 つ選んで実行します（待機中マスター用）。
     pub(crate) fn steal_descendant(&self, ancestor_id: u64) -> bool {
-        if self.open_splits.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let candidate = {
-            let splits = lock(&self.splits);
-            splits
-                .iter()
-                .filter(|s| s.has_ancestor(ancestor_id) && s.is_joinable())
-                .max_by_key(|s| s.priority())
-                .cloned()
-        };
-        if let Some(split) = candidate {
-            return split.try_run_helper();
+        for _ in 0..8 {
+            if self.open_splits.load(Ordering::Acquire) == 0 {
+                return false;
+            }
+            let candidate = {
+                let splits = lock(&self.splits);
+                splits
+                    .iter()
+                    .filter(|s| s.has_ancestor(ancestor_id) && s.is_joinable())
+                    .max_by_key(|s| s.priority())
+                    .cloned()
+            };
+            let Some(split) = candidate else {
+                return false;
+            };
+            if split.try_run_helper() {
+                return true;
+            }
         }
         false
     }
@@ -296,15 +346,14 @@ impl Pool {
 }
 
 /// 待機中の祖先ヘルパーの内部状態です。
-struct HelpState {
-    closed: bool,
-}
+struct HelpState;
 
 #[repr(align(128))]
 /// 子タスクの完了を待つ間、子孫分割点をスティーリングしながら合流待機するための同期プリミティブです。
 pub(crate) struct Helper {
     id: u64,
     available: AtomicBool,
+    sleeping: AtomicBool,
     state: Mutex<HelpState>,
     ready: Condvar,
 }
@@ -315,7 +364,8 @@ impl Helper {
         Self {
             id,
             available: AtomicBool::new(false),
-            state: Mutex::new(HelpState { closed: false }),
+            sleeping: AtomicBool::new(false),
+            state: Mutex::new(HelpState),
             ready: Condvar::new(),
         }
     }
@@ -327,52 +377,65 @@ impl Helper {
     }
 
     /// 待機中のスレッドに完了または新規子孫分割点の登録を通知して起こします。
+    #[inline(always)]
     pub(crate) fn wake(&self) {
-        let _state = lock(&self.state);
-        self.ready.notify_all();
+        if self.sleeping.load(Ordering::SeqCst) {
+            let _state = lock(&self.state);
+            self.ready.notify_all();
+        }
     }
 
     /// `complete()` が真を返すまで待機し、その間に配下の子孫分割点があれば能動的にスティーリングして手伝います。
     pub(crate) fn wait(&self, pool: &Pool, complete: impl Fn() -> bool) {
+        const SPIN_ITERS: u32 = 2000;
+        const MAX_WAIT_YIELDS: u32 = 256;
+        let mut yields = 0u32;
         loop {
             if complete() {
-                let mut state = lock(&self.state);
                 self.available.store(false, Ordering::Release);
-                state.closed = true;
                 return;
             }
+            let epoch = pool.work_epoch.load(Ordering::SeqCst);
             if pool.steal_descendant(self.id) {
+                yields = 0;
                 continue;
             }
             self.available.store(true, Ordering::Release);
-            const SPIN_ITERS: u32 = 800;
             let mut woke = false;
             for _ in 0..SPIN_ITERS {
-                if complete() {
-                    woke = true;
-                    break;
-                }
-                if pool.steal_descendant(self.id) {
+                if complete() || pool.work_epoch.load(Ordering::Acquire) != epoch {
                     woke = true;
                     break;
                 }
                 std::hint::spin_loop();
             }
             if woke {
+                yields = 0;
+                self.available.store(false, Ordering::Release);
+                continue;
+            }
+            if pool.thinking.load(Ordering::Acquire) > 0 && yields < MAX_WAIT_YIELDS {
+                yields += 1;
+                thread::yield_now();
                 self.available.store(false, Ordering::Release);
                 continue;
             }
             let state = lock(&self.state);
-            if complete() {
+            self.sleeping.store(true, Ordering::SeqCst);
+            if complete() || pool.work_epoch.load(Ordering::SeqCst) != epoch {
+                self.sleeping.store(false, Ordering::Release);
                 self.available.store(false, Ordering::Release);
                 drop(state);
+                yields = 0;
                 continue;
             }
             let (_state, _) = self
                 .ready
                 .wait_timeout(state, Duration::from_millis(2))
                 .unwrap_or_else(|p| p.into_inner());
+            self.sleeping.store(false, Ordering::Release);
             self.available.store(false, Ordering::Release);
+            yields = 0;
         }
     }
 }

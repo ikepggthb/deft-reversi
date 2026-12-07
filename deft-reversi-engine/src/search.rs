@@ -118,9 +118,10 @@ impl Engine {
     }
     /// すべての置換表とローカル終盤キャッシュをクリアします（新規対局の開始時など）。
     pub fn clear_tt(&mut self) -> Result<(), EngineError> {
-        if let (Some(table), Some(pv_table)) =
-            (Arc::get_mut(&mut self.table), Arc::get_mut(&mut self.pv_table))
-        {
+        if let (Some(table), Some(pv_table)) = (
+            Arc::get_mut(&mut self.table),
+            Arc::get_mut(&mut self.pv_table),
+        ) {
             table.clear();
             pv_table.clear();
         } else {
@@ -379,12 +380,18 @@ impl Engine {
             return Ok(result);
         }
         let runtime = self.runtime(&job, deadline);
+        let _thinking = self
+            .options
+            .threads
+            .gt(&1)
+            .then(|| runtime.pool.begin_thinking());
         let state = EvalState::from_board(board);
         let mut root = root::RootSearch::new(Position { board, state });
         root.restrict(mask, job.preferred_move);
         let mut context = Context::new(runtime.clone(), Vec::new(), Vec::new());
         // 探索中はこのコンテキストが `end_cache` を所有し、リクエスト終了後に Engine へ戻します。
         context.end_cache = std::mem::take(&mut self.end_cache);
+        context.end_cache.prepare_eval(self.options.threads);
         let mut last = None;
         let plan = self.plan(&job);
         let warm = self.warm_start(&job, mask, &plan);
@@ -394,6 +401,13 @@ impl Engine {
             result.best_move = Some(Action::Place(square));
             result.warm_score = Some(score);
             root.restrict(mask, Some(square));
+            // 時間制御付き反復深化では TT 到達深さの 1 段階手前から再開し、
+            // 浅い反復の無駄を省きつつ予測器（Forecast）へ実測コストを渡して未完了タイムアウトを防ぎます。
+            let skip = if job.timed_levels {
+                skip.saturating_sub(1)
+            } else {
+                skip
+            };
             context.stats.reused_iterations += skip as u64;
             (skip, score)
         } else {
@@ -625,8 +639,11 @@ impl Engine {
             selectivity,
         };
         let exact = matches!(job.mode, SearchMode::Exact | SearchMode::SelectiveEndgame);
-        let depths = if exact {
-            // 参照ソルバーの終盤準備深さと 2 手刻みのステップに合わせます。
+        let prepare = exact && !self.calibration.is_empty();
+        let depths = if prepare {
+            // 較正済み MPC がある終盤探索では、軽量な深さ 2 で予測値と初期手順だけを得て即座に終盤選択ステージへ入ります。
+            vec![2u8.min(target)]
+        } else if exact {
             let warmup = target
                 .saturating_sub(8)
                 .clamp(2, 24)
@@ -636,10 +653,6 @@ impl Engine {
         } else {
             iterative_depths(target)
         };
-        // 評価探索のイテレーションは指定された選択率を使います。
-        // 終盤探索の直前に行う場合は置換表と着手順序の準備だけが目的のため、
-        // 最も軽い選択率ステージ（83%）で実行し、その後の終盤探索で 85% から目標ステージまで段階的に上げます。
-        let prepare = exact && !self.calibration.is_empty();
         let warmup = if prepare {
             Selectivity::Percent83
         } else {
@@ -650,7 +663,7 @@ impl Engine {
             .map(|depth| midgame(depth, warmup))
             .collect();
         if prepare {
-            let mut stage = job.selectivity.min(Selectivity::Percent85);
+            let mut stage = job.selectivity.min(Selectivity::Percent83);
             while stage < job.selectivity {
                 iterations.push(endgame(stage));
                 stage = next_stage(stage, job.selectivity, target);
@@ -875,13 +888,15 @@ fn indexed_rules(rules: Vec<ProbCutRule>) -> Arc<[Option<ProbCutRule>]> {
     indexed.into()
 }
 
-/// `current`（85% 以上）の次の終盤選択ステージを返します。
-/// 空き 20 マス未満では即座に `target` へ飛び、20〜26 マスでは 85%→95%→`target`、
-/// 27 マス以上では 98% を飛ばして 85%→95%→99%→`target` の順で進めます。
+/// `current`（83% 以上）の次の終盤選択ステージを返します。
+/// 空き 20 マス未満では即座に `target` へ飛び、20 マス以上では 85% と 98% を飛ばして
+/// 83%→95%→99%→`target` の順で進めます。
 fn next_stage(current: Selectivity, target: Selectivity, empties: u8) -> Selectivity {
     let next = current.next();
     if empties < 20 {
         target
+    } else if next == Selectivity::Percent85 {
+        Selectivity::Percent95.min(target)
     } else if next == Selectivity::Percent98 {
         Selectivity::Percent99.min(target)
     } else {

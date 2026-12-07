@@ -106,38 +106,73 @@ pub(in crate::search) fn ordered_fast(
     }
 
     let mut best = -65;
-    for from in 0..list.len {
-        let action = list.take_best(from);
-        let next_empties = empties.without(usize::from(action.square));
-        *nodes += 1;
-        let score = if n_empties == 7 {
-            -shallow_fast::<6>(
-                action.child,
-                -beta,
-                action.next_moves,
-                next_empties,
-                &mut cache.shallow,
-                nodes,
-            )
+    if list.len == 2 {
+        let s = list.as_slice();
+        let (first, second) = if s[0].ordering >= s[1].ordering {
+            (s[0], s[1])
         } else {
-            -ordered_fast(
-                action.child,
-                -beta,
-                action.next_moves,
-                next_empties,
-                cache,
-                nodes,
-            )
+            (s[1], s[0])
         };
-        if score >= beta {
-            best = score;
-            break;
+        for action in [first, second] {
+            let score = search_ordered_child(action, n_empties, beta, empties, cache, nodes);
+            if score >= beta {
+                best = score;
+                break;
+            }
+            best = best.max(score);
         }
-        best = best.max(score);
+    } else {
+        for from in 0..list.len {
+            let action = if from + 1 < list.len {
+                list.take_best(from)
+            } else {
+                // SAFETY: `from == list.len - 1` は初期化済みです。
+                unsafe { list.items.get_unchecked(from).assume_init() }
+            };
+            let score = search_ordered_child(action, n_empties, beta, empties, cache, nodes);
+            if score >= beta {
+                best = score;
+                break;
+            }
+            best = best.max(score);
+        }
     }
 
     cache.deep.store(slot, board, n_empties, alpha, best);
     best
+}
+
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[inline(always)]
+fn search_ordered_child(
+    action: EndMove,
+    n_empties: u8,
+    beta: i32,
+    empties: Empties,
+    cache: &mut EndgameCache,
+    nodes: &mut u64,
+) -> i32 {
+    let next_empties = empties.without(usize::from(action.square));
+    *nodes += 1;
+    if n_empties == 7 {
+        -shallow_fast::<6>(
+            action.child,
+            -beta,
+            action.next_moves,
+            next_empties,
+            &mut cache.shallow,
+            nodes,
+        )
+    } else {
+        -ordered_fast(
+            action.child,
+            -beta,
+            action.next_moves,
+            next_empties,
+            cache,
+            nodes,
+        )
+    }
 }
 
 impl Context {
@@ -201,7 +236,9 @@ impl Context {
                     -self.ordered_endgame(child, -beta, next_moves, next_empties)?
                 }
             };
-            self.end_cache.deep.store(slot, board, n_empties, alpha, score);
+            self.end_cache
+                .deep
+                .store(slot, board, n_empties, alpha, score);
             return Ok(score);
         }
 
@@ -223,7 +260,9 @@ impl Context {
                     let score = -child_score;
                     self.stats.tt_hits += 1;
                     self.stats.tt_cuts += 1;
-                    self.end_cache.deep.store(slot, board, n_empties, alpha, score);
+                    self.end_cache
+                        .deep
+                        .store(slot, board, n_empties, alpha, score);
                     return Ok(score);
                 }
             }
@@ -279,13 +318,17 @@ impl Context {
             };
             if score >= beta {
                 self.stats.beta_cuts += 1;
-                self.end_cache.deep.store(slot, board, n_empties, alpha, score);
+                self.end_cache
+                    .deep
+                    .store(slot, board, n_empties, alpha, score);
                 return Ok(score);
             }
             best = best.max(score);
         }
 
-        self.end_cache.deep.store(slot, board, n_empties, alpha, best);
+        self.end_cache
+            .deep
+            .store(slot, board, n_empties, alpha, best);
         Ok(best)
     }
 

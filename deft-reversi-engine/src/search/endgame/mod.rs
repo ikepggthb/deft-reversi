@@ -4,9 +4,9 @@
 //! 空きマス数に応じて 4 マス以下（`last_four` / `small`）・5〜6 マス（`shallow`）・7〜12 マス（`ordered`）の
 //! 専用カーネルへ振り分けます。
 //! スレッドローカルキャッシュ（`local_tt`）は厳密な完全読みの上下界のみを保持します。
-use super::{Aborted, Action, Board, Context, Line, Square};
 #[cfg(feature = "endgame-pattern-ordering")]
 use super::EvalState;
+use super::{Aborted, Action, Board, Context, Line, Square};
 mod last_four;
 mod local_tt;
 mod ordered;
@@ -26,9 +26,10 @@ pub(in crate::search) const TAIL_EMPTIES: u8 = 6;
 pub(in crate::search) const LOCAL_END_MAX: u8 = 12;
 /// 選択的終盤探索（MPC）が終盤 ProbCut を試行する最小空きマス数です。
 pub(in crate::search) const PROBCUT_MIN_EMPTIES: u8 = 12;
-/// 完全読み直前の選択的準備ステージでは 1 マス手前（13 マス）で終盤 ProbCut を打ち切ります。
-/// これにより 12 マス以下のローカルキャッシュ結果が完全読み扱いになり、最終完全読みステージへそのまま持ち越せます。
-pub(in crate::search) const EXACT_PREPARATION_PROBCUT_MIN: u8 = 13;
+/// 完全読み直前の選択的準備ステージでは空き 13 マス以下で終盤 ProbCut を打ち切ります。
+/// これにより 13 マス以下を高速な専用パス（`nws_13_exact` / ローカル終盤キャッシュ）で完全読み扱いとし、
+/// 最終完全読みステージへそのまま持ち越せます。
+pub(in crate::search) const EXACT_PREPARATION_PROBCUT_MIN: u8 = 14;
 
 impl Context {
     /// PV（最善応手手順）の取得を伴う終盤末尾探索のエントリポイントです（全幅ウィンドウやルート付近で使います）。
@@ -205,11 +206,7 @@ pub(super) fn last_square_bound(board: Board, empty: u64, alpha: i32) -> i32 {
     if empty == 0 {
         return board.final_score();
     }
-    crate::board::last::solve_last_one(
-        board.player_bits(),
-        alpha,
-        empty.trailing_zeros() as usize,
-    )
+    crate::board::last::solve_last_one(board.player_bits(), alpha, empty.trailing_zeros() as usize)
 }
 
 #[cfg(test)]
@@ -288,7 +285,10 @@ mod tests {
             .tail_score_entered(board, expected, expected + 1)
             .unwrap();
         assert!(actual <= expected);
-        assert_eq!(context.end_cache.deep_fail_low(board, expected), Some(actual));
+        assert_eq!(
+            context.end_cache.deep_fail_low(board, expected),
+            Some(actual)
+        );
         assert_eq!(context.end_cache.deep_fail_low(board, expected - 1), None);
         context.end_cache.clear();
         assert_eq!(context.end_cache.deep_fail_low(board, expected), None);

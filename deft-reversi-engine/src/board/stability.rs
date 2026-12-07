@@ -37,11 +37,7 @@ pub(crate) fn null_window_upper(board: Board, alpha: i32) -> Option<i32> {
 
 /// 空きマス数 `empties` が既知（または定数）な場合の高速な確定石上界枝刈り判定です。
 #[inline(always)]
-pub(crate) fn null_window_upper_with_empties(
-    board: Board,
-    empties: u8,
-    alpha: i32,
-) -> Option<i32> {
+pub(crate) fn null_window_upper_with_empties(board: Board, empties: u8, alpha: i32) -> Option<i32> {
     #[rustfmt::skip]
     const THRESHOLD: [i32; 64] = [
         99, 99, 99, 99,  6,  8, 10, 12,

@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 import time
 
-KINDS = ("pooled32", "pooled-raw32", "oriented32", "oriented64", "oriented64-skip", "oriented64-w2-8", "oriented128", "oriented128-w2-8", "local-oriented64", "local-oriented64-w2-8", "local-oriented64-w2-16", "local-oriented128-w2-8", "local-pairwise64", "pairwise64", "pairwise64-skip", "direct64", "direct128-pw", "legacy32")
+KINDS = ("direct128-pw-b6-w2-16",)
 
 
 def main():
@@ -29,25 +29,23 @@ def main():
     parser.add_argument("--no-linear", action="store_true")
     parser.add_argument("--kinds", nargs="+", choices=KINDS, default=KINDS)
     args = parser.parse_args()
-    if args.limit and "legacy32" in args.kinds:
-        parser.error("legacy --limit samples randomly while train-oriented uses a prefix; prepare one bounded RD corpus first, then omit --limit")
     cpus = [c.strip() for c in args.cpus.split(",") if c.strip()]
     args.out.mkdir(parents=True, exist_ok=True)
 
     def train(kind, cpu):
         directory = args.out / kind
         directory.mkdir(parents=True, exist_ok=True)
-        cmd = ["taskset", "-c", str(cpu), str(args.trainer), "train" if kind == "legacy32" else "train-oriented",
-               "--data", str(args.data), "--work", str(directory / "work"), "--out", str(directory / "model.dpr2"),
-               "--epochs", str(args.epochs), "--stones", args.stones, "--seed", "1"]
-        if kind == "legacy32":
-            cmd += ["--pen", "--lr", "0.3", "--pen-lr", "0.03", "--pen-dense-lr", "0.0003", "--threads", str(args.threads)]
-        else:
-            cmd += ["--architecture", kind, "--linear-lr", "0.3", "--embedding-lr", "0.03", "--dense-lr", "0.0003", "--threads", str(args.threads)]
-            if args.schedule_epochs:
-                cmd += ["--schedule-epochs", str(args.schedule_epochs)]
-            if args.no_linear:
-                cmd += ["--no-linear"]
+        cmd = [
+            "taskset", "-c", str(cpu), str(args.trainer), "train-oriented",
+            "--data", str(args.data), "--work", str(directory / "work"), "--out", str(directory / "model.dpr2"),
+            "--epochs", str(args.epochs), "--stones", args.stones, "--seed", "1",
+            "--architecture", kind, "--linear-lr", "0.3", "--embedding-lr", "0.03", "--dense-lr", "0.0003",
+            "--threads", str(args.threads),
+        ]
+        if args.schedule_epochs:
+            cmd += ["--schedule-epochs", str(args.schedule_epochs)]
+        if args.no_linear:
+            cmd += ["--no-linear"]
         if args.limit:
             cmd += ["--limit", str(args.limit)]
         (directory / "command.json").write_text(json.dumps(cmd, indent=2) + "\n")

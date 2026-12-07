@@ -62,7 +62,9 @@ impl Budget {
             let total_w: f64 = (0..turns_left)
                 .map(|d| phase_weight(i32::from(empties) - 2 * d as i32))
                 .sum();
-            Duration::from_secs_f64((pool.as_secs_f64() * (current_w / total_w)).min(pool.as_secs_f64()))
+            Duration::from_secs_f64(
+                (pool.as_secs_f64() * (current_w / total_w)).min(pool.as_secs_f64()),
+            )
         };
         // 将来の予算の半分以上を残す範囲で、最大 2 手番分まで前借りして `hard` 上限とする。
         // すでに差し引いた終盤完全読み用の確保時間はそのまま維持される。
@@ -199,9 +201,9 @@ impl Forecast {
         };
         let stability_scale = match self.stable_steps {
             0..=1 => 1.0,
-            2 => 0.85,
-            3 => 0.72,
-            _ => 0.60,
+            2 => 0.88,
+            3 => 0.76,
+            _ => 0.65,
         };
         let target = budget.soft.as_secs_f64() * (stability_scale + self.instability);
         let predicted = elapsed.as_secs_f64() + cost.as_secs_f64() * growth;
@@ -266,17 +268,17 @@ impl Ratio {
 // 冷えた置換表（probe、1/4 スレッド）および実戦（`trace` 機能付き GTP）で計測した中央値に基づく倍率。
 // `soft` 目標は、上振れ時に `hard` 上限まで許容できるよう余裕を持たせてある。
 // スレッド数を変えても中央値はほとんど変化しない。
-/// 最終中盤深さ → 最初の終盤ステージのコスト倍率（20〜31 空きで約 5 倍、空きが少なく置換表が温まっていればより小さい）。
+/// 最終中盤深さ → 最初の終盤ステージのコスト倍率（20〜31 空きで約 4.4 倍、空きが少なく置換表が温まっていればより小さい）。
 const ENTRY: Ratio = Ratio {
     floor: 2.0,
-    base: 5.0,
+    base: 4.4,
     pivot: 24.0,
     per_empty: 1.06,
 };
-/// 最後の選択的終盤ステージ → 完全読みのコスト倍率（20〜23 空きで 2.5〜3.4 倍、24〜27 空きで 4〜5 倍、28 空き以上では 6 倍以上）。
+/// 最後の選択的終盤ステージ → 完全読みのコスト倍率（20〜23 空きで 2.3〜3.1 倍、24〜27 空きで 3.6〜4.5 倍）。
 const EXACT: Ratio = Ratio {
     floor: 1.0,
-    base: 3.0,
+    base: 2.7,
     pivot: 22.0,
     per_empty: 1.15,
 };

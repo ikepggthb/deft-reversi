@@ -1,28 +1,34 @@
 //! ロックフリー置換表（Transposition Table：一度調べた局面の探索結果を保存し、別の手順で同じ局面に到達したときに再利用する表）です。
 //!
-//! 複数スレッドから同時に読み書きしてもミューテックスで待たされないよう、
-//! 各スロットを seqlock 風のシーケンス番号と全フィールドの原子操作で保護しています。
-//! 読み取り中に他スレッドの書き込みと競合して整合性チェックに失敗した場合は、
-//! 単にキャッシュミスとして扱い探索を続けます。
+//! 複数スレッドから同時に読み書きしてもミューテックスや CAS（`lock cmpxchg`）で待たされないよう、
+//! Hyatt / Mann 型の XOR ロックレスハッシング（`key_xor_data = sig ^ data`）を採用しています。
+//! 1 スロットを 16 バイト（64 ビット署名 XOR データ + 64 ビットパック済みエントリ）に収めることで、
+//! 64 バイトのキャッシュラインあたり 4-way 連想クラスタ（256 MiB で 1,677 万スロット）を実現します。
 //!
 //! Linux 環境で 2 MiB 以上のテーブルを確保する場合は 2 MiB 境界へ揃えて
 //! `madvise(MADV_HUGEPAGE)` を発行し、ランダムアクセス時の dTLB ミスを削減します。
 use crate::Board;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 盤面 `(player, opponent)` から高速に 64 ビットハッシュを計算します（128 ビット乗算混合）。
+/// 盤面 `(player, opponent)` からクラスタ索引ハッシュと 64 ビット検証署名のペアを高速に計算します。
 #[inline(always)]
-fn board_hash(board: Board) -> u64 {
+fn board_hash_pair(board: Board) -> (u64, u64) {
     const K1: u64 = 0x2d35_8dcc_aa6c_78a5;
     const K2: u64 = 0x8bb8_4b93_962e_acc9;
     const K3: u64 = 0x4b33_a62e_d433_d4a3;
-    let m1 = u128::from(board.player_bits() ^ K1).wrapping_mul(u128::from(board.opponent_bits() ^ K2));
-    let lo = m1 as u64;
-    let hi = (m1 >> 64) as u64;
-    let m2 = u128::from(lo ^ K3).wrapping_mul(u128::from(hi ^ K1));
-    (m2 as u64) ^ ((m2 >> 64) as u64)
+    let p = board.player_bits();
+    let o = board.opponent_bits();
+    let m1 = u128::from(p ^ K1).wrapping_mul(u128::from(o ^ K2));
+    let lo1 = m1 as u64;
+    let hi1 = (m1 >> 64) as u64;
+    let m2 = u128::from(lo1 ^ K3).wrapping_mul(u128::from(hi1 ^ K1));
+    let lo2 = m2 as u64;
+    let hi2 = (m2 >> 64) as u64;
+    let idx_hash = lo2 ^ hi2;
+    let sig = lo1 ^ hi2.rotate_left(31) ^ p.rotate_left(17) ^ o.rotate_left(43);
+    (idx_hash, sig)
 }
 
 /// 置換表の 1 エントリに格納する探索結果です（8 バイトにパックされます）。
@@ -76,119 +82,47 @@ impl Entry {
         })
     }
 }
-/// 置換表内の 1 スロット（32 バイト）です。`sequence` の偶奇で書き込み中かどうかを表現します。
+/// 置換表内の 1 スロット（16 バイト）です。XOR ロックレスハッシングで原子性と整合性を保ちます。
 #[derive(Default)]
 struct Slot {
-    sequence: AtomicU64,
-    player: AtomicU64,
-    opponent: AtomicU64,
+    key_xor_data: AtomicU64,
     data: AtomicU64,
 }
 impl Slot {
-    /// 盤面 `(player_bits, opponent_bits)` に一致する場合のみ整合性検証まで進めてエントリを返します。
-    /// 盤面不一致のミス時はフェンスと再検証を省略して早期リターンします。
+    /// 64 ビット署名 `sig` に一致する場合のみエントリを返します（並列・単一スレッド共通のロックフリー経路）。
     #[inline(always)]
-    fn read_matching(&self, player_bits: u64, opponent_bits: u64) -> Option<Entry> {
-        let before = self.sequence.load(Ordering::Acquire);
-        if before & 1 != 0 {
-            return None;
-        }
-        if self.player.load(Ordering::Relaxed) != player_bits {
-            return None;
-        }
-        if self.opponent.load(Ordering::Relaxed) != opponent_bits {
-            return None;
-        }
+    fn read_matching(&self, sig: u64) -> Option<Entry> {
         let data = self.data.load(Ordering::Relaxed);
-        fence(Ordering::Acquire);
-        if self.sequence.load(Ordering::Relaxed) != before {
-            return None;
+        let key = self.key_xor_data.load(Ordering::Relaxed);
+        if (key ^ data) == sig {
+            Entry::unpack(data)
+        } else {
+            None
         }
-        Entry::unpack(data)
     }
 
-    /// 整合性の取れたスナップショットをロックフリーで読み取ります。書き込み競合中または空スロットなら `None` を返します。
+    /// スロットの `(sig, Entry)` スナップショットを読み取ります。空スロットなら `None` を返します。
     #[inline(always)]
-    fn read(&self) -> Option<(u64, u64, Entry)> {
-        let before = self.sequence.load(Ordering::Acquire);
-        if before & 1 != 0 {
-            return None;
-        }
-        let player = self.player.load(Ordering::Relaxed);
-        let opponent = self.opponent.load(Ordering::Relaxed);
-        let data = self.data.load(Ordering::Relaxed);
-        fence(Ordering::Acquire);
-        if self.sequence.load(Ordering::Relaxed) != before {
-            return None;
-        }
-        Some((player, opponent, Entry::unpack(data)?))
-    }
-
-    /// シングルスレッド専用の盤面一致読み取りです（フェンス・シーケンス再検証を省きます）。
-    #[inline(always)]
-    fn read_matching_serial(&self, player_bits: u64, opponent_bits: u64) -> Option<Entry> {
-        if self.player.load(Ordering::Relaxed) != player_bits {
-            return None;
-        }
-        if self.opponent.load(Ordering::Relaxed) != opponent_bits {
-            return None;
-        }
-        Entry::unpack(self.data.load(Ordering::Relaxed))
-    }
-
-    /// シングルスレッド専用のスナップショット読み取りです。
-    #[inline(always)]
-    fn read_serial(&self) -> Option<(u64, u64, Entry)> {
+    fn read(&self) -> Option<(u64, Entry)> {
         let data = self.data.load(Ordering::Relaxed);
         let entry = Entry::unpack(data)?;
-        Some((
-            self.player.load(Ordering::Relaxed),
-            self.opponent.load(Ordering::Relaxed),
-            entry,
-        ))
+        let key = self.key_xor_data.load(Ordering::Relaxed);
+        Some((key ^ data, entry))
     }
 
-    /// シングルスレッド専用の書き込みです（`lock cmpxchg` とフェンスを省きます）。
+    /// ロックフリー（`lock cmpxchg` なし）でスロットへ書き込みます。
     #[inline(always)]
-    fn write_serial(&self, board: Board, value: Entry) {
-        self.player.store(board.player_bits(), Ordering::Relaxed);
-        self.opponent
-            .store(board.opponent_bits(), Ordering::Relaxed);
-        self.data.store(value.pack(), Ordering::Relaxed);
-    }
-
-    /// スロットが空いている（`sequence` が偶数）場合だけ CAS（Compare-And-Swap）で書き込み権を取り書き込みます。
-    /// 他スレッドが書き込み中なら待たずにスキップします。
-    #[inline(always)]
-    fn write(&self, board: Board, value: Entry) {
-        let seq = self.sequence.load(Ordering::Relaxed);
-        if seq & 1 != 0
-            || self
-                .sequence
-                .compare_exchange(
-                    seq,
-                    seq.wrapping_add(1),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-        {
-            return;
-        }
-        // 奇数（書き込み中）を公開した後にデータを書き換え、最後に偶数へ戻して Release 公開します。
-        fence(Ordering::Release);
-        self.player.store(board.player_bits(), Ordering::Relaxed);
-        self.opponent
-            .store(board.opponent_bits(), Ordering::Relaxed);
-        self.data.store(value.pack(), Ordering::Relaxed);
-        self.sequence.store(seq.wrapping_add(2), Ordering::Release);
+    fn write(&self, sig: u64, value: Entry) {
+        let packed = value.pack();
+        self.key_xor_data.store(sig ^ packed, Ordering::Relaxed);
+        self.data.store(packed, Ordering::Relaxed);
     }
 }
-/// 64 バイトのキャッシュラインに収まる 2-way 連想クラスタ（`Slot` × 2 = 64 バイト）です。
+/// 64 バイトのキャッシュラインに収まる 4-way 連想クラスタ（`Slot` × 4 = 64 バイト）です。
 #[repr(align(64))]
 #[derive(Default)]
 struct Cluster {
-    slots: [Slot; 2],
+    slots: [Slot; 4],
 }
 
 /// ゼロ初期化済みクラスタ配列を保持するアラインバッファです（Linux では THP ヒントを付与します）。
@@ -285,10 +219,11 @@ impl Table {
         })
     }
 
-    /// 盤面に対応するクラスタのインデックスを返します。
+    /// 盤面に対応する `(クラスタインデックス, 64 ビット検証署名)` を返します。
     #[inline(always)]
-    pub(crate) fn index(&self, board: Board) -> usize {
-        (board_hash(board) as usize) & self.mask
+    pub(crate) fn slot(&self, board: Board) -> (usize, u64) {
+        let (idx_hash, sig) = board_hash_pair(board);
+        ((idx_hash as usize) & self.mask, sig)
     }
 
     /// 指定クラスタを L1/L2 キャッシュへプリフェッチします。
@@ -305,65 +240,43 @@ impl Table {
         let _ = index;
     }
 
-    /// 算出済みクラスタインデックスから盤面に一致するエントリを検索して返します。
+    /// 算出済み `(index, sig)` から盤面に一致するエントリを検索して返します。
     #[inline(always)]
-    pub(crate) fn get_at(&self, index: usize, board: Board) -> Option<Entry> {
-        self.get_at_mode(index, board, true)
-    }
-
-    /// `parallel` が false のときはフェンスを省いたシングルスレッド経路で検索します。
-    #[inline(always)]
-    pub(crate) fn get_at_mode(&self, index: usize, board: Board, parallel: bool) -> Option<Entry> {
+    pub(crate) fn get_slot(&self, index: usize, sig: u64) -> Option<Entry> {
         debug_assert!(index <= self.mask);
-        // SAFETY: `index` は `self.index(...)` により常に `0..=self.mask` に収まります。
+        // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
         let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
-        let p = board.player_bits();
-        let o = board.opponent_bits();
-        if parallel {
-            slots[0]
-                .read_matching(p, o)
-                .or_else(|| slots[1].read_matching(p, o))
-        } else {
-            slots[0]
-                .read_matching_serial(p, o)
-                .or_else(|| slots[1].read_matching_serial(p, o))
-        }
+        slots[0]
+            .read_matching(sig)
+            .or_else(|| slots[1].read_matching(sig))
+            .or_else(|| slots[2].read_matching(sig))
+            .or_else(|| slots[3].read_matching(sig))
     }
 
     /// 盤面に一致するエントリを検索して返します。
     #[inline(always)]
     pub(crate) fn get(&self, board: Board) -> Option<Entry> {
-        self.get_at(self.index(board), board)
+        let (index, sig) = self.slot(board);
+        self.get_slot(index, sig)
     }
 
-    /// 算出済みクラスタインデックスへエントリを格納します。
+    /// 算出済み `(index, sig)` へエントリを格納します（4-way 置換＋XOR ロックレス書き込み）。
     #[inline(always)]
-    pub(crate) fn store_at(&self, index: usize, board: Board, value: Entry) {
-        self.store_at_mode(index, board, value, true);
-    }
-
-    /// `parallel` が false のときは `lock cmpxchg` を省いたシングルスレッド経路で格納します。
-    #[inline(always)]
-    pub(crate) fn store_at_mode(
-        &self,
-        index: usize,
-        board: Board,
-        mut value: Entry,
-        parallel: bool,
-    ) {
+    pub(crate) fn store_slot(&self, index: usize, sig: u64, mut value: Entry) {
         debug_assert!(index <= self.mask);
-        // SAFETY: `index` は `self.index(...)` により常に `0..=self.mask` に収まります。
+        // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
         let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
-        let snapshots = if parallel {
-            [slots[0].read(), slots[1].read()]
-        } else {
-            [slots[0].read_serial(), slots[1].read_serial()]
-        };
-        let same = snapshots.iter().position(|s| {
-            s.is_some_and(|(p, o, _)| p == board.player_bits() && o == board.opponent_bits())
-        });
+        let snapshots = [
+            slots[0].read(),
+            slots[1].read(),
+            slots[2].read(),
+            slots[3].read(),
+        ];
+        let same = snapshots
+            .iter()
+            .position(|s| s.is_some_and(|(s_sig, _)| s_sig == sig));
         let target = if let Some(i) = same {
-            let old = snapshots[i].unwrap().2;
+            let old = snapshots[i].unwrap().1;
             let entry_rank = |e: Entry| {
                 let q = if e.quality == 0 { u8::MAX } else { e.quality };
                 (e.exact_mode, e.depth, q)
@@ -391,24 +304,26 @@ impl Table {
                 }
             }
             i
+        } else if let Some(empty) = snapshots.iter().position(Option::is_none) {
+            empty
         } else {
-            snapshots
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or_else(|| {
-                    let rank = |i: usize| {
-                        let e = snapshots[i].unwrap().2;
-                        let q = if e.quality == 0 { u8::MAX } else { e.quality };
-                        (e.generation == value.generation, e.exact_mode, e.depth, q)
-                    };
-                    if rank(0) <= rank(1) { 0 } else { 1 }
-                })
+            let rank = |i: usize| {
+                let e = snapshots[i].unwrap().1;
+                let q = if e.quality == 0 { u8::MAX } else { e.quality };
+                (e.generation == value.generation, e.exact_mode, e.depth, q)
+            };
+            let mut victim = 0;
+            let mut victim_rank = rank(0);
+            for i in 1..4 {
+                let r = rank(i);
+                if r < victim_rank {
+                    victim = i;
+                    victim_rank = r;
+                }
+            }
+            victim
         };
-        if parallel {
-            slots[target].write(board, value);
-        } else {
-            slots[target].write_serial(board, value);
-        }
+        slots[target].write(sig, value);
     }
 
     /// 置換表へエントリを格納します。
@@ -416,7 +331,8 @@ impl Table {
     /// なければ空きスロット、または世代が古く探索が浅い側のスロットを上書きします。
     #[inline(always)]
     pub(crate) fn store(&self, board: Board, value: Entry) {
-        self.store_at(self.index(board), board, value);
+        let (index, sig) = self.slot(board);
+        self.store_slot(index, sig, value);
     }
 }
 

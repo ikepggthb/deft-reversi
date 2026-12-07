@@ -235,8 +235,7 @@ def engine(kind, mode, cpu):
         return Gtp([*DEFT, *args, "--tt-mib", "64", "--threads", THREADS], cpu, log=os.environ.get("DEFT_GTP_LOG"))
     if kind == "deft-opp":
         args = fixed if not seconds else ["--game-ms", str(round(seconds * 1000))]
-        overrides = {key: os.environ["OPP_" + key.removeprefix("DEFT_")] or None for key in ("DEFT_FUSED_PHASES", "DEFT_FUSED_MIB") if "OPP_" + key.removeprefix("DEFT_") in os.environ}
-        return Gtp([os.environ.get("OPP_GTP", DEFT[0]), "gtp", "--model", os.environ["OPP_MODEL"], *args, "--tt-mib", "64", "--threads", THREADS], cpu, env=overrides)
+        return Gtp([os.environ.get("OPP_GTP", DEFT[0]), "gtp", "--model", os.environ["OPP_MODEL"], *args, "--tt-mib", "64", "--threads", THREADS], cpu)
     if kind.startswith("edax"):
         edax = str(TOOLS[kind])
         # EDAX_MOVE_TIME=S が設定されている場合は 1 局単位ではなく 1 手あたりの秒数を使う。

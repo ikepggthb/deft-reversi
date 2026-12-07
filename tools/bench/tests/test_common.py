@@ -33,10 +33,12 @@ class Common(unittest.TestCase):
                 self.assertNotIn("--endgame", argv)
                 self.assertNotIn("--level", argv)
 
-    def test_classic_opponent_can_disable_the_candidates_fusion(self):
-        with patch.dict("os.environ", {"DEFT_FUSED_PHASES": "24,25", "OPP_FUSED_PHASES": "", "OPP_MODEL": "/tmp/model"}), patch.object(match_bench, "Gtp") as gtp:
-            match_bench.engine("deft-opp", "time1", 0)
-            self.assertIsNone(gtp.call_args.kwargs["env"]["DEFT_FUSED_PHASES"])
+    def test_deft_opp_uses_opponent_model_and_time_limit(self):
+        with patch.dict("os.environ", {"OPP_MODEL": "/tmp/model"}), patch.object(match_bench, "Gtp") as gtp:
+            match_bench.engine("deft-opp", "time1:1.45", 0)
+            argv = gtp.call_args.args[0]
+            self.assertEqual(argv[argv.index("--model") + 1], "/tmp/model")
+            self.assertEqual(argv[argv.index("--game-ms") + 1], "1000")
 
     def test_match_worker_failure_is_not_reported_as_a_complete_match(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"XOT": "", "XOT_FIRST": ""}), patch.object(match_bench, "engine", side_effect=RuntimeError("test engine failure")), patch.object(sys, "argv", ["match.py", "deft", "depth5", "1", str(Path(directory) / "match.tsv")]):

@@ -232,7 +232,10 @@ impl FloatNetwork {
             pre.copy_from_slice(&head[l.b2..l.output]);
             for k in 0..M3_SOURCE * M3_DIRS {
                 let x = pass.source[((k / M3_SOURCE + r) % M3_DIRS) * M3_SOURCE + k % M3_SOURCE];
-                for (s, &w) in pre.iter_mut().zip(&head[l.w2 + k * M3_SECOND..][..M3_SECOND]) {
+                for (s, &w) in pre
+                    .iter_mut()
+                    .zip(&head[l.w2 + k * M3_SECOND..][..M3_SECOND])
+                {
                     *s += x * w;
                 }
             }
@@ -319,7 +322,12 @@ impl State {
         }
     }
 
-    fn gradients(&self, f: &Features, pass: &FloatPass, grad: f32) -> (Vec<f32>, [f32; M3_DIRS * M3_BLOCK]) {
+    fn gradients(
+        &self,
+        f: &Features,
+        pass: &FloatPass,
+        grad: f32,
+    ) -> (Vec<f32>, [f32; M3_DIRS * M3_BLOCK]) {
         let l = self.network.architecture.layout();
         let h = &self.network.heads[f.phase];
         let mut g = vec![0.; l.len];
@@ -921,10 +929,11 @@ pub fn run(args: TrainArgs) -> Result<()> {
                         output_counts[p] += 1;
                         metrics.add(out.error, args.huber_delta);
                         if update_linear {
-                            state.linear[p]
-                                .as_mut()
-                                .unwrap()
-                                .update_mobility_and_bias(&out.f_linear, out.grad, &block_settings);
+                            state.linear[p].as_mut().unwrap().update_mobility_and_bias(
+                                &out.f_linear,
+                                out.grad,
+                                &block_settings,
+                            );
                         }
                     }
                     state.steps[p] += 1;
@@ -1092,8 +1101,9 @@ mod tests {
             assert!(pass.pre2.iter().all(|&x| x > 0. && x < 1.));
 
             // Verify quantized OPN3 export matches f32 forward closely.
-            let qnet = OrientedNetwork::from_f32(a, &state.network.embeddings, &state.network.heads)
-                .unwrap();
+            let qnet =
+                OrientedNetwork::from_f32(a, &state.network.embeddings, &state.network.heads)
+                    .unwrap();
             let qmodel = PatternModel::zero().with_oriented(qnet).unwrap();
             if f.phase == (60u8.saturating_sub(board.empty_count()) as usize).min(59) {
                 let q_stones = qmodel.evaluate(&board) as f32;
@@ -1105,7 +1115,17 @@ mod tests {
             }
 
             let (g, d) = state.gradients(&f, &pass, 1.);
-            let probes = [0, 8, 2 * M3_BLOCK, l.b1, l.w2, l.w2 + M3_SOURCE * M3_SECOND + 2, l.b2, l.output, l.bias];
+            let probes = [
+                0,
+                8,
+                2 * M3_BLOCK,
+                l.b1,
+                l.w2,
+                l.w2 + M3_SOURCE * M3_SECOND + 2,
+                l.b2,
+                l.output,
+                l.bias,
+            ];
             for index in probes {
                 let old = state.network.heads[0][index];
                 let epsilon = 0.005;

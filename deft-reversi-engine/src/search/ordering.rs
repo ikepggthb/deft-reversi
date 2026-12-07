@@ -42,7 +42,7 @@ impl Context {
             (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
         } else {
             let state = parent.state.played(bit, flips);
-            let value = self.ordering_search::<true>(child, &state, low, high, depth - 1)?;
+            let value = self.ordering_search(child, &state, low, high, depth - 1)?;
             (value, child.get_moves())
         };
         let mobility = -2 * moves.count_ones() as i32 - (moves & CORNERS).count_ones() as i32;
@@ -56,9 +56,9 @@ impl Context {
 
     /// Null-Window ノードの終盤オーダリングスコアを 1/128 石単位で計算します。
     ///
-    /// 子局面の評価値（丸める前の値）から、相手の隅重み付きモビリティ（1 手あたり 1.875 石）と
+    /// 子局面の評価値（丸める前の値）から、相手の隅重み付きモビリティ（1 手あたり 2 石）と
     /// 潜在モビリティ（1 マスあたり 1 石）を引き、着手側の隅の確定石（1 個あたり 1 石）を足します。
-    /// 空き 14〜15 マスでは評価回数が多いため、補助ニューラルネット（PEN）を省いて評価コストを下げます。
+    /// 空き 14 マス以下では評価回数が多いため、補助ニューラルネット（PEN）を省いて評価コストを下げます。
     pub(super) fn narrow_endgame_ordering(
         &mut self,
         parent_state: &EvalState,
@@ -68,10 +68,10 @@ impl Context {
         empties: u8,
         alpha: i32,
     ) -> Result<i32, Aborted> {
-        const MOBILITY: i32 = 448;
-        const POTENTIAL: i32 = 224;
-        const CORNER: i32 = 144;
-        let (value, moves) = if empties < 20 {
+        const MOBILITY: i32 = 256;
+        const POTENTIAL: i32 = 128;
+        const CORNER: i32 = 128;
+        let (value, moves) = if empties < 22 {
             let use_pen = empties >= 15;
             self.stats.evaluations += 1;
             let (slot, cached) = self.end_cache.eval.probe(child, use_pen);
@@ -89,12 +89,13 @@ impl Context {
         } else if empties <= 28 {
             let state = parent_state.played(bit, flips);
             let moves = child.get_moves();
-            let value = self.evaluate_depth1_raw::<true>(child, &state, moves)?;
+            let beta_raw = (-alpha + 12).clamp(-64, 64) * 128;
+            let value = self.evaluate_depth1_raw(child, &state, moves, beta_raw)?;
             (value, moves)
         } else {
             let state = parent_state.played(bit, flips);
             let (low, high) = ((-alpha - 6).max(-64), (-alpha + 16).min(64));
-            let value = self.ordering_search::<true>(child, &state, low, high, 2)?;
+            let value = self.ordering_search(child, &state, low, high, 2)?;
             (value * 128, child.get_moves())
         };
         let mover = child.opponent_bits();
@@ -107,11 +108,13 @@ impl Context {
     }
 
     /// 1 手先までの丸めなしミニマックス評価値（1/128 石単位）を返します（終盤オーダリング用）。
-    fn evaluate_depth1_raw<const USE_PEN: bool>(
+    /// 隅を優先して調べ、`beta_raw` 以上の応手が見つかった時点で打ち切ります。
+    fn evaluate_depth1_raw(
         &mut self,
         board: Board,
         state: &EvalState,
-        mut moves: u64,
+        moves: u64,
+        beta_raw: i32,
     ) -> Result<i32, Aborted> {
         if moves == 0 {
             let opp_moves = board.get_opponent_moves();
@@ -119,44 +122,53 @@ impl Context {
                 return Ok(board.final_score() * 128);
             }
             let passed = state.passed();
-            return Ok(-self.evaluate_depth1_raw::<USE_PEN>(
+            return Ok(-self.evaluate_depth1_raw(
                 board.board_after_pass(),
                 &passed,
                 opp_moves,
+                65 * 128,
             )?);
         }
         let opponent = board.opponent_bits();
         let flip_ctx = crate::board::flip::BoardFlipCtx::new(board.player_bits(), opponent);
         let mut best = -65 * 128;
-        while moves != 0 {
-            let sq = moves.trailing_zeros() as usize;
-            let bit = 1u64 << sq;
-            moves &= moves - 1;
-            let flips = flip_ctx.flip1(sq);
-            if flips == opponent {
-                return Ok(64 * 128);
-            }
-            let child = board.after_known_move(bit, flips);
-            self.enter()?;
-            self.stats.evaluations += 1;
-            let (slot, cached) = self.end_cache.eval.probe(child, USE_PEN);
-            let child_val = if let Some(raw) = cached {
-                raw
-            } else {
-                let indices = state.played_current(bit, flips);
-                let (raw, child_moves) = self
-                    .runtime
-                    .model
-                    .evaluate_raw_indices_and_moves(&child, &indices, USE_PEN);
-                let val = if child_moves == 0 && child.get_opponent_moves() == 0 {
-                    child.final_score() * 128
-                } else {
+        for mut group in [moves & CORNERS, moves & !CORNERS] {
+            while group != 0 {
+                let sq = group.trailing_zeros() as usize;
+                let bit = 1u64 << sq;
+                group &= group - 1;
+                let flips = flip_ctx.flip1(sq);
+                if flips == opponent {
+                    return Ok(64 * 128);
+                }
+                let child = board.after_known_move(bit, flips);
+                self.enter()?;
+                self.stats.evaluations += 1;
+                let (slot, cached) = self.end_cache.eval.probe(child, true);
+                let child_val = if let Some(raw) = cached {
                     raw
+                } else {
+                    let indices = state.played_current(bit, flips);
+                    let (raw, child_moves) = self
+                        .runtime
+                        .model
+                        .evaluate_raw_indices_and_moves(&child, &indices, true);
+                    let val = if child_moves == 0 && child.get_opponent_moves() == 0 {
+                        child.final_score() * 128
+                    } else {
+                        raw
+                    };
+                    self.end_cache.eval.store(slot, child, val, true);
+                    val
                 };
-                self.end_cache.eval.store(slot, child, val, USE_PEN);
-                val
-            };
-            best = best.max(-child_val);
+                let score = -child_val;
+                if score > best {
+                    best = score;
+                    if best >= beta_raw {
+                        return Ok(best);
+                    }
+                }
+            }
         }
         Ok(best)
     }
@@ -173,8 +185,8 @@ impl Context {
     ) -> Result<i32, Aborted> {
         let ordering_depth = match depth {
             0..=4 => 0,
-            5..=7 => 1,
-            8..=11 => 2,
+            5..=14 => 1,
+            15..=23 => 2,
             _ => 3,
         };
         let (value, legal) = if ordering_depth <= 1 {
@@ -197,7 +209,7 @@ impl Context {
             (((raw + raw.signum() * 64) / 128).clamp(-64, 64), legal)
         } else {
             let state = parent_state.played(bit, flips);
-            let value = self.ordering_search::<true>(
+            let value = self.ordering_search(
                 child,
                 &state,
                 (-alpha - 6).max(-64),
@@ -211,7 +223,7 @@ impl Context {
 
     /// オーダリング専用の軽量な Alpha-Beta 探索です（置換表への書き込みや ProbCut 枝刈りを行いません）。
     /// `depth == 1` では子局面の片側視点（`played_current`）だけを更新して再帰と両視点更新を省略します。
-    pub(super) fn ordering_search<const USE_PEN: bool>(
+    pub(super) fn ordering_search(
         &mut self,
         board: Board,
         state: &EvalState,
@@ -221,95 +233,84 @@ impl Context {
     ) -> Result<i32, Aborted> {
         self.enter()?;
         if depth == 0 {
-            let (value, moves) = if USE_PEN {
-                self.evaluate_and_moves(board, state)
-            } else {
-                self.stats.evaluations += 1;
-                let (slot, cached) = self.end_cache.eval.probe(board, false);
-                let (raw, moves) = if let Some(raw) = cached {
-                    (raw, board.get_moves())
-                } else {
-                    let (raw, moves) = self
-                        .runtime
-                        .model
-                        .evaluate_raw_indices_and_moves(&board, state.current_indices(), false);
-                    self.end_cache.eval.store(slot, board, raw, false);
-                    (raw, moves)
-                };
-                (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
-            };
+            let (value, moves) = self.evaluate_and_moves(board, state);
             if moves == 0 && board.get_opponent_moves() == 0 {
                 return Ok(board.final_score());
             }
             return Ok(value);
         }
-        let mut moves = board.get_moves();
+        let moves = board.get_moves();
         if moves == 0 {
             if board.get_opponent_moves() == 0 {
                 return Ok(board.final_score());
             }
             let passed = state.passed();
             return self
-                .ordering_search::<USE_PEN>(board.board_after_pass(), &passed, -beta, -alpha, depth)
+                .ordering_search(board.board_after_pass(), &passed, -beta, -alpha, depth)
                 .map(|value| -value);
         }
         let mut best = -65;
-        let flip_ctx =
-            crate::board::flip::BoardFlipCtx::new(board.player_bits(), board.opponent_bits());
+        let opponent = board.opponent_bits();
+        let flip_ctx = crate::board::flip::BoardFlipCtx::new(board.player_bits(), opponent);
         if depth == 1 {
-            while moves != 0 {
-                let sq = moves.trailing_zeros() as usize;
-                let bit = 1u64 << sq;
-                moves &= moves - 1;
-                let flips = flip_ctx.flip1(sq);
-                let child = board.after_known_move(bit, flips);
-                self.enter()?;
-                self.stats.evaluations += 1;
-                let (slot, cached) = self.end_cache.eval.probe(child, USE_PEN);
-                let (raw, child_moves) = if let Some(raw) = cached {
-                    (raw, child.get_moves())
-                } else {
-                    let indices = state.played_current(bit, flips);
-                    let (raw, child_moves) = self
-                        .runtime
-                        .model
-                        .evaluate_raw_indices_and_moves(&child, &indices, USE_PEN);
-                    self.end_cache.eval.store(slot, child, raw, USE_PEN);
-                    (raw, child_moves)
-                };
-                let child_val = if child_moves == 0 && child.get_opponent_moves() == 0 {
-                    child.final_score()
-                } else {
-                    ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
-                };
-                let score = -child_val;
-                best = best.max(score);
-                if score >= beta {
-                    break;
+            for mut group in [moves & CORNERS, moves & !CORNERS] {
+                while group != 0 {
+                    let sq = group.trailing_zeros() as usize;
+                    let bit = 1u64 << sq;
+                    group &= group - 1;
+                    let flips = flip_ctx.flip1(sq);
+                    if flips == opponent {
+                        return Ok(64);
+                    }
+                    let child = board.after_known_move(bit, flips);
+                    self.enter()?;
+                    self.stats.evaluations += 1;
+                    let (slot, cached) = self.end_cache.eval.probe(child, true);
+                    let (raw, child_moves) = if let Some(raw) = cached {
+                        (raw, child.get_moves())
+                    } else {
+                        let indices = state.played_current(bit, flips);
+                        let (raw, child_moves) = self
+                            .runtime
+                            .model
+                            .evaluate_raw_indices_and_moves(&child, &indices, true);
+                        self.end_cache.eval.store(slot, child, raw, true);
+                        (raw, child_moves)
+                    };
+                    let child_val = if child_moves == 0 && child.get_opponent_moves() == 0 {
+                        child.final_score()
+                    } else {
+                        ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
+                    };
+                    let score = -child_val;
+                    best = best.max(score);
+                    if score >= beta {
+                        return Ok(best);
+                    }
+                    alpha = alpha.max(score);
                 }
-                alpha = alpha.max(score);
             }
             return Ok(best);
         }
-        while moves != 0 {
-            let sq = moves.trailing_zeros() as usize;
-            let bit = 1u64 << sq;
-            moves &= moves - 1;
-            let flips = flip_ctx.flip1(sq);
-            let child_board = board.after_known_move(bit, flips);
-            let child_state = state.played(bit, flips);
-            let score = -self.ordering_search::<USE_PEN>(
-                child_board,
-                &child_state,
-                -beta,
-                -alpha,
-                depth - 1,
-            )?;
-            best = best.max(score);
-            if score >= beta {
-                break;
+        for mut group in [moves & CORNERS, moves & !CORNERS] {
+            while group != 0 {
+                let sq = group.trailing_zeros() as usize;
+                let bit = 1u64 << sq;
+                group &= group - 1;
+                let flips = flip_ctx.flip1(sq);
+                if flips == opponent {
+                    return Ok(64);
+                }
+                let child_board = board.after_known_move(bit, flips);
+                let child_state = state.played(bit, flips);
+                let score =
+                    -self.ordering_search(child_board, &child_state, -beta, -alpha, depth - 1)?;
+                best = best.max(score);
+                if score >= beta {
+                    return Ok(best);
+                }
+                alpha = alpha.max(score);
             }
-            alpha = alpha.max(score);
         }
         Ok(best)
     }

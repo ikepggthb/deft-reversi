@@ -753,10 +753,8 @@ mod avx2 {
 
             let re = _mm256_xor_si256(_mm256_andnot_si256(oo, right_mask), rp);
             // `right_mask & cmpgt` を最長依存鎖 `rs` と並列に計算し、末尾の `andnot` 1 回で結合します。
-            let right_flip = _mm256_andnot_si256(
-                rs,
-                _mm256_and_si256(right_mask, _mm256_cmpgt_epi64(rp, re)),
-            );
+            let right_flip =
+                _mm256_andnot_si256(rs, _mm256_and_si256(right_mask, _mm256_cmpgt_epi64(rp, re)));
 
             let flip = _mm256_or_si256(right_flip, left_flip);
 

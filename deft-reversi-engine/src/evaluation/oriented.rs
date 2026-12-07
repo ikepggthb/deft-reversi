@@ -42,7 +42,12 @@ const M3_EMB_BUCKETS: usize = 6;
 const M3_SOURCE_BLOCK: usize = 16;
 const M3_SECOND: usize = 16;
 const M3_EMB_I8_ROWS: usize = NN_WEIGHT_COUNT * (M3_EMB_CHUNKS / 2) * M3_EMB_BUCKETS;
-const M3_HEAD_LEN: usize = 3 * M3_BLOCK + M3_BLOCK + (M3_SOURCE_BLOCK * M3_DIRECTIONS) * M3_SECOND + M3_SECOND + M3_SECOND + 1;
+const M3_HEAD_LEN: usize = 3 * M3_BLOCK
+    + M3_BLOCK
+    + (M3_SOURCE_BLOCK * M3_DIRECTIONS) * M3_SECOND
+    + M3_SECOND
+    + M3_SECOND
+    + 1;
 
 #[inline]
 fn quantize_i16(x: f32, scale: f32) -> i16 {
@@ -84,7 +89,11 @@ impl OrientedArchitecture {
     }
     pub const fn emb_bucket(self, phase: usize) -> usize {
         let b = phase / 10;
-        if b < M3_EMB_BUCKETS { b } else { M3_EMB_BUCKETS - 1 }
+        if b < M3_EMB_BUCKETS {
+            b
+        } else {
+            M3_EMB_BUCKETS - 1
+        }
     }
     pub const fn source_block(self) -> usize {
         M3_SOURCE_BLOCK
@@ -453,27 +462,39 @@ impl OrientedNetwork {
     }
 }
 
-/// Computes `acc + dpbusd(u8_vec, i8_vec)`, using explicit `vpdpbusd` when AVX-VNNI is available.
+/// Computes `acc + dpbusd(u8_vec, i8_vec)` using AVX2 emulation (`vpmaddubsw` + `vpmaddwd` + `vpaddd`).
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
-unsafe fn dpbusd_acc_u8_i8(
+unsafe fn dpbusd_acc_u8_i8_avx2(
     acc: std::arch::x86_64::__m256i,
     u: std::arch::x86_64::__m256i,
     i: std::arch::x86_64::__m256i,
 ) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
-    #[cfg(target_feature = "avxvnni")]
-    {
-        unsafe { _mm256_dpbusd_avx_epi32(acc, u, i) }
+    unsafe {
+        let prod16 = _mm256_maddubs_epi16(u, i);
+        let ones = _mm256_set1_epi16(1);
+        _mm256_add_epi32(acc, _mm256_madd_epi16(prod16, ones))
     }
-    #[cfg(not(target_feature = "avxvnni"))]
-    {
-        unsafe {
-            let prod16 = _mm256_maddubs_epi16(u, i);
-            let ones = _mm256_set1_epi16(1);
-            _mm256_add_epi32(acc, _mm256_madd_epi16(prod16, ones))
-        }
-    }
+}
+
+/// Computes `acc + dpbusd(u8_vec, i8_vec)` using hardware AVX-VNNI `vpdpbusd`.
+#[cfg(target_feature = "avx2")]
+#[target_feature(enable = "avx2,avxvnni")]
+#[inline]
+unsafe fn dpbusd_acc_u8_i8_vnni(
+    acc: std::arch::x86_64::__m256i,
+    u: std::arch::x86_64::__m256i,
+    i: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    std::arch::x86_64::_mm256_dpbusd_avx_epi32(acc, u, i)
+}
+
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+fn has_avxvnni() -> bool {
+    static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avxvnni"))
 }
 
 #[cfg(target_feature = "avx2")]
@@ -500,13 +521,25 @@ fn direct_l1_u8_32_pw(
             let p2 = ptr.add((off + usize::from(*cur.add(p * 4 + 2))) * 2);
             let p3 = ptr.add((off + usize::from(*cur.add(p * 4 + 3))) * 2);
             a0_lo = _mm256_add_epi16(a0_lo, _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.cast())));
-            a0_hi = _mm256_add_epi16(a0_hi, _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(1).cast())));
+            a0_hi = _mm256_add_epi16(
+                a0_hi,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(1).cast())),
+            );
             a1_lo = _mm256_add_epi16(a1_lo, _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.cast())));
-            a1_hi = _mm256_add_epi16(a1_hi, _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(1).cast())));
+            a1_hi = _mm256_add_epi16(
+                a1_hi,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(1).cast())),
+            );
             a2_lo = _mm256_add_epi16(a2_lo, _mm256_cvtepi8_epi16(_mm_loadu_si128(p2.cast())));
-            a2_hi = _mm256_add_epi16(a2_hi, _mm256_cvtepi8_epi16(_mm_loadu_si128(p2.add(1).cast())));
+            a2_hi = _mm256_add_epi16(
+                a2_hi,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(p2.add(1).cast())),
+            );
             a3_lo = _mm256_add_epi16(a3_lo, _mm256_cvtepi8_epi16(_mm_loadu_si128(p3.cast())));
-            a3_hi = _mm256_add_epi16(a3_hi, _mm256_cvtepi8_epi16(_mm_loadu_si128(p3.add(1).cast())));
+            a3_hi = _mm256_add_epi16(
+                a3_hi,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(p3.add(1).cast())),
+            );
         }
         let b0 = _mm256_loadu_si256(base.as_ptr().cast());
         let b1 = _mm256_loadu_si256(base.as_ptr().add(8).cast());
@@ -524,9 +557,14 @@ fn direct_l1_u8_32_pw(
             let p = _mm256_permute4x64_epi64(_mm256_packs_epi32(pl, ph), 0b11_01_10_00);
             _mm256_min_epi16(_mm256_max_epi16(p, zero), q_scale_16)
         };
-        for (r, (lo, hi)) in [(a0_lo, a0_hi), (a1_lo, a1_hi), (a2_lo, a2_hi), (a3_lo, a3_hi)]
-            .into_iter()
-            .enumerate()
+        for (r, (lo, hi)) in [
+            (a0_lo, a0_hi),
+            (a1_lo, a1_hi),
+            (a2_lo, a2_hi),
+            (a3_lo, a3_hi),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let c_lo = crelu(lo, b0, b1);
             let c_hi = crelu(hi, b2, b3);
@@ -629,13 +667,25 @@ fn direct_l1_u8_32_pw_fused_linear(
             let p2 = ptr.add(i2 * 2);
             let p3 = ptr.add(i3 * 2);
             a0_lo = _mm256_add_epi16(a0_lo, _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.cast())));
-            a0_hi = _mm256_add_epi16(a0_hi, _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(1).cast())));
+            a0_hi = _mm256_add_epi16(
+                a0_hi,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(1).cast())),
+            );
             a1_lo = _mm256_add_epi16(a1_lo, _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.cast())));
-            a1_hi = _mm256_add_epi16(a1_hi, _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(1).cast())));
+            a1_hi = _mm256_add_epi16(
+                a1_hi,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(1).cast())),
+            );
             a2_lo = _mm256_add_epi16(a2_lo, _mm256_cvtepi8_epi16(_mm_loadu_si128(p2.cast())));
-            a2_hi = _mm256_add_epi16(a2_hi, _mm256_cvtepi8_epi16(_mm_loadu_si128(p2.add(1).cast())));
+            a2_hi = _mm256_add_epi16(
+                a2_hi,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(p2.add(1).cast())),
+            );
             a3_lo = _mm256_add_epi16(a3_lo, _mm256_cvtepi8_epi16(_mm_loadu_si128(p3.cast())));
-            a3_hi = _mm256_add_epi16(a3_hi, _mm256_cvtepi8_epi16(_mm_loadu_si128(p3.add(1).cast())));
+            a3_hi = _mm256_add_epi16(
+                a3_hi,
+                _mm256_cvtepi8_epi16(_mm_loadu_si128(p3.add(1).cast())),
+            );
         }
         // AVX2 global base[0..32] = b1[j] + ((g0*w0 + g1*w1 + g2*w2 + Q_HALF) >> ORIENTED_Q_SHIFT)
         let gv0 = _mm256_set1_epi32(g0);
@@ -671,9 +721,14 @@ fn direct_l1_u8_32_pw_fused_linear(
             let p = _mm256_permute4x64_epi64(_mm256_packs_epi32(pl, ph), 0b11_01_10_00);
             _mm256_min_epi16(_mm256_max_epi16(p, zero), q_scale_16)
         };
-        for (r, (lo, hi)) in [(a0_lo, a0_hi), (a1_lo, a1_hi), (a2_lo, a2_hi), (a3_lo, a3_hi)]
-            .into_iter()
-            .enumerate()
+        for (r, (lo, hi)) in [
+            (a0_lo, a0_hi),
+            (a1_lo, a1_hi),
+            (a2_lo, a2_hi),
+            (a3_lo, a3_hi),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let c_lo = crelu(lo, b0, b1v);
             let c_hi = crelu(hi, b2, b3);
@@ -722,7 +777,7 @@ fn direct_l1_u8_32_pw_fused_linear(
 }
 
 /// Computes Layer 2 (`64 -> 16` per direction) directly from pre-quantized `src_u8` (`0..=127`)
-/// using `vpdpbusd` + SCReLU + Output layer for all 4 directions.
+/// using hardware AVX-VNNI `vpdpbusd` when detected at runtime, or AVX2 fallback + SCReLU + Output layer.
 #[cfg(target_feature = "avx2")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -735,8 +790,31 @@ fn layer2_and_out_16_u8(
     _output_i16: &[i16; M3_SECOND],
     bias: i32,
 ) -> i32 {
+    if has_avxvnni() {
+        // SAFETY: `has_avxvnni()` confirmed AVX-VNNI support on this CPU.
+        unsafe {
+            layer2_and_out_16_u8_vnni(src_u8, w2_i8, w2_scale, b2_base, output_i16_pack16, bias)
+        }
+    } else {
+        // SAFETY: AVX2 is enabled at compile time.
+        unsafe {
+            layer2_and_out_16_u8_avx2(src_u8, w2_i8, w2_scale, b2_base, output_i16_pack16, bias)
+        }
+    }
+}
+
+#[cfg(target_feature = "avx2")]
+#[target_feature(enable = "avx2,avxvnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn layer2_and_out_16_u8_vnni(
+    src_u8: &[u8; 16 * 7],
+    w2_i8: &[i8; M3_SOURCE_BLOCK * M3_DIRECTIONS * M3_SECOND],
+    w2_scale: i32,
+    b2_base: &[i32; M3_SECOND],
+    output_i16_pack16: &[i16; M3_SECOND],
+    bias: i32,
+) -> i32 {
     use std::arch::x86_64::*;
-    // SAFETY: AVX2 enabled; `src_u8` has `16 * 7` bytes, `w2_i8` has `16 * 4 * 16 = 1024` bytes.
     unsafe {
         let zero = _mm256_setzero_si256();
         let (mut a0_lo, mut a0_hi) = (zero, zero);
@@ -756,15 +834,109 @@ fn layer2_and_out_16_u8(
             let p1 = _mm256_set1_epi32(s1.add(4 * q).cast::<i32>().read_unaligned());
             let p2 = _mm256_set1_epi32(s2.add(4 * q).cast::<i32>().read_unaligned());
             let p3 = _mm256_set1_epi32(s3.add(4 * q).cast::<i32>().read_unaligned());
-            a0_lo = dpbusd_acc_u8_i8(a0_lo, p0, w_lo);
-            a0_hi = dpbusd_acc_u8_i8(a0_hi, p0, w_hi);
-            a1_lo = dpbusd_acc_u8_i8(a1_lo, p1, w_lo);
-            a1_hi = dpbusd_acc_u8_i8(a1_hi, p1, w_hi);
-            a2_lo = dpbusd_acc_u8_i8(a2_lo, p2, w_lo);
-            a2_hi = dpbusd_acc_u8_i8(a2_hi, p2, w_hi);
-            a3_lo = dpbusd_acc_u8_i8(a3_lo, p3, w_lo);
-            a3_hi = dpbusd_acc_u8_i8(a3_hi, p3, w_hi);
+            a0_lo = dpbusd_acc_u8_i8_vnni(a0_lo, p0, w_lo);
+            a0_hi = dpbusd_acc_u8_i8_vnni(a0_hi, p0, w_hi);
+            a1_lo = dpbusd_acc_u8_i8_vnni(a1_lo, p1, w_lo);
+            a1_hi = dpbusd_acc_u8_i8_vnni(a1_hi, p1, w_hi);
+            a2_lo = dpbusd_acc_u8_i8_vnni(a2_lo, p2, w_lo);
+            a2_hi = dpbusd_acc_u8_i8_vnni(a2_hi, p2, w_hi);
+            a3_lo = dpbusd_acc_u8_i8_vnni(a3_lo, p3, w_lo);
+            a3_hi = dpbusd_acc_u8_i8_vnni(a3_hi, p3, w_hi);
         }
+        finish_layer2_out(
+            a0_lo,
+            a0_hi,
+            a1_lo,
+            a1_hi,
+            a2_lo,
+            a2_hi,
+            a3_lo,
+            a3_hi,
+            w2_scale,
+            b2_base,
+            output_i16_pack16,
+            bias,
+        )
+    }
+}
+
+#[cfg(target_feature = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn layer2_and_out_16_u8_avx2(
+    src_u8: &[u8; 16 * 7],
+    w2_i8: &[i8; M3_SOURCE_BLOCK * M3_DIRECTIONS * M3_SECOND],
+    w2_scale: i32,
+    b2_base: &[i32; M3_SECOND],
+    output_i16_pack16: &[i16; M3_SECOND],
+    bias: i32,
+) -> i32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let (mut a0_lo, mut a0_hi) = (zero, zero);
+        let (mut a1_lo, mut a1_hi) = (zero, zero);
+        let (mut a2_lo, mut a2_hi) = (zero, zero);
+        let (mut a3_lo, mut a3_hi) = (zero, zero);
+        let s0 = src_u8.as_ptr();
+        let s1 = s0.add(M3_SOURCE_BLOCK);
+        let s2 = s0.add(M3_SOURCE_BLOCK * 2);
+        let s3 = s0.add(M3_SOURCE_BLOCK * 3);
+        let mut wp = w2_i8.as_ptr();
+        for q in 0..M3_SOURCE_BLOCK {
+            let w_lo = _mm256_loadu_si256(wp.cast());
+            let w_hi = _mm256_loadu_si256(wp.add(32).cast());
+            wp = wp.add(64);
+            let p0 = _mm256_set1_epi32(s0.add(4 * q).cast::<i32>().read_unaligned());
+            let p1 = _mm256_set1_epi32(s1.add(4 * q).cast::<i32>().read_unaligned());
+            let p2 = _mm256_set1_epi32(s2.add(4 * q).cast::<i32>().read_unaligned());
+            let p3 = _mm256_set1_epi32(s3.add(4 * q).cast::<i32>().read_unaligned());
+            a0_lo = dpbusd_acc_u8_i8_avx2(a0_lo, p0, w_lo);
+            a0_hi = dpbusd_acc_u8_i8_avx2(a0_hi, p0, w_hi);
+            a1_lo = dpbusd_acc_u8_i8_avx2(a1_lo, p1, w_lo);
+            a1_hi = dpbusd_acc_u8_i8_avx2(a1_hi, p1, w_hi);
+            a2_lo = dpbusd_acc_u8_i8_avx2(a2_lo, p2, w_lo);
+            a2_hi = dpbusd_acc_u8_i8_avx2(a2_hi, p2, w_hi);
+            a3_lo = dpbusd_acc_u8_i8_avx2(a3_lo, p3, w_lo);
+            a3_hi = dpbusd_acc_u8_i8_avx2(a3_hi, p3, w_hi);
+        }
+        finish_layer2_out(
+            a0_lo,
+            a0_hi,
+            a1_lo,
+            a1_hi,
+            a2_lo,
+            a2_hi,
+            a3_lo,
+            a3_hi,
+            w2_scale,
+            b2_base,
+            output_i16_pack16,
+            bias,
+        )
+    }
+}
+
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn finish_layer2_out(
+    a0_lo: std::arch::x86_64::__m256i,
+    a0_hi: std::arch::x86_64::__m256i,
+    a1_lo: std::arch::x86_64::__m256i,
+    a1_hi: std::arch::x86_64::__m256i,
+    a2_lo: std::arch::x86_64::__m256i,
+    a2_hi: std::arch::x86_64::__m256i,
+    a3_lo: std::arch::x86_64::__m256i,
+    a3_hi: std::arch::x86_64::__m256i,
+    w2_scale: i32,
+    b2_base: &[i32; M3_SECOND],
+    output_i16_pack16: &[i16; M3_SECOND],
+    bias: i32,
+) -> i32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let zero = _mm256_setzero_si256();
         let b_lo = _mm256_loadu_si256(b2_base.as_ptr().cast());
         let b_hi = _mm256_loadu_si256(b2_base.as_ptr().add(8).cast());
         let scale_v = _mm256_set1_epi32(w2_scale);
@@ -792,11 +964,11 @@ fn layer2_and_out_16_u8(
         let t01 = _mm256_hadd_epi32(prod0, prod1);
         let t23 = _mm256_hadd_epi32(prod2, prod3);
         let t = _mm256_hadd_epi32(t01, t23);
-        let sums = _mm_add_epi32(
-            _mm256_castsi256_si128(t),
-            _mm256_extracti128_si256(t, 1),
+        let sums = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+        let q = _mm_srai_epi32(
+            _mm_add_epi32(sums, _mm_set1_epi32(Q_HALF)),
+            ORIENTED_Q_SHIFT,
         );
-        let q = _mm_srai_epi32(_mm_add_epi32(sums, _mm_set1_epi32(Q_HALF)), ORIENTED_Q_SHIFT);
         let q2 = _mm_add_epi32(q, _mm_srli_si128::<8>(q));
         let q1 = _mm_add_epi32(q2, _mm_srli_si128::<4>(q2));
         bias + _mm_cvtsi128_si32(q1)
@@ -955,11 +1127,15 @@ mod tests {
         net.write(&mut opn3_bytes).unwrap();
         assert_eq!(&opn3_bytes[..4], b"OPN3");
         let loaded_opn3 = OrientedNetwork::read(Cursor::new(&opn3_bytes)).unwrap();
-        assert_eq!(net.embeddings_i8.as_slice(), loaded_opn3.embeddings_i8.as_slice());
+        assert_eq!(
+            net.embeddings_i8.as_slice(),
+            loaded_opn3.embeddings_i8.as_slice()
+        );
         assert_eq!(net.heads, loaded_opn3.heads);
 
         // Synthesize equivalent OPN2 (i16 = i8 * 8) and verify streaming OPN2 -> i8 load matches bit-for-bit.
-        let mut opn2_bytes = Vec::with_capacity(5 + M3_EMB_I8_ROWS * 32 + PHASE_COUNT * M3_HEAD_LEN * 2);
+        let mut opn2_bytes =
+            Vec::with_capacity(5 + M3_EMB_I8_ROWS * 32 + PHASE_COUNT * M3_HEAD_LEN * 2);
         opn2_bytes.extend_from_slice(b"OPN2");
         opn2_bytes.push(OrientedArchitecture::Direct128PwB6W2_16 as u8);
         for row in net.embeddings_i8.as_slice() {
@@ -972,7 +1148,10 @@ mod tests {
             opn2_bytes.extend_from_slice(&x.to_le_bytes());
         }
         let loaded_opn2 = OrientedNetwork::read(Cursor::new(&opn2_bytes)).unwrap();
-        assert_eq!(net.embeddings_i8.as_slice(), loaded_opn2.embeddings_i8.as_slice());
+        assert_eq!(
+            net.embeddings_i8.as_slice(),
+            loaded_opn2.embeddings_i8.as_slice()
+        );
         assert_eq!(net.heads, loaded_opn2.heads);
     }
 }

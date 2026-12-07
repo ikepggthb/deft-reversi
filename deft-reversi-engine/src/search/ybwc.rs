@@ -8,11 +8,14 @@ use super::tree::pick_best;
 use super::*;
 use crate::parallel::SplitWork;
 
-/// 1 つの分割点へ同時に参加できる最大ヘルパー数です。
-const MAX_HELPERS_PER_SPLITPOINT: usize = 12;
+/// 1 つの分割点へ同時に参加できる最大ヘルパー数です（All-node / PV・Root / Cut-node 別）。
+const MAX_HELPERS_ALL: usize = 12;
+const MAX_HELPERS_CUT: usize = 6;
+const MAX_HELPERS_ROOT: usize = 12;
 
 impl Context {
     /// 現在のノードを分割点（[`Split`]）として残りの候補手を並列探索します。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn split(
         &mut self,
         position: Position,
@@ -21,6 +24,7 @@ impl Context {
         spec: SearchSpec,
         best: Line,
         root_bounds: Option<Arc<Mutex<[root::RootBound; 64]>>>,
+        cut_node: bool,
     ) -> Result<Line, Aborted> {
         let (alpha, beta) = window;
         let SearchSpec {
@@ -37,10 +41,19 @@ impl Context {
         let mut cuts = self.cuts.clone();
         cuts.push(cut.clone());
         let remaining_moves = candidates.len();
-        let priority = if exact {
+        let base_priority = if exact {
             position.board.empty_count()
         } else {
             depth
+        };
+        // All-node（`!cut_node`）は全手探索の確率が高く投機無駄が少ないため、同深さの Cut-node より優先します。
+        let priority = (base_priority << 1) | u8::from(!cut_node);
+        let max_helpers = if root_bounds.is_some() || beta - alpha > 1 {
+            MAX_HELPERS_ROOT
+        } else if cut_node {
+            MAX_HELPERS_CUT
+        } else {
+            MAX_HELPERS_ALL
         };
         let point = Arc::new(Split {
             id,
@@ -55,6 +68,7 @@ impl Context {
             }),
             remaining: AtomicUsize::new(remaining_moves),
             helpers: AtomicUsize::new(0),
+            max_helpers,
             closed: AtomicBool::new(false),
             priority,
             beta,
@@ -75,9 +89,7 @@ impl Context {
         };
         self.stats.splits += 1;
         // 公開レジストリへ登録し、空きワーカーと待機中の祖先へ通知します。
-        let wake_count = remaining_moves
-            .saturating_sub(1)
-            .min(MAX_HELPERS_PER_SPLITPOINT);
+        let wake_count = remaining_moves.saturating_sub(1).min(max_helpers);
         self.runtime
             .pool
             .register_split(point.clone(), &self.ancestors, wake_count);
@@ -93,9 +105,9 @@ impl Context {
         let join_start = Instant::now();
         let epoch = self.runtime.cache_epoch;
         std::mem::take(&mut self.end_cache).put_thread(epoch);
-        point
-            .helper
-            .wait(&self.runtime.pool, || point.active.load(Ordering::SeqCst) == 0);
+        point.helper.wait(&self.runtime.pool, || {
+            point.active.load(Ordering::SeqCst) == 0
+        });
         self.end_cache = EndgameCache::take_thread(epoch);
         self.stats.join_time += join_start.elapsed();
         self.ancestors = old_ancestors;
@@ -176,7 +188,7 @@ impl SplitWork for Split {
         !self.closed.load(Ordering::Acquire)
             && !self.cut.load(Ordering::Acquire)
             && self.remaining.load(Ordering::Acquire) > 0
-            && self.helpers.load(Ordering::Acquire) < MAX_HELPERS_PER_SPLITPOINT
+            && self.helpers.load(Ordering::Acquire) < self.max_helpers
     }
 
     #[inline(always)]
@@ -205,7 +217,7 @@ impl SplitWork for Split {
         // ヘルパー枠をロックなしで予約します。
         let mut current = self.helpers.load(Ordering::Acquire);
         loop {
-            if current >= MAX_HELPERS_PER_SPLITPOINT
+            if current >= self.max_helpers
                 || self.closed.load(Ordering::Acquire)
                 || self.cut.load(Ordering::Acquire)
                 || self.remaining.load(Ordering::Acquire) == 0
@@ -272,6 +284,7 @@ struct Split {
     state: Mutex<SplitState>,
     remaining: AtomicUsize,
     helpers: AtomicUsize,
+    max_helpers: usize,
     closed: AtomicBool,
     priority: u8,
     beta: i32,

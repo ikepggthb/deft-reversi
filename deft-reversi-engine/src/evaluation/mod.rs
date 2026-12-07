@@ -196,7 +196,8 @@ impl<T: Copy> HugeSlice<T> {
             .expect("HugeSlice size overflow")
             .max(1);
         const HUGE_PAGE: usize = 2 * 1024 * 1024;
-        let use_huge = cfg!(target_arch = "x86_64") && cfg!(target_os = "linux") && bytes >= HUGE_PAGE;
+        let use_huge =
+            cfg!(target_arch = "x86_64") && cfg!(target_os = "linux") && bytes >= HUGE_PAGE;
         let alloc_bytes = if use_huge {
             (bytes + HUGE_PAGE - 1) & !(HUGE_PAGE - 1)
         } else {
@@ -341,9 +342,7 @@ impl PatternModel {
             return Err("model requires 60 phases");
         }
         let has_linear = phases.iter().any(|p| {
-            p.bias != 0
-                || p.mobility.iter().any(|&x| x != 0)
-                || p.weights.iter().any(|&x| x != 0)
+            p.bias != 0 || p.mobility.iter().any(|&x| x != 0) || p.weights.iter().any(|&x| x != 0)
         });
         let mut flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
         let mut meta = Vec::with_capacity(PHASE_COUNT);
@@ -511,13 +510,8 @@ impl PatternModel {
         if use_pen && let Some(pen) = &self.pen {
             let start = phase * TOTAL_PATTERN_WEIGHTS;
             let table = &pen.tables.as_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
-            let (linear, pen_out) = pen.phases[phase].evaluate_fused(
-                table,
-                board,
-                indices,
-                my_m,
-                opp_m,
-            );
+            let (linear, pen_out) =
+                pen.phases[phase].evaluate_fused(table, board, indices, my_m, opp_m);
             raw += linear + pen_out;
             return (raw, moves);
         }
@@ -785,12 +779,16 @@ impl EvalState {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             use std::arch::x86_64::*;
-            const { assert!(LANES == 64); }
+            const {
+                assert!(LANES == 64);
+            }
             // SAFETY: `EvalState` と `SQUARE_DELTA` は 32 バイト境界へアラインされており、64 × u16 = 128 バイト = 4 × 32 バイトです。
             unsafe {
                 let sw = self.swapped.as_ptr() as *const __m256i;
-                let pl = SQUARE_DELTA.0.get_unchecked(bit.trailing_zeros() as usize).as_ptr()
-                    as *const __m256i;
+                let pl = SQUARE_DELTA
+                    .0
+                    .get_unchecked(bit.trailing_zeros() as usize)
+                    .as_ptr() as *const __m256i;
                 let mut c0 = _mm256_add_epi16(_mm256_load_si256(sw), _mm256_load_si256(pl));
                 let mut c1 =
                     _mm256_add_epi16(_mm256_load_si256(sw.add(1)), _mm256_load_si256(pl.add(1)));
@@ -844,7 +842,9 @@ impl EvalState {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             use std::arch::x86_64::*;
-            const { assert!(LANES == 64); }
+            const {
+                assert!(LANES == 64);
+            }
             // SAFETY: `EvalState` と `SQUARE_DELTA` は 32 バイト境界へアラインされており、64 × u16 = 4 × __m256i です。
             unsafe {
                 let mut f0 = _mm256_setzero_si256();
@@ -860,8 +860,10 @@ impl EvalState {
                     f2 = _mm256_add_epi16(f2, _mm256_load_si256(d.add(2)));
                     f3 = _mm256_add_epi16(f3, _mm256_load_si256(d.add(3)));
                 }
-                let pl = SQUARE_DELTA.0.get_unchecked(bit.trailing_zeros() as usize).as_ptr()
-                    as *const __m256i;
+                let pl = SQUARE_DELTA
+                    .0
+                    .get_unchecked(bit.trailing_zeros() as usize)
+                    .as_ptr() as *const __m256i;
                 let p0 = _mm256_load_si256(pl);
                 let p1 = _mm256_load_si256(pl.add(1));
                 let p2 = _mm256_load_si256(pl.add(2));

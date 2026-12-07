@@ -78,9 +78,9 @@ XOT=large XOT_FIRST=2000 MATCH_CPUS=0,1,2,3,4,5,6,7 \
 
 ## 評価関数の研究
 
-`train_oriented.py --data DATA --out RUN --epochs 4` は、同じ棋譜データで本家PEN、共有埋め込みの対照、方向共有32、64→16、64→32の方向内乗算→16を学習する。`--cpus` の各物理CPUで1モデルずつ学習し、コマンド・ログ・モデルのSHA-256を保存する。[構造と比較条件](../../deft-reversi-train/docs/oriented-pen.md) を参照。速度・対局の測定は学習が全て終わってから行う。
+`train_oriented.py --data DATA --out RUN --epochs 8` は、同じ棋譜データで M3 方向共有評価ネットワーク（`direct128-pw-b6-w2-16`、`OPN3` i8 埋め込み）を学習する。コマンド・ログ・モデルの SHA-256 を保存する。[構造と比較条件](../../deft-reversi-train/docs/oriented-pen.md) を参照。速度・対局の測定は学習が全て終わってから行う。
 
-`compare_oriented.py --models RUN --data DATA --out OUT --xot FILE --calibration-fusion` はモデルごとのMPC校正、testのMAE、CLI静的評価、固定深さ・同じ持ち時間の先後入替XOT対局を実行する。既定の校正は2物理コア（0・2）、64局面×空き12〜52、全幅深さ10・完全読み12〜22。`--calibration-fusion` は方向共有モデルの35フェーズを同じ値の表へ融合して全ワーカーで共有し、1モデルずつ校正する。学習が全て終わってから実行する。
+`compare_oriented.py --models RUN --data DATA --out OUT --xot FILE --release-model MODEL` は MPC 校正、test の MAE、CLI 静的評価、固定深さ・同じ持ち時間の先後入替 XOT 対局を実行する。既定の校正は 64 局面×空き 12〜52、全幅深さ 10・完全読み 12〜22。学習が全て終わってから実行する。
 
 `match.py deft depth5 48 OUT.tsv` は、CLI の `gtp --depth 5` を使い、両モデルを全幅の同じ eval search 深さで96局対戦させる。終盤への自動切替はしない。相手もDeftの場合に限る。`time1` と同じ XOT 序盤で比較できる。
 

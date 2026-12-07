@@ -15,26 +15,23 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// スレッド全体で分け合う Deep キャッシュ（空き 7〜12 マス）の基準容量（バイト）です。
-const TOTAL_DEEP_BYTES: usize = 2 * 1024 * 1024;
+const TOTAL_DEEP_BYTES: usize = 4 * 1024 * 1024;
 /// スレッド全体で分け合う Shallow キャッシュ（空き 4〜6 マス）の基準容量（バイト）です。
-const TOTAL_SHALLOW_BYTES: usize = 128 * 1024;
+const TOTAL_SHALLOW_BYTES: usize = 256 * 1024;
 /// 1 スレッドあたりの Deep キャッシュ最小容量（バイト）です。
-const MIN_DEEP_BYTES: usize = 128 * 1024;
+const MIN_DEEP_BYTES: usize = 256 * 1024;
 /// 1 スレッドあたりの Shallow キャッシュ最小・最大容量（バイト）です。
-const MIN_SHALLOW_BYTES: usize = 64 * 1024;
+const MIN_SHALLOW_BYTES: usize = 128 * 1024;
 const MAX_SHALLOW_BYTES: usize = 128 * 1024;
 
-/// 盤面 `(player, opponent)` から高速に 64 ビットハッシュを計算します（128 ビット乗算混合）。
+/// 盤面 `(player, opponent)` から高速に 64 ビットハッシュを計算します（単一 128 ビット乗算混合）。
 #[inline(always)]
 pub(in crate::search) fn board_hash(board: Board) -> u64 {
     const K1: u64 = 0x2d35_8dcc_aa6c_78a5;
     const K2: u64 = 0x8bb8_4b93_962e_acc9;
-    const K3: u64 = 0x4b33_a62e_d433_d4a3;
-    let m1 = u128::from(board.player_bits() ^ K1).wrapping_mul(u128::from(board.opponent_bits() ^ K2));
-    let lo = m1 as u64;
-    let hi = (m1 >> 64) as u64;
-    let m2 = u128::from(lo ^ K3).wrapping_mul(u128::from(hi ^ K1));
-    (m2 as u64) ^ ((m2 >> 64) as u64)
+    let m =
+        u128::from(board.player_bits() ^ K1).wrapping_mul(u128::from(board.opponent_bits() ^ K2));
+    (m as u64) ^ ((m >> 64) as u64)
 }
 
 const LOWER_UNSET: i8 = -65;
@@ -349,35 +346,50 @@ impl EvalEntry {
     };
 }
 
-/// スレッドローカルな静的評価値キャッシュです（32768 スロット ≒ 608 KiB、完全盤面一致）。
+/// スレッドローカルな静的評価値キャッシュです（スレッド数に応じて容量調整、完全盤面一致）。
 #[derive(Default)]
 pub(in crate::search) struct EvalCache {
     table: Box<[EvalEntry]>,
+    mask: usize,
 }
 
 impl EvalCache {
-    const SLOTS: usize = 32_768;
-    const MASK: usize = Self::SLOTS - 1;
+    const MIN_SLOTS: usize = 8_192;
+    const SINGLE_THREAD_SLOTS: usize = 131_072;
+
+    fn ensure_for(&mut self, threads: usize) {
+        if self.table.is_empty() {
+            let slots = if threads <= 1 {
+                Self::SINGLE_THREAD_SLOTS
+            } else if threads <= 4 {
+                32_768
+            } else {
+                Self::MIN_SLOTS
+            };
+            self.allocate(slots);
+        }
+    }
 
     #[inline(always)]
     fn ensure(&mut self) {
         if self.table.is_empty() {
-            self.allocate();
+            self.allocate(Self::MIN_SLOTS);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn allocate(&mut self) {
-        self.table = vec![EvalEntry::EMPTY; Self::SLOTS].into_boxed_slice();
+    fn allocate(&mut self, slots: usize) {
+        self.table = vec![EvalEntry::EMPTY; slots].into_boxed_slice();
+        self.mask = slots - 1;
     }
 
     #[inline(always)]
     pub(in crate::search) fn probe(&mut self, board: Board, use_pen: bool) -> (usize, Option<i32>) {
         self.ensure();
-        let slot = (board_hash(board) as usize) & Self::MASK;
+        let slot = (board_hash(board) as usize) & self.mask;
         let want_tag = if use_pen { 2 } else { 1 };
-        // SAFETY: `self.ensure()` により `self.table.len() == Self::SLOTS` です。
+        // SAFETY: `self.ensure()` により `slot <= self.mask < self.table.len()` です。
         let entry = unsafe { *self.table.get_unchecked(slot) };
         if entry.tag == want_tag
             && entry.player == board.player_bits()
@@ -393,7 +405,7 @@ impl EvalCache {
     pub(in crate::search) fn store(&mut self, slot: usize, board: Board, raw: i32, use_pen: bool) {
         debug_assert!(slot < self.table.len());
         let tag = if use_pen { 2 } else { 1 };
-        // SAFETY: `slot` は `probe` により `0..Self::SLOTS` に収まっています。
+        // SAFETY: `slot` は `probe` により `0..self.table.len()` に収まっています。
         unsafe {
             *self.table.get_unchecked_mut(slot) = EvalEntry {
                 player: board.player_bits(),
@@ -449,6 +461,13 @@ impl EndgameCache {
             (TOTAL_SHALLOW_BYTES / threads).clamp(MIN_SHALLOW_BYTES, MAX_SHALLOW_BYTES);
         self.deep.ensure(deep_bytes);
         self.shallow.ensure(shallow_bytes);
+        self.eval.ensure_for(threads);
+    }
+
+    /// 評価キャッシュだけをスレッド数に応じた容量で事前確保します（中盤探索開始時用）。
+    #[inline(always)]
+    pub(in crate::search) fn prepare_eval(&mut self, threads: usize) {
+        self.eval.ensure_for(threads);
     }
 
     /// Deep キャッシュから `score <= alpha` の fail-low 境界を引きます（空き 13 マスの ETC 用）。
