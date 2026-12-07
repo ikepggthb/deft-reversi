@@ -249,9 +249,10 @@ impl<T: Copy> HugeSlice<T> {
                 let _ = madvise(ptr.as_ptr().cast(), alloc_bytes, MADV_HUGEPAGE);
             }
         }
-        // SAFETY: `ptr` は `len` 個以上の `T` を格納できます。
+        // SAFETY: `ptr` は `len` 個以上の `T` を格納できる有効な領域です。`MaybeUninit<T>` スライス経由で初期化します。
         unsafe {
-            std::slice::from_raw_parts_mut(ptr.as_ptr(), len).fill(fill);
+            std::slice::from_raw_parts_mut(ptr.as_ptr().cast::<std::mem::MaybeUninit<T>>(), len)
+                .fill(std::mem::MaybeUninit::new(fill));
         }
         Self { ptr, len, layout }
     }

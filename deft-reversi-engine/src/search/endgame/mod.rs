@@ -163,8 +163,9 @@ impl Context {
                     score
                 }
             };
+            let prev_bucket = self.stats.nodes >> 8;
             self.stats.nodes += nodes;
-            if nodes >= 256 && self.aborted() {
+            if (self.stats.nodes >> 8) != prev_bucket && self.aborted() {
                 return Err(Aborted);
             }
             return Ok(score);

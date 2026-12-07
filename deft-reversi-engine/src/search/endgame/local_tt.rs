@@ -116,10 +116,13 @@ impl DeepBuffer {
                 let _ = madvise(ptr.as_ptr().cast(), alloc_bytes, MADV_HUGEPAGE);
             }
         }
-        // SAFETY: `ptr` は `count` 個以上の `RawEntry` を格納できる有効な領域です。
+        // SAFETY: `ptr` は `count` 個以上の `RawEntry` を格納できる有効な領域です。`MaybeUninit` 経由で初期化します。
         unsafe {
-            let slice = std::slice::from_raw_parts_mut(ptr.as_ptr(), count);
-            slice.fill(RawEntry::EMPTY);
+            let slice = std::slice::from_raw_parts_mut(
+                ptr.as_ptr().cast::<std::mem::MaybeUninit<RawEntry>>(),
+                count,
+            );
+            slice.fill(std::mem::MaybeUninit::new(RawEntry::EMPTY));
         }
         Self {
             ptr,

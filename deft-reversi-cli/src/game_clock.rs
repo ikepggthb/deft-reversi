@@ -19,6 +19,21 @@ pub(crate) struct Budget {
     pub hard: Duration,
 }
 
+/// 空きマス数に応じた持ち時間配分の重み（非対称ガウス曲線）。
+/// 勝負を分けやすい中盤後半〜終盤移行期（34〜24 空き付近）に厚く配分し、
+/// 序盤の軽い局面では持ち時間を温存する。
+fn phase_weight(empties: i32) -> f64 {
+    const CENTER: f64 = 32.0;
+    const SIGMA_EARLY: f64 = 12.0;
+    const SIGMA_LATE: f64 = 9.0;
+    const BASE: f64 = 0.35;
+    const AMP: f64 = 1.65;
+    let x = f64::from(empties.max(1));
+    let sigma = if x >= CENTER { SIGMA_EARLY } else { SIGMA_LATE };
+    let d = x - CENTER;
+    BASE + AMP * (-d * d / (2.0 * sigma * sigma)).exp()
+}
+
 impl Budget {
     /// 空きマス数 `empties`、残り持ち時間 `remaining`、1 手上限 `cap` から探索時間予算を決める。
     pub fn new(empties: u8, remaining: Duration, cap: Duration) -> Self {
@@ -40,10 +55,19 @@ impl Budget {
             pool -= solve;
             turns_left -= 1;
         }
-        let share = pool / turns_left;
-        // 将来の予算の半分以上を残す範囲で、最大 1 手番分まで前借りして `hard` 上限とする。
+        let share = if turns_left <= 1 {
+            pool
+        } else {
+            let current_w = phase_weight(i32::from(empties));
+            let total_w: f64 = (0..turns_left)
+                .map(|d| phase_weight(i32::from(empties) - 2 * d as i32))
+                .sum();
+            Duration::from_secs_f64((pool.as_secs_f64() * (current_w / total_w)).min(pool.as_secs_f64()))
+        };
+        // 将来の予算の半分以上を残す範囲で、最大 2 手番分まで前借りして `hard` 上限とする。
         // すでに差し引いた終盤完全読み用の確保時間はそのまま維持される。
-        let hard = share.saturating_add(share.min((pool - share) / 2)).min(cap);
+        let borrow = share.saturating_mul(2).min(pool.saturating_sub(share) / 2);
+        let hard = share.saturating_add(borrow).min(cap);
         Self {
             soft: share.min(hard),
             hard,
@@ -95,7 +119,7 @@ impl Budget {
         let mut forecast_stopped = false;
         let mut result = engine.search_with(pos, &request, |p| {
             report(p);
-            if forecast.stop(p.elapsed, p.kind, p.next, p.best_move, self) {
+            if forecast.stop(p.elapsed, p.kind, p.next, p.best_move, p.score, self) {
                 forecast_stopped = true;
                 handle.stop();
             }
@@ -115,7 +139,7 @@ pub(crate) fn reflex(engine: &mut Engine, pos: Position) -> Result<SearchResult,
     engine.search(pos, &SearchRequest::new(Goal::Depth(2)).skip_pv_recovery())
 }
 
-/// 反復深化の各段階の所要時間と最善手の変化を追跡し、次段階に進むべきかを判定する状態。
+/// 反復深化の各段階の所要時間と最善手・評価値の変化を追跡し、次段階に進むべきかを判定する状態。
 #[derive(Default)]
 struct Forecast {
     empties: u8,
@@ -123,7 +147,9 @@ struct Forecast {
     last_cost: Duration,
     last_depth: Option<u8>,
     best: Option<Action>,
+    last_score: Option<i32>,
     instability: f64,
+    stable_steps: u32,
 }
 
 impl Forecast {
@@ -134,15 +160,33 @@ impl Forecast {
         kind: ResultKind,
         next: Option<ResultKind>,
         best: Option<Action>,
+        score: i32,
         budget: Budget,
     ) -> bool {
         let cost = elapsed.saturating_sub(self.elapsed);
         let growth = next.map(|next| self.growth(kind, next, cost));
         let changed = self.best.is_some() && self.best != best;
-        // 2 手前に最善手が入れ替わった場合も、直後の反復で確認されるまでは不安定さとみなす。
-        // 同じ手が確認されるたびに半減させ、再び入れ替わったら 1.0 に戻す。
-        self.instability = if changed { 1.0 } else { self.instability * 0.5 };
+        let meaningful = match kind {
+            ResultKind::Depth { depth, .. } => depth >= 8,
+            ResultKind::Endgame { .. } => true,
+        };
+        let score_drop = meaningful && self.last_score.is_some_and(|prev| score <= prev - 3);
+        // 評価値の急落（3 石以上）は最善手変更以上に危険なため大きく延長し、
+        // 同じ手が安定して連続一致したときは目標時間を縮めて持ち時間を貯金する。
+        if score_drop {
+            self.instability = self.instability.max(1.5);
+            self.stable_steps = 0;
+        } else if changed {
+            self.instability = self.instability.max(1.0);
+            self.stable_steps = 0;
+        } else {
+            self.instability *= 0.5;
+            if self.best.is_some() && meaningful {
+                self.stable_steps = self.stable_steps.saturating_add(1);
+            }
+        }
         self.best = best;
+        self.last_score = Some(score);
         self.elapsed = elapsed;
         self.last_cost = cost;
         self.last_depth = match kind {
@@ -153,7 +197,13 @@ impl Forecast {
         let Some(growth) = growth else {
             return false;
         };
-        let target = budget.soft.as_secs_f64() * (1.0 + self.instability);
+        let stability_scale = match self.stable_steps {
+            0..=1 => 1.0,
+            2 => 0.85,
+            3 => 0.72,
+            _ => 0.60,
+        };
+        let target = budget.soft.as_secs_f64() * (stability_scale + self.instability);
         let predicted = elapsed.as_secs_f64() + cost.as_secs_f64() * growth;
         predicted > target.min(budget.hard.as_secs_f64())
     }
@@ -330,6 +380,7 @@ mod tests {
                     selectivity: Selectivity::Percent83,
                 }),
                 Some(mv.parse().unwrap()),
+                0,
                 Budget {
                     soft: ms(32),
                     hard: ms(hard),
@@ -356,12 +407,12 @@ mod tests {
         let first = Some("d3".parse().unwrap());
         let second = Some("c4".parse().unwrap());
         let next = |d: u8| Some(depth(d + 2));
-        assert!(!forecast.stop(ms(4), depth(6), next(6), first, budget));
-        assert!(!forecast.stop(ms(10), depth(8), next(8), second, budget));
+        assert!(!forecast.stop(ms(4), depth(6), next(6), first, 0, budget));
+        assert!(!forecast.stop(ms(10), depth(8), next(8), second, 0, budget));
         // 20 + 10 * (10 / 6) exceeds the ordinary share, but fits
         // after a single confirmation of the new best move.
-        assert!(!forecast.stop(ms(20), depth(10), next(10), second, budget));
-        assert!(forecast.stop(ms(35), depth(12), next(12), second, budget));
+        assert!(!forecast.stop(ms(20), depth(10), next(10), second, 0, budget));
+        assert!(forecast.stop(ms(35), depth(12), next(12), second, 0, budget));
     }
 
     const fn stage(selectivity: Selectivity) -> ResultKind {
@@ -387,7 +438,7 @@ mod tests {
             soft: ms(32),
             hard: ms(64),
         };
-        forecast.stop(ms(12), depth, next, None, budget)
+        forecast.stop(ms(12), depth, next, None, 0, budget)
     }
 
     #[test]
@@ -410,8 +461,8 @@ mod tests {
             soft: ms(1),
             hard: ms(2),
         };
-        assert!(!forecast.stop(ms(50), stage(Selectivity::Full), None, None, budget));
-        assert!(!forecast.stop(ms(90), stage(Selectivity::Percent99), None, None, budget));
+        assert!(!forecast.stop(ms(50), stage(Selectivity::Full), None, None, 0, budget));
+        assert!(!forecast.stop(ms(90), stage(Selectivity::Percent99), None, None, 0, budget));
     }
 
     #[test]
@@ -433,6 +484,7 @@ mod tests {
                 stage(Selectivity::Percent99),
                 Some(next),
                 None,
+                0,
                 budget,
             )
         };
@@ -470,6 +522,46 @@ mod tests {
         }
         assert!(Budget::new(22, left, left).hard < left);
         assert_eq!(Budget::new(1, left, left).soft, left);
+    }
+
+    #[test]
+    fn phase_weighting_concentrates_budget_in_critical_midgame() {
+        let left = Duration::from_secs(10);
+        let opening = Budget::new(52, left, left).soft;
+        let critical = Budget::new(32, left, left).soft;
+        assert!(critical > opening * 2);
+    }
+
+    #[test]
+    fn score_drop_extends_and_stability_trims_target() {
+        let ms = Duration::from_millis;
+        let depth = |d| ResultKind::Depth {
+            depth: d,
+            selectivity: Selectivity::Percent83,
+        };
+        let budget = Budget {
+            soft: ms(32),
+            hard: ms(80),
+        };
+        let mv = Some("d3".parse().unwrap());
+        // Score drop of 4 stones extends beyond soft even when best move stays the same.
+        let mut drop_f = Forecast {
+            elapsed: ms(10),
+            last_cost: ms(5),
+            last_depth: Some(8),
+            best: mv,
+            last_score: Some(2),
+            ..Forecast::default()
+        };
+        assert!(!drop_f.stop(ms(20), depth(10), Some(depth(12)), mv, -2, budget));
+        // 4 consecutive stable iterations trim soft target to 60% (~19.2ms).
+        let mut stable_f = Forecast::default();
+        assert!(!stable_f.stop(ms(1), depth(8), Some(depth(10)), mv, 0, budget));
+        assert!(!stable_f.stop(ms(3), depth(10), Some(depth(12)), mv, 0, budget));
+        assert!(!stable_f.stop(ms(6), depth(12), Some(depth(14)), mv, 0, budget));
+        assert!(!stable_f.stop(ms(10), depth(14), Some(depth(16)), mv, 0, budget));
+        // Next predicted: 15 + 5 * (5/4) = 21.25ms > 0.60 * 32 = 19.2ms -> early stop!
+        assert!(stable_f.stop(ms(15), depth(16), Some(depth(18)), mv, 0, budget));
     }
 
     #[test]
