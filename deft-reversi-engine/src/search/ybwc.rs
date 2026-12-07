@@ -1,11 +1,15 @@
-//! YBWC（Young Brothers Wait Concept）による並列探索の分割点（[`Split`]）を実装するモジュールです。
+//! YBWC（Young Brothers Wait Concept）＋ Stockfish 型 Pull / Late-Join 並列分割点（[`Split`]）です。
 //!
-//! 最初の有力な手（長男）を探索し終えて探索窓を狭めたあと、残りの兄弟候補を待機中の祖先スレッドや
-//! 空いているワーカースレッドへ分配して並列に探索します。
-//! もし途中でベータカット（これ以上調べる必要がないほどの良い手が見つかること）が発生したら、
-//! 残りの兄弟ジョブを即座に中断して合流します。
+//! 最初の有力な手（長男）を探索し終えて探索窓を狭めたあと、残りの兄弟候補を [`Split`] として
+//! プールの公開レジストリへ登録します。空いているワーカーおよび合流待ちの祖先マスターが
+//! 優先度（空きマス数／残り深さ）の高い分割点へ途中参加（Late-Join）して並列に探索します。
+//! 途中でベータカットが発生したら残りの兄弟探索を即座に中断して合流します。
 use super::tree::pick_best;
 use super::*;
+use crate::parallel::SplitWork;
+
+/// 1 つの分割点へ同時に参加できる最大ヘルパー数です。
+const MAX_HELPERS_PER_SPLITPOINT: usize = 12;
 
 impl Context {
     /// 現在のノードを分割点（[`Split`]）として残りの候補手を並列探索します。
@@ -24,13 +28,23 @@ impl Context {
             exact,
             probcut: allow_probcut,
         } = spec;
+        let id = parallel::next_split_id();
         let cut = Arc::new(Padded(AtomicBool::new(false)));
-        let helper = Arc::new(Helper::new());
+        let helper = Arc::new(Helper::new(id));
         let mut ancestors = self.ancestors.clone();
         ancestors.push(helper.clone());
+        let ancestor_ids: Vec<u64> = ancestors.iter().map(|h| h.id()).collect();
         let mut cuts = self.cuts.clone();
         cuts.push(cut.clone());
+        let remaining_moves = candidates.len();
+        let priority = if exact {
+            position.board.empty_count()
+        } else {
+            depth
+        };
         let point = Arc::new(Split {
+            id,
+            runtime: self.runtime.clone(),
             position,
             root_bounds,
             state: Mutex::new(SplitState {
@@ -39,6 +53,10 @@ impl Context {
                 alpha,
                 best,
             }),
+            remaining: AtomicUsize::new(remaining_moves),
+            helpers: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            priority,
             beta,
             depth,
             exact,
@@ -47,33 +65,37 @@ impl Context {
             helper,
             active: AtomicUsize::new(0),
             ancestors,
+            ancestor_ids,
             cuts,
         });
-        // パニックによるスタックの巻き戻しが起きた場合でも、割り当て済みの子孫ヘルパージョブが完了するまで必ず待機します。
-        // 待機せずに親スレッドが抜けてしまうと、親に仕事を引き渡そうとしていた子孫ジョブが
-        // 実行者不在のまま取り残される恐れがあるためです。
+        // パニックによるスタックの巻き戻しが起きた場合でも、レジストリから除去し全ヘルパー完了まで待機します。
         let _join_on_unwind = JoinOnUnwind {
             point: point.clone(),
             runtime: self.runtime.clone(),
         };
-        // マスター自身の 1 手を除いた残りの候補手数分だけヘルパーを募集します。
-        // 空いているスレッドだけが引き受けるため、余剰スレッド数に応じた自然な並列度になります。
-        let wanted = parallel::lock(&point.state).candidates.len() - 1;
-        let spawned = self.offer_helpers(&point, wanted);
-        if spawned != 0 {
-            self.stats.splits += 1;
-        }
-        // マスター自身も候補手を探索し、その後合流待ちの間は自分の配下の子孫ジョブだけを受け入れて手伝います（デッドロック防止）。
+        self.stats.splits += 1;
+        // 公開レジストリへ登録し、空きワーカーと待機中の祖先へ通知します。
+        let wake_count = remaining_moves
+            .saturating_sub(1)
+            .min(MAX_HELPERS_PER_SPLITPOINT);
+        self.runtime
+            .pool
+            .register_split(point.clone(), &self.ancestors, wake_count);
+
+        // マスター自身も候補手を探索し、終了後は配下の子孫分割点をスティーリングしながら合流待ちします。
         let old_ancestors = std::mem::replace(&mut self.ancestors, point.ancestors.clone());
         let old_cuts = std::mem::replace(&mut self.cuts, point.cuts.clone());
         self.split_loop(&point);
+        point.closed.store(true, Ordering::SeqCst);
+        point.remaining.store(0, Ordering::Release);
+        self.runtime.pool.unregister_split(point.id);
+
         let join_start = Instant::now();
-        // 合流待ち中に実行する子孫ジョブとスレッドローカル終盤キャッシュを共有するため、一時的にスレッド枠へ返却します。
         let epoch = self.runtime.cache_epoch;
         std::mem::take(&mut self.end_cache).put_thread(epoch);
         point
             .helper
-            .wait(|| point.active.load(Ordering::Acquire) == 0);
+            .wait(&self.runtime.pool, || point.active.load(Ordering::SeqCst) == 0);
         self.end_cache = EndgameCache::take_thread(epoch);
         self.stats.join_time += join_start.elapsed();
         self.ancestors = old_ancestors;
@@ -84,54 +106,9 @@ impl Context {
         let result = parallel::lock(&point.state).best.clone();
         Ok(result)
     }
-    /// 分割点 `point` に対して最大 `wanted` 個のヘルパージョブを空きスレッドへ提供し、引き受けられた数を返します。
-    fn offer_helpers(&mut self, point: &Arc<Split>, wanted: usize) -> usize {
-        let mut spawned = 0;
-        for _ in 0..wanted {
-            let runtime = self.runtime.clone();
-            let task_point = point.clone();
-            // 募集側のスレッド自身（join 前のマスター、または active に計上中のヘルパー）がまだ動作しているため、
-            // 途中で `active` が 0 になることはありません。
-            point.active.fetch_add(1, Ordering::AcqRel);
-            self.runtime.pending.fetch_add(1, Ordering::AcqRel);
-            let job: parallel::Job = Box::new(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut context = Context::new(
-                        runtime.clone(),
-                        task_point.ancestors.clone(),
-                        task_point.cuts.clone(),
-                    );
-                    context.end_cache = EndgameCache::take_thread(runtime.cache_epoch);
-                    context.stats.helper_jobs += 1;
-                    context.split_loop(&task_point);
-                    std::mem::take(&mut context.end_cache).put_thread(runtime.cache_epoch);
-                }));
-                if result.is_err() {
-                    runtime.control.fail();
-                }
-                task_point.active.fetch_sub(1, Ordering::AcqRel);
-                task_point.helper.wake();
-                runtime.finish_pending();
-            });
-            match self.runtime.pool.offer(job, &self.ancestors) {
-                Ok(dispatch) => {
-                    spawned += 1;
-                    match dispatch {
-                        parallel::Dispatch::Ancestor => self.stats.ancestor_handoffs += 1,
-                        parallel::Dispatch::Worker => self.stats.worker_dispatches += 1,
-                    }
-                }
-                Err(_) => {
-                    point.active.fetch_sub(1, Ordering::AcqRel);
-                    self.runtime.pending.fetch_sub(1, Ordering::AcqRel);
-                    break;
-                }
-            }
-        }
-        spawned
-    }
+
     /// 分割点から未探索の候補手を 1 手ずつ取り出して探索し、最善手・α値・ベータカットを更新するループです。
-    fn split_loop(&mut self, point: &Arc<Split>) {
+    fn split_loop(&mut self, point: &Split) {
         loop {
             if self.aborted() {
                 break;
@@ -139,12 +116,16 @@ impl Context {
             let next = {
                 let mut state = parallel::lock(&point.state);
                 if state.next == state.candidates.len() || state.alpha >= point.beta {
+                    point.remaining.store(0, Ordering::Release);
                     None
                 } else {
                     let index = state.next;
                     pick_best(&mut state.candidates, index);
                     let candidate = state.candidates[index];
                     state.next += 1;
+                    point
+                        .remaining
+                        .store(state.candidates.len() - state.next, Ordering::Release);
                     Some((candidate, state.alpha))
                 }
             };
@@ -175,19 +156,104 @@ impl Context {
             state.alpha = state.alpha.max(state.best.score);
             if state.alpha >= point.beta {
                 point.cut.store(true, Ordering::Release);
+                point.remaining.store(0, Ordering::Release);
                 self.stats.beta_cuts += 1;
                 point.helper.wake();
                 break;
             }
-            // 分割後に他のスレッドが空きになった場合も、残り候補手を引き受けられるよう再度募集します。
-            let remaining = state.candidates.len() - state.next;
-            drop(state);
-            if remaining >= 2 && self.runtime.pool.can_offer(&self.ancestors) {
-                self.offer_helpers(point, remaining - 1);
-            }
         }
     }
 }
+
+impl SplitWork for Split {
+    #[inline(always)]
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline(always)]
+    fn is_joinable(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && !self.cut.load(Ordering::Acquire)
+            && self.remaining.load(Ordering::Acquire) > 0
+            && self.helpers.load(Ordering::Acquire) < MAX_HELPERS_PER_SPLITPOINT
+    }
+
+    #[inline(always)]
+    fn priority(&self) -> u8 {
+        self.priority
+    }
+
+    #[inline(always)]
+    fn has_ancestor(&self, ancestor_id: u64) -> bool {
+        self.ancestor_ids.contains(&ancestor_id)
+    }
+
+    fn try_run_helper(&self) -> bool {
+        // Dekker 順序（SeqCst）で `active` を先に増やしてから `closed` を確認し、
+        // マスターの `closed = true` → `active == 0` 合流判定との競合を完全に防ぎます。
+        self.active.fetch_add(1, Ordering::SeqCst);
+        if self.closed.load(Ordering::SeqCst)
+            || self.cut.load(Ordering::Acquire)
+            || self.remaining.load(Ordering::Acquire) == 0
+        {
+            if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.helper.wake();
+            }
+            return false;
+        }
+        // ヘルパー枠をロックなしで予約します。
+        let mut current = self.helpers.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_HELPERS_PER_SPLITPOINT
+                || self.closed.load(Ordering::Acquire)
+                || self.cut.load(Ordering::Acquire)
+                || self.remaining.load(Ordering::Acquire) == 0
+            {
+                if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.helper.wake();
+                }
+                return false;
+            }
+            match self.helpers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+
+        self.runtime.pending.fetch_add(1, Ordering::AcqRel);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut context = Context::new(
+                self.runtime.clone(),
+                self.ancestors.clone(),
+                self.cuts.clone(),
+            );
+            context.end_cache = EndgameCache::take_thread(self.runtime.cache_epoch);
+            context.stats.helper_jobs += 1;
+            context.split_loop(self);
+            std::mem::take(&mut context.end_cache).put_thread(self.runtime.cache_epoch);
+        }));
+        if result.is_err() {
+            self.runtime.control.fail();
+            self.cut.store(true, Ordering::Release);
+            self.remaining.store(0, Ordering::Release);
+        }
+
+        self.helpers.fetch_sub(1, Ordering::AcqRel);
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.helper.wake();
+        }
+        self.runtime.finish_pending();
+        true
+    }
+}
+
 /// 分割点のミューテックスで保護された動的共有状態です。
 struct SplitState {
     candidates: Vec<Candidate>,
@@ -195,14 +261,19 @@ struct SplitState {
     alpha: i32,
     best: Line,
 }
-// すべてのヘルパージョブに `Arc` がクローンされるため、参照カウントの更新が共有状態と同じ
-// キャッシュラインに乗らないよう 128 バイト境界に揃えています。
+
 #[repr(align(128))]
 /// YBWC の 1 つの並列分割点です。
 struct Split {
+    id: u64,
+    runtime: Arc<Runtime>,
     position: Position,
     root_bounds: Option<Arc<Mutex<[root::RootBound; 64]>>>,
     state: Mutex<SplitState>,
+    remaining: AtomicUsize,
+    helpers: AtomicUsize,
+    closed: AtomicBool,
+    priority: u8,
     beta: i32,
     depth: u8,
     exact: bool,
@@ -212,10 +283,12 @@ struct Split {
     active: AtomicUsize,
     /// この分割点のヘルパージョブが引き継ぐリストです（末尾が自身の `helper` と `cut`）。
     ancestors: Vec<Arc<Helper>>,
+    /// 祖先判定用の ID 一覧（`ancestors` と同期）。
+    ancestor_ids: Vec<u64>,
     cuts: Vec<Arc<Padded<AtomicBool>>>,
 }
 
-/// パニックによるスタック巻き戻し時に子孫ヘルパージョブの完了を待機する RAII ガードです。
+/// パニックによるスタック巻き戻し時に分割点登録解除と子孫ヘルパージョブ完了を待機する RAII ガードです。
 struct JoinOnUnwind {
     point: Arc<Split>,
     runtime: Arc<Runtime>,
@@ -224,10 +297,13 @@ impl Drop for JoinOnUnwind {
     fn drop(&mut self) {
         if std::thread::panicking() {
             self.runtime.control.fail();
+            self.point.closed.store(true, Ordering::SeqCst);
             self.point.cut.store(true, Ordering::Release);
-            self.point
-                .helper
-                .wait(|| self.point.active.load(Ordering::Acquire) == 0);
+            self.point.remaining.store(0, Ordering::Release);
+            self.runtime.pool.unregister_split(self.point.id);
+            self.point.helper.wait(&self.runtime.pool, || {
+                self.point.active.load(Ordering::SeqCst) == 0
+            });
         }
     }
 }
