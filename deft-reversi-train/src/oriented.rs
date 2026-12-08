@@ -112,12 +112,6 @@ pub struct TrainArgs {
     dense_lr: f32,
     #[arg(long, default_value_t = 0.05)]
     linear_lr: f32,
-    /// Initialize linear weights from an existing `.dpr2` model file (for 2-stage residual NN training).
-    #[arg(long)]
-    init_linear: Option<PathBuf>,
-    /// Keep linear weights completely frozen and train only the residual NN.
-    #[arg(long)]
-    freeze_linear: bool,
     #[arg(long, default_value_t = 0.0001)]
     l2: f32,
     #[arg(long, default_value_t = 4.)]
@@ -140,18 +134,6 @@ pub struct TrainArgs {
     /// Board-reflection augmentation strategy: `random` (50% coin-flip), `alternate` (orig/mirror per epoch), or `expand2x` (in-RAM 2x mirror expansion + shuffle).
     #[arg(long, value_enum, default_value_t = MirrorMode::Random)]
     mirror_mode: MirrorMode,
-    /// Train every sample as a `(board, mirror(board))` pair within the same mini-batch (exact 2x D4 coverage).
-    #[arg(long)]
-    paired_mirror: bool,
-    /// Schedule progress `[0.0..=1.0]` at which `--paired-mirror` activates (default `0.0` = from step 0).
-    #[arg(long, default_value_t = 0.)]
-    paired_mirror_start: f64,
-    /// Mirror-consistency penalty weight `lambda` on `0.5 * (pred(b) - pred(mirror(b)))^2` (requires `--paired-mirror`).
-    #[arg(long, default_value_t = 0.)]
-    mirror_loss: f32,
-    /// Schedule progress `[0.0..=1.0]` at which Fake-Quant STE (`i8` embeddings / `u8` source / `i8` W2) activates (`> 1.0` disables).
-    #[arg(long, default_value_t = 1.1)]
-    qat_start: f64,
     /// Number of worker threads for parallel mini-batch forward/backward.
     #[arg(short = 't', long, default_value_t = 1)]
     threads: usize,
@@ -240,7 +222,7 @@ impl FloatNetwork {
         Ok(())
     }
 
-    fn forward(&self, features: &Features, globals: [u8; 3], qat: bool) -> FloatPass {
+    fn forward(&self, features: &Features, globals: [u8; 3]) -> FloatPass {
         let a = self.architecture;
         let l = a.layout();
         let head = &self.heads[features.phase];
@@ -272,13 +254,7 @@ impl FloatNetwork {
                 let s = (bucket_state_off + nn[p * 4 + r] as usize) * M3_CHUNKS;
                 for c in 0..M3_CHUNKS {
                     for k in 0..PEN_DIM {
-                        let e = self.embeddings[s + c][k];
-                        let eq = if qat {
-                            (e * 128.).round().clamp(-127., 127.) / 128.
-                        } else {
-                            e
-                        };
-                        pre[c * PEN_DIM + k] += eq;
+                        pre[c * PEN_DIM + k] += self.embeddings[s + c][k];
                     }
                 }
             }
@@ -289,23 +265,10 @@ impl FloatNetwork {
                 *h = x.clamp(0., 1.);
             }
             for j in 0..M3_SOURCE {
-                let prod =
+                pass.source[r * M3_SOURCE + j] =
                     pass.hidden[r * M3_BLOCK + j] * pass.hidden[r * M3_BLOCK + M3_SOURCE + j];
-                pass.source[r * M3_SOURCE + j] = if qat {
-                    (prod * 127.).round() / 127.
-                } else {
-                    prod
-                };
             }
         }
-        let w2_step = if qat {
-            let max_abs = head[l.w2..l.b2]
-                .iter()
-                .fold(0f32, |acc, &w| acc.max(w.abs()));
-            (max_abs / 127.).max(1. / 1024.)
-        } else {
-            0.
-        };
         for r in 0..M3_DIRS {
             let pre = &mut pass.pre2[r * M3_SECOND..][..M3_SECOND];
             pre.copy_from_slice(&head[l.b2..l.output]);
@@ -315,12 +278,7 @@ impl FloatNetwork {
                     .iter_mut()
                     .zip(&head[l.w2 + k * M3_SECOND..][..M3_SECOND])
                 {
-                    let wq = if qat {
-                        (w / w2_step).round().clamp(-127., 127.) * w2_step
-                    } else {
-                        w
-                    };
-                    *s += x * wq;
+                    *s += x * w;
                 }
             }
             for (h, &x) in pass.hidden2[r * M3_SECOND..][..M3_SECOND]
@@ -356,7 +314,6 @@ struct State {
 }
 
 impl State {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         a: Architecture,
         records: &[(u8, Vec<rd::Record>)],
@@ -364,7 +321,6 @@ impl State {
         mirror_linear: bool,
         emb_opt: EmbOpt,
         zero_init_emb: bool,
-        init_linear: Option<&PatternModel>,
         identity: String,
     ) -> Self {
         let mut random = StdRng::seed_from_u64(seed);
@@ -385,15 +341,10 @@ impl State {
         }
         let linear = (0..PHASE_COUNT)
             .map(|p| {
-                if let Some(model) = init_linear {
-                    let (pats, mob, bias) = model.linear_phase_weights(p);
-                    Some(PhaseWeights::from_quantized(pats, mob, bias, mirror_linear))
-                } else {
-                    records
-                        .iter()
-                        .find(|(s, _)| *s as usize - 4 == p)
-                        .map(|(_, r)| PhaseWeights::new(r, mirror_linear))
-                }
+                records
+                    .iter()
+                    .find(|(s, _)| *s as usize - 4 == p)
+                    .map(|(_, r)| PhaseWeights::new(r, mirror_linear))
             })
             .collect();
         let state_count = NN_WEIGHT_COUNT * M3_BUCKETS;
@@ -621,9 +572,6 @@ struct BatchJob {
     len: usize,
     phase: usize,
     huber_delta: f32,
-    paired_mirror: bool,
-    mirror_loss: f32,
-    qat: bool,
 }
 
 struct UpdateJob {
@@ -816,65 +764,6 @@ unsafe fn run_chunk(job: &BatchJob, tid: usize, threads: usize) {
     grads.fill(0.);
     let p = job.phase;
     let linear = state.linear[p].as_ref().unwrap();
-    if job.paired_mirror {
-        debug_assert_eq!(job.len % 2, 0);
-        let pairs = job.len / 2;
-        let p_start = pairs * tid / threads;
-        let p_end = pairs * (tid + 1) / threads;
-        for pair in p_start..p_end {
-            let ia = pair * 2;
-            let ib = ia + 1;
-            let ba = boards[ia];
-            let bb = boards[ib];
-            let target = f32::from(values[ia]);
-            let fl_a = linear.features(&ba);
-            let fp_a = Features::of(&ba);
-            let pass_a = state.network.forward(&fp_a, global_inputs(&ba), job.qat);
-            let pred_a = linear.predict(&fl_a) + pass_a.output;
-            let err_a = pred_a - target;
-
-            let fl_b = linear.features(&bb);
-            let fp_b = Features::of(&bb);
-            let pass_b = state.network.forward(&fp_b, global_inputs(&bb), job.qat);
-            let pred_b = linear.predict(&fl_b) + pass_b.output;
-            let err_b = pred_b - target;
-
-            let sym_g = if job.mirror_loss > 0. {
-                (job.mirror_loss * (pred_a - pred_b)).clamp(-job.huber_delta, job.huber_delta)
-            } else {
-                0.
-            };
-            let lin_grad_a = err_a.clamp(-job.huber_delta, job.huber_delta);
-            let lin_grad_b = err_b.clamp(-job.huber_delta, job.huber_delta);
-            let nn_grad_a = lin_grad_a + sym_g;
-            let nn_grad_b = lin_grad_b - sym_g;
-
-            let (ga, da) = state.gradients(&fp_a, &pass_a, nn_grad_a);
-            let (gb, db) = state.gradients(&fp_b, &pass_b, nn_grad_b);
-            for ((sum, xa), xb) in grads.iter_mut().zip(ga).zip(gb) {
-                *sum += xa + xb;
-            }
-            unsafe {
-                *job.results.add(ia) = SampleOut {
-                    f_linear: fl_a,
-                    nn: fp_a.nn_patterns(),
-                    output: pass_a.output,
-                    error: err_a,
-                    grad: lin_grad_a,
-                    d: da,
-                };
-                *job.results.add(ib) = SampleOut {
-                    f_linear: fl_b,
-                    nn: fp_b.nn_patterns(),
-                    output: pass_b.output,
-                    error: err_b,
-                    grad: lin_grad_b,
-                    d: db,
-                };
-            }
-        }
-        return;
-    }
     let start = job.len * tid / threads;
     let end = job.len * (tid + 1) / threads;
     for i in start..end {
@@ -882,7 +771,7 @@ unsafe fn run_chunk(job: &BatchJob, tid: usize, threads: usize) {
         let f_linear = linear.features(&board);
         let f_pen = Features::of(&board);
         let globals = global_inputs(&board);
-        let pass = state.network.forward(&f_pen, globals, job.qat);
+        let pass = state.network.forward(&f_pen, globals);
         let pred = linear.predict(&f_linear) + pass.output;
         let error = pred - f32::from(values[i]);
         let grad = error.clamp(-job.huber_delta, job.huber_delta);
@@ -1020,17 +909,9 @@ pub fn run(args: TrainArgs) -> Result<()> {
         || !args.emb_decay.is_finite()
         || args.emb_decay < 0.
         || args.emb_decay * args.embedding_lr >= 1.
-        || !args.mirror_loss.is_finite()
-        || args.mirror_loss < 0.
-        || (args.mirror_loss > 0. && !args.paired_mirror)
-        || (args.paired_mirror && args.batch < 2)
     {
         return Err("invalid training settings".into());
     }
-    let init_linear_model = match &args.init_linear {
-        Some(path) => Some(Model::weights_from_file(path)?),
-        None => None,
-    };
     let mut records = Vec::new();
     let mut files = Vec::new();
     for s in args.stones.iter() {
@@ -1068,14 +949,8 @@ pub fn run(args: TrainArgs) -> Result<()> {
         ),
         (
             args.no_linear,
-            args.freeze_linear,
-            args.init_linear.as_ref().map(|p| p.display().to_string()),
             args.no_mirror_aug,
             args.mirror_mode,
-            args.paired_mirror,
-            args.paired_mirror_start,
-            args.mirror_loss,
-            args.qat_start,
             schedule_epochs,
             args.min_lr_ratio,
         ),
@@ -1096,7 +971,6 @@ pub fn run(args: TrainArgs) -> Result<()> {
             base_settings.mirror,
             args.emb_opt,
             args.zero_init_emb,
-            init_linear_model.as_ref().map(Model::pattern),
             identity,
         )
     };
@@ -1153,69 +1027,49 @@ pub fn run(args: TrainArgs) -> Result<()> {
                 start,
                 args.block_records.min((count - start) as usize),
             )?;
-            let qat = progress >= args.qat_start;
-            let use_paired = args.paired_mirror && progress >= args.paired_mirror_start;
-            if !use_paired {
-                match args.mirror_mode {
-                    MirrorMode::Expand2x => {
-                        let orig_len = batch.len();
-                        batch.reserve(orig_len);
-                        for i in 0..orig_len {
-                            let mut mir = batch[i];
-                            mir.board = mirror_board(mir.board);
-                            batch.push(mir);
-                        }
+            match args.mirror_mode {
+                MirrorMode::Expand2x => {
+                    let orig_len = batch.len();
+                    batch.reserve(orig_len);
+                    for i in 0..orig_len {
+                        let mut mir = batch[i];
+                        mir.board = mirror_board(mir.board);
+                        batch.push(mir);
                     }
-                    MirrorMode::Alternate => {
-                        let odd_epoch = (state.epochs & 1) == 1;
-                        let phase_salt =
-                            u64::from(*s).wrapping_mul(0x517c_c1b7_2722_0a95) ^ args.seed;
-                        for (i, r) in batch.iter_mut().enumerate() {
-                            let base_flip = (splitmix64((start + i as u64) ^ phase_salt) & 1) != 0;
-                            if base_flip ^ odd_epoch {
-                                r.board = mirror_board(r.board);
-                            }
-                        }
-                    }
-                    MirrorMode::Random => {}
                 }
+                MirrorMode::Alternate => {
+                    let odd_epoch = (state.epochs & 1) == 1;
+                    let phase_salt = u64::from(*s).wrapping_mul(0x517c_c1b7_2722_0a95) ^ args.seed;
+                    for (i, r) in batch.iter_mut().enumerate() {
+                        let base_flip = (splitmix64((start + i as u64) ^ phase_salt) & 1) != 0;
+                        if base_flip ^ odd_epoch {
+                            r.board = mirror_board(r.board);
+                        }
+                    }
+                }
+                MirrorMode::Random => {}
             }
             batch.shuffle(&mut random);
-            let raw_chunk = if use_paired {
-                (args.batch / 2).max(1)
-            } else {
-                args.batch
-            };
-            for samples in batch.chunks(raw_chunk) {
-                let len = if use_paired {
-                    for (i, r) in samples.iter().enumerate() {
-                        boards[i * 2] = r.board;
-                        boards[i * 2 + 1] = mirror_board(r.board);
-                        values[i * 2] = r.value;
-                        values[i * 2 + 1] = r.value;
-                    }
-                    samples.len() * 2
-                } else {
-                    match args.mirror_mode {
-                        MirrorMode::Expand2x | MirrorMode::Alternate => {
-                            for (i, r) in samples.iter().enumerate() {
-                                boards[i] = r.board;
-                                values[i] = r.value;
-                            }
-                        }
-                        MirrorMode::Random => {
-                            for (i, r) in samples.iter().enumerate() {
-                                boards[i] = if !args.no_mirror_aug && random.r#gen::<bool>() {
-                                    mirror_board(r.board)
-                                } else {
-                                    r.board
-                                };
-                                values[i] = r.value;
-                            }
+            for samples in batch.chunks(args.batch) {
+                match args.mirror_mode {
+                    MirrorMode::Expand2x | MirrorMode::Alternate => {
+                        for (i, r) in samples.iter().enumerate() {
+                            boards[i] = r.board;
+                            values[i] = r.value;
                         }
                     }
-                    samples.len()
-                };
+                    MirrorMode::Random => {
+                        for (i, r) in samples.iter().enumerate() {
+                            boards[i] = if !args.no_mirror_aug && random.r#gen::<bool>() {
+                                mirror_board(r.board)
+                            } else {
+                                r.board
+                            };
+                            values[i] = r.value;
+                        }
+                    }
+                }
+                let len = samples.len();
                 let job = PoolJob::Forward(BatchJob {
                     state: &state,
                     boards: boards.as_ptr(),
@@ -1225,9 +1079,6 @@ pub fn run(args: TrainArgs) -> Result<()> {
                     len,
                     phase: p,
                     huber_delta: args.huber_delta,
-                    paired_mirror: use_paired,
-                    mirror_loss: if use_paired { args.mirror_loss } else { 0. },
-                    qat,
                 });
                 pool.dispatch(&job);
                 grads.fill(0.);
@@ -1239,7 +1090,7 @@ pub fn run(args: TrainArgs) -> Result<()> {
                 for g in &mut grads {
                     *g /= len as f32;
                 }
-                let update_linear = !args.no_linear && !args.freeze_linear;
+                let update_linear = !args.no_linear;
                 let lin_pat_ptr = if update_linear {
                     state.linear[p].as_mut().unwrap().patterns_mut_ptr()
                 } else {
@@ -1293,7 +1144,7 @@ pub fn run(args: TrainArgs) -> Result<()> {
                 }
             }
         }
-        if !args.no_linear && !args.freeze_linear {
+        if !args.no_linear {
             for &p in &state.trained {
                 // Transfer each phase's mean network output to its linear bias before shrinking rare tables.
                 let mean = (output_sums[p] / output_counts[p].max(1) as f64) as f32;
@@ -1409,7 +1260,6 @@ mod tests {
                 false,
                 EmbOpt::Adagrad,
                 false,
-                None,
                 String::new(),
             );
             let mut f = Features::of(&board);
@@ -1436,7 +1286,7 @@ mod tests {
             for x in &mut h[l.output..l.bias] {
                 *x = rng.gen_range(0.2..0.4);
             }
-            let pass = state.network.forward(&f, globals, false);
+            let pass = state.network.forward(&f, globals);
             assert!(pass.pre.iter().all(|&x| x > 0. && x < 1.));
             assert!(pass.pre2.iter().all(|&x| x > 0. && x < 1.));
 
@@ -1470,9 +1320,9 @@ mod tests {
                 let old = state.network.heads[0][index];
                 let epsilon = 0.005;
                 state.network.heads[0][index] = old + epsilon;
-                let plus = state.network.forward(&f, globals, false).output;
+                let plus = state.network.forward(&f, globals).output;
                 state.network.heads[0][index] = old - epsilon;
-                let minus = state.network.forward(&f, globals, false).output;
+                let minus = state.network.forward(&f, globals).output;
                 state.network.heads[0][index] = old;
                 let numeric = (plus - minus) / (2. * epsilon);
                 assert!(
@@ -1494,9 +1344,9 @@ mod tests {
                         let row = nn[slot] as usize * M3_CHUNKS + chunk;
                         let old = state.network.embeddings[row][dim];
                         state.network.embeddings[row][dim] = old + 0.01;
-                        let plus = state.network.forward(&f, globals, false).output;
+                        let plus = state.network.forward(&f, globals).output;
                         state.network.embeddings[row][dim] = old - 0.01;
-                        let minus = state.network.forward(&f, globals, false).output;
+                        let minus = state.network.forward(&f, globals).output;
                         state.network.embeddings[row][dim] = old;
                         let analytical = embedding_gradient(slot, chunk, dim);
                         let numeric = (plus - minus) / 0.02;
@@ -1519,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_adamw_paired_mirror_and_freeze_linear() {
+    fn sparse_adamw_and_unbiased_leaky_grad() {
         // Verify unbiased bidirectional leaky gradient (zero-mean noise stays zero-mean).
         assert_eq!(screlu_grad(1.5, 1.0) + screlu_grad(1.5, -1.0), 0.0);
         assert_eq!(screlu_grad(-0.5, 1.0) + screlu_grad(-0.5, -1.0), 0.0);
@@ -1534,7 +1384,6 @@ mod tests {
         let a = Architecture::Direct128PwB6W2_16;
         let phase = (60u8.saturating_sub(asymmetric.empty_count()) as usize).min(59);
         let stones = (phase + 4) as u8;
-        let base_model = PatternModel::zero();
         let mut state = State::new(
             a,
             &[(
@@ -1548,7 +1397,6 @@ mod tests {
             true,
             EmbOpt::Adamw,
             true,
-            Some(&base_model),
             String::new(),
         );
         // Zero-init embeddings are bounded in [-0.02, 0.02].
@@ -1576,9 +1424,6 @@ mod tests {
             len: 2,
             phase,
             huber_delta: 8.0,
-            paired_mirror: true,
-            mirror_loss: 0.25,
-            qat: true,
         });
         pool.dispatch(&fjob);
         let ujob = PoolJob::Update(UpdateJob {
@@ -1594,8 +1439,7 @@ mod tests {
             emb_opt: EmbOpt::Adamw,
             emb_lr: 0.0015,
             emb_decay: 0.08,
-            // Freeze linear by passing null pattern pointer.
-            lin_pat_ptr: std::ptr::null_mut(),
+            lin_pat_ptr: state.linear[phase].as_mut().unwrap().patterns_mut_ptr(),
             linear_settings: Settings {
                 lr: 0.3,
                 l2: 0.0001,
@@ -1607,9 +1451,6 @@ mod tests {
 
         assert!(state.emb_steps.iter().any(|&t| t > 0));
         assert!(state.seen.iter().any(|&c| c > 0));
-        // Frozen linear must keep zero prediction on PatternModel::zero().
-        let fl = state.linear[phase].as_ref().unwrap().features(&asymmetric);
-        assert_eq!(state.linear[phase].as_ref().unwrap().predict(&fl), 0.0);
         assert!(state.network.validate().is_ok());
     }
 }
