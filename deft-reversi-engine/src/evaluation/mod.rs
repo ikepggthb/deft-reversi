@@ -330,6 +330,13 @@ impl PatternModel {
         &self.flat_weights.as_slice()[start..start + TOTAL_PATTERN_WEIGHTS]
     }
 
+    /// 学習器向けに、指定フェーズの線形パターン重み・モビリティ重み・バイアス（1/128 石単位）を返します。
+    #[cfg(feature = "tuning")]
+    pub fn linear_phase_weights(&self, phase: usize) -> (&[i16], [i16; 128], i16) {
+        let meta = &self.phase_meta[phase];
+        (self.phase_weights(phase), meta.mobility, meta.bias)
+    }
+
     #[cfg(feature = "endgame-pattern-ordering")]
     #[inline(always)]
     pub(super) fn phase_bias(&self, phase: usize) -> i16 {

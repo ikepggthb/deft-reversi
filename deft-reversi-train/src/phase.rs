@@ -115,6 +115,27 @@ pub struct Metrics {
 }
 
 impl PhaseWeights {
+    /// 既存の量子化済み線形フェーズ（1/128 石単位）から [`PhaseWeights`] を復元します（線形固定・2 段階学習用）。
+    pub fn from_quantized(
+        patterns: &[i16],
+        mobility: [i16; MOBILITY_WEIGHT_COUNT],
+        bias: i16,
+        mirror: bool,
+    ) -> Self {
+        const FIXED_SEEN: u32 = 1 << 28;
+        let to_slot = |w: i16| Slot {
+            weight: f32::from(w) / 128.0,
+            grad_squares: 0.0,
+            seen: FIXED_SEEN,
+        };
+        Self {
+            patterns: patterns.iter().copied().map(to_slot).collect(),
+            mobility: mobility.iter().copied().map(to_slot).collect(),
+            bias: to_slot(bias),
+            mirror,
+        }
+    }
+
     /// バイアスをラベル平均値で初期化し、パターン・着可能手数重みを 0 で初期化する。
     /// これにより学習初期ステップが定数オフセットではなくパターンの差を捉えることに集中できる。
     pub fn new(records: &[Record], mirror: bool) -> Self {
