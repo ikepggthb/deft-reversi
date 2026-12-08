@@ -181,13 +181,25 @@ fn screlu(x: f32) -> f32 {
 }
 
 #[inline]
-fn screlu_slope(x: f32) -> f32 {
-    if x > 0. && x < 1. { 2. * x } else { 0.01 }
+fn screlu_grad(x: f32, u: f32) -> f32 {
+    if x > 0. && x < 1. {
+        u * (2. * x)
+    } else if (x <= 0. && u < 0.) || (x >= 1. && u > 0.) {
+        u * 0.01
+    } else {
+        0.
+    }
 }
 
 #[inline]
-fn clip_slope(x: f32) -> f32 {
-    if x > 0. && x < 1. { 1. } else { 0.01 }
+fn clip_grad(x: f32, u: f32) -> f32 {
+    if x > 0. && x < 1. {
+        u
+    } else if (x <= 0. && u < 0.) || (x >= 1. && u > 0.) {
+        u * 0.01
+    } else {
+        0.
+    }
 }
 
 #[inline]
@@ -445,7 +457,7 @@ impl State {
         for r in 0..M3_DIRS {
             for j in 0..M3_SECOND {
                 g[l.output + j] += grad * pass.hidden2[r * M3_SECOND + j];
-                let d = grad * h[l.output + j] * screlu_slope(pass.pre2[r * M3_SECOND + j]);
+                let d = screlu_grad(pass.pre2[r * M3_SECOND + j], grad * h[l.output + j]);
                 g[l.b2 + j] += d;
                 for k in 0..M3_SOURCE * M3_DIRS {
                     let index = ((k / M3_SOURCE + r) % M3_DIRS) * M3_SOURCE + k % M3_SOURCE;
@@ -466,7 +478,7 @@ impl State {
         let mut input_g = [0.; M3_DIRS * M3_BLOCK];
         for r in 0..M3_DIRS {
             for j in 0..M3_BLOCK {
-                let dj = hidden_g[r * M3_BLOCK + j] * clip_slope(pass.pre[r * M3_BLOCK + j]);
+                let dj = clip_grad(pass.pre[r * M3_BLOCK + j], hidden_g[r * M3_BLOCK + j]);
                 g[l.b1 + j] += dj;
                 input_g[r * M3_BLOCK + j] = dj;
                 for k in 0..3 {
@@ -1284,7 +1296,7 @@ pub fn run(args: TrainArgs) -> Result<()> {
                 for w in &mut state.network.heads[p][..l.b1] {
                     *w = w.clamp(-127. / 64., 127. / 64.);
                 }
-                for w in &mut state.network.heads[p][l.w2..l.b2] {
+                for w in &mut state.network.heads[p][l.w2..l.output] {
                     *w = w.clamp(-15.0, 15.0);
                 }
             }
@@ -1516,6 +1528,16 @@ mod tests {
 
     #[test]
     fn sparse_adamw_paired_mirror_and_freeze_linear() {
+        // Verify one-sided leaky gradient never pushes saturated units further outward.
+        assert_eq!(screlu_grad(1.5, -1.0), 0.0);
+        assert!(screlu_grad(1.5, 1.0) > 0.0);
+        assert_eq!(screlu_grad(-0.5, 1.0), 0.0);
+        assert!(screlu_grad(-0.5, -1.0) < 0.0);
+        assert_eq!(clip_grad(1.5, -1.0), 0.0);
+        assert!(clip_grad(1.5, 1.0) > 0.0);
+        assert_eq!(clip_grad(-0.5, 1.0), 0.0);
+        assert!(clip_grad(-0.5, -1.0) < 0.0);
+
         let mut board_rng = StdRng::seed_from_u64(502);
         let asymmetric = crate::test_records(&mut board_rng, 28, 1)[0].board;
         assert_eq!(mirror_board(mirror_board(asymmetric)), asymmetric);
