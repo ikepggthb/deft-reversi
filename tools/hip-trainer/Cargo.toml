@@ -1,0 +1,17 @@
+[package]
+name = "m3-hip-trainer"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+deft_reversi_engine = { path = "../../deft-reversi-engine", features = ["tuning"] }
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = false

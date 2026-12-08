@@ -317,21 +317,70 @@ struct Position {
 }
 
 /// 計測条件ヘッダ行を生成する（中断後の再開時に同一条件であることを検証するため）。
-fn settings_line(args: &MpcArgs) -> String {
-    format!(
-        "# split={} seed={} max_depth={} exact_empties={}..={} model_bytes={}",
+fn settings_line(args: &MpcArgs) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(&args.model)?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let mut data = Vec::new();
+    if let Some(root) = &args.data {
+        for stones in 4..=63 {
+            let path = rd::path(root, stones, &args.split);
+            if path.exists() {
+                data.push((stones, rd::fingerprint(&path)?));
+            }
+        }
+    }
+    let data_digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&data)?));
+    Ok(format!(
+        "# split={} seed={} max_depth={} exact_empties={}..={} model_bytes={} model_sha256={} data_sha256={}",
         args.split,
         args.seed,
         args.max_depth,
         args.exact_empties.first,
         args.exact_empties.last,
-        fs::metadata(&args.model).map_or(0, |m| m.len())
-    )
+        bytes.len(),
+        digest,
+        data_digest
+    ))
+}
+
+#[cfg(test)]
+mod identity_test {
+    use super::*;
+    use clap::Parser;
+    #[test]
+    fn calibration_cannot_resume_against_different_weights_of_the_same_size() {
+        let dir = crate::test_dir("mpc-weight-identity");
+        let path = dir.join("model.dpr2");
+        let cli = crate::Cli::try_parse_from([
+            "train",
+            "mpc",
+            "--model",
+            path.to_str().unwrap(),
+            "--data",
+            dir.to_str().unwrap(),
+            "--out",
+            dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::Command::Mpc(args) = cli.command else {
+            unreachable!()
+        };
+        fs::write(&path, b"weight A").unwrap();
+        let before = settings_line(&args).unwrap();
+        let positions = dir.join("positions.tsv");
+        fs::write(&positions, format!("{before}\n{HEADER}\n")).unwrap();
+        fs::write(&path, b"weight B").unwrap();
+        assert_ne!(before, settings_line(&args).unwrap());
+        let error = measure(&args, &positions).unwrap_err().to_string();
+        assert!(error.contains("was measured with"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// `path` に未計測の選択局面をすべて計測し、ジョブ完了ごとに追記する（中断時のレジューム対応）。
 fn measure(args: &MpcArgs, path: &Path) -> Result<()> {
-    let settings = settings_line(args);
+    let settings = settings_line(args)?;
     let done: HashSet<(u8, usize)> = if path.exists() {
         let (found, positions) = read_positions(path)?;
         if found != settings {
@@ -341,6 +390,7 @@ fn measure(args: &MpcArgs, path: &Path) -> Result<()> {
             )
             .into());
         }
+        repair_positions_tail(path)?;
         positions.iter().map(|p| (p.empties, p.index)).collect()
     } else {
         fs::write(path, format!("{settings}\n{HEADER}\n"))?;
@@ -402,7 +452,9 @@ fn measure(args: &MpcArgs, path: &Path) -> Result<()> {
             None => Engine::new(model.clone(), EngineOptions::default().tt_mib(512))?,
         };
         let value = |engine: &mut Engine, board: Board, goal: Goal| -> Result<i32> {
-            let result = engine.search(board, &SearchRequest::new(goal))?;
+            // Calibration stores scores only. Reconstructing a verified PV
+            // after a TT hit can repeat substantial search without changing it.
+            let result = engine.search(board, &SearchRequest::new(goal).skip_pv_recovery())?;
             result.score.ok_or_else(|| "search gave no score".into())
         };
         let mut text = String::new();
@@ -506,15 +558,34 @@ fn read_positions(path: &Path) -> Result<(String, Vec<Position>)> {
     let count = lines.len();
     let mut positions = Vec::new();
     for (i, line) in lines.into_iter().enumerate() {
+        // Newline is the record commit marker. A torn values list can still
+        // parse as integers, so syntax alone cannot prove the write completed.
+        if i + 1 == count && !complete {
+            break;
+        }
         match parse_position(line) {
             Some(p) => positions.push(p),
-            None if i + 1 == count && !complete => {}
             None => return Err(format!("{}: bad line `{line}`", path.display()).into()),
         }
     }
     positions.sort_by_key(|p| (p.empties, p.index));
     positions.dedup_by_key(|p| (p.empties, p.index));
     Ok((settings, positions))
+}
+
+/// Remove an uncommitted last write before appending. Merely skipping that
+/// record while reading would concatenate the next measurement onto its prefix.
+fn repair_positions_tail(path: &Path) -> Result<()> {
+    let text = fs::read_to_string(path)?;
+    if text.ends_with('\n') {
+        return Ok(());
+    }
+    let start = text.rfind('\n').map_or(0, |i| i + 1);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(start as u64)?;
+    Ok(())
 }
 
 fn parse_position(line: &str) -> Option<Position> {
@@ -1132,6 +1203,30 @@ mod tests {
         let (settings, read) = read_positions(&path).unwrap();
         assert_eq!(settings, "# settings");
         assert_eq!(read, vec![q, p]);
+        repair_positions_tail(&path).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut more = String::new();
+        write_position(
+            &mut more,
+            &Position {
+                index: 11,
+                ..read[0].clone()
+            },
+        )
+        .unwrap();
+        file.write_all(more.trim_end_matches('\n').as_bytes())
+            .unwrap();
+        drop(file);
+        assert_eq!(read_positions(&path).unwrap().1.len(), 2);
+        repair_positions_tail(&path).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(more.as_bytes())
+            .unwrap();
+        assert_eq!(read_positions(&path).unwrap().1.len(), 3);
+        assert!(fs::read_to_string(&path).unwrap().ends_with('\n'));
         fs::write(&path, format!("{text}60\t9\t00\n")).unwrap();
         assert!(read_positions(&path).is_err());
         fs::remove_dir_all(&dir).unwrap();

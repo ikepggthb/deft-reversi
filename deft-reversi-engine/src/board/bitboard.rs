@@ -72,18 +72,22 @@ impl Board {
     }
 
     /// 手番側の石配置ビットマスクを返します。
+    #[inline(always)]
     pub fn player_bits(&self) -> u64 {
         self.player
     }
     /// 相手側の石配置ビットマスクを返します。
+    #[inline(always)]
     pub fn opponent_bits(&self) -> u64 {
         self.opponent
     }
     /// 盤面上の空きマス数を返します。
+    #[inline(always)]
     pub fn empty_count(&self) -> u8 {
         (!(self.player | self.opponent)).count_ones() as u8
     }
     /// 終局時の石差スコア（空きマスを勝者に加算するリバーシ標準ルール）を返します。
+    #[inline(always)]
     pub fn final_score(&self) -> i32 {
         let difference = self.player.count_ones() as i32 - self.opponent.count_ones() as i32;
         difference + difference.signum() * i32::from(self.empty_count())
@@ -114,6 +118,7 @@ impl Board {
         }
     }
     /// 既に計算済みの着手ビット `bit` と反転マスク `flips` を使って、検証や反転計算を省いて次局面を生成します。
+    #[inline(always)]
     pub(crate) fn after_known_move(&self, bit: u64, flips: u64) -> Self {
         Self {
             player: self.opponent ^ flips,
@@ -127,6 +132,7 @@ impl Board {
     }
 
     /// 手番側の合法手ビットマスクを計算します。
+    #[inline(always)]
     pub(crate) fn get_moves(&self) -> u64 {
         moves::get_moves(self.player, self.opponent)
     }

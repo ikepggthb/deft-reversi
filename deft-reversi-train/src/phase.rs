@@ -65,7 +65,7 @@ impl Settings {
 
 /// 重みとその AdaGrad 状態を 1 構造体にまとめ、更新時に 1 キャッシュラインで済むようにする。
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
-struct Slot {
+pub(crate) struct Slot {
     weight: f32,
     grad_squares: f32,
     /// この重みが学習サンプルで参照された回数。
@@ -74,7 +74,7 @@ struct Slot {
 
 impl Slot {
     #[inline]
-    fn update(&mut self, grad: f32, s: &Settings) {
+    pub(crate) fn update(&mut self, grad: f32, s: &Settings) {
         let grad = grad + s.l2 * self.weight;
         self.grad_squares += grad * grad;
         self.weight -= s.lr * grad / (self.grad_squares.sqrt() + 1e-8);
@@ -115,6 +115,27 @@ pub struct Metrics {
 }
 
 impl PhaseWeights {
+    /// 既存の量子化済み線形フェーズ（1/128 石単位）から [`PhaseWeights`] を復元します（線形固定・2 段階学習用）。
+    pub fn from_quantized(
+        patterns: &[i16],
+        mobility: [i16; MOBILITY_WEIGHT_COUNT],
+        bias: i16,
+        mirror: bool,
+    ) -> Self {
+        const FIXED_SEEN: u32 = 1 << 28;
+        let to_slot = |w: i16| Slot {
+            weight: f32::from(w) / 128.0,
+            grad_squares: 0.0,
+            seen: FIXED_SEEN,
+        };
+        Self {
+            patterns: patterns.iter().copied().map(to_slot).collect(),
+            mobility: mobility.iter().copied().map(to_slot).collect(),
+            bias: to_slot(bias),
+            mirror,
+        }
+    }
+
     /// バイアスをラベル平均値で初期化し、パターン・着可能手数重みを 0 で初期化する。
     /// これにより学習初期ステップが定数オフセットではなくパターンの差を捉えることに集中できる。
     pub fn new(records: &[Record], mirror: bool) -> Self {
@@ -210,6 +231,23 @@ impl PhaseWeights {
         crate::pen::for_each_read(&f.patterns, |i, _, times| {
             self.patterns[i as usize].update(grad * times as f32, s);
         });
+        self.mobility[f.mobility].update(grad, s);
+        self.bias.update(grad, s);
+    }
+
+    /// 並列パターン更新用にパターン重み配列の先頭生ポインタを返す。
+    pub(crate) fn patterns_mut_ptr(&mut self) -> *mut Slot {
+        self.patterns.as_mut_ptr()
+    }
+
+    /// チェックポイント互換性検査用にパターン重み要素数を返す。
+    pub(crate) fn pattern_len(&self) -> usize {
+        self.patterns.len()
+    }
+
+    /// 1 サンプル分のモビリティ重みとバイアスのみを更新する（パターン重みは並列更新済み）。
+    #[inline]
+    pub(crate) fn update_mobility_and_bias(&mut self, f: &Features, grad: f32, s: &Settings) {
         self.mobility[f.mobility].update(grad, s);
         self.bias.update(grad, s);
     }

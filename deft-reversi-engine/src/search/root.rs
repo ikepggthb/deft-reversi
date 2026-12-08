@@ -160,16 +160,57 @@ impl RootSearch {
         spec: SearchSpec,
         prediction: i32,
     ) -> Result<Line, Aborted> {
-        if spec.depth <= 10 {
+        if (spec.exact && spec.depth <= 10) || (!spec.exact && spec.depth <= 5) {
             return self.window(context, spec, -64, 64);
         }
-        let radius = if spec.exact {
-            (10 - i32::from(self.position.board.empty_count())).max(2 + prediction.rem_euclid(2))
-        } else if spec.depth > 16 {
-            2
-        } else {
-            6
-        };
+        if spec.exact {
+            let exact_stable = !context.runtime.selective();
+            // 終局スコアは常に偶数のため、予測値を偶数へ丸めて `[center - 1, center + 1]`（奇数境界）で探索します。
+            let center = prediction & !1;
+            let mut alpha = (center - 1).max(-64);
+            let mut beta = (center + 1).min(64);
+            let mut delta = 2;
+            let mut lower_bound = -64;
+            let mut upper_bound = 64;
+            for _ in 0..8 {
+                if alpha >= beta {
+                    alpha = -64;
+                    beta = 64;
+                }
+                let best = self.window(context, spec, alpha, beta)?;
+                let score = best.score;
+                if (score <= -64 && alpha == -64) || (score >= 64 && beta == 64) {
+                    return Ok(best);
+                }
+                if score <= alpha {
+                    let upper_even = score.min(alpha) & !1;
+                    if exact_stable {
+                        upper_bound = upper_bound.min(upper_even);
+                        if lower_bound >= upper_bound {
+                            return Ok(best);
+                        }
+                    }
+                    beta = (upper_even + 1).min(64);
+                    alpha = (upper_even - delta + 1).max(-64);
+                    delta = (delta * 2).min(128);
+                } else if score >= beta {
+                    let lower_even = (score.max(beta) + 1) & !1;
+                    if exact_stable {
+                        lower_bound = lower_bound.max(lower_even);
+                        if lower_bound >= upper_bound {
+                            return Ok(best);
+                        }
+                    }
+                    alpha = (lower_even - 1).max(-64);
+                    beta = (lower_even + delta - 1).min(64);
+                    delta = (delta * 2).min(128);
+                } else {
+                    return Ok(best);
+                }
+            }
+            return self.window(context, spec, -64, 64);
+        }
+        let radius = if spec.depth > 16 { 2 } else { 3 };
         let mut score = prediction;
         let mut best = Line::leaf(score);
         for retry in 0..10 {
@@ -177,7 +218,7 @@ impl RootSearch {
             let width = retry.max(1) * radius;
             let (mut left, mut right) = (width, width);
             loop {
-                let (alpha, beta) = aspiration_window(score, left, right, spec.exact);
+                let (alpha, beta) = aspiration_window(score, left, right, false);
                 let (alpha, beta) = (alpha.max(-64), beta.min(64));
                 if alpha >= beta {
                     break;
@@ -265,7 +306,7 @@ impl RootSearch {
             } else {
                 spec.depth >= tree::SPLIT_DEPTH
             };
-        if split && context.runtime.pool.can_offer(&context.ancestors) {
+        if split {
             let bounds = reuse.then(|| Arc::new(Mutex::new(self.bounds)));
             let line = context.split(
                 self.position,
@@ -277,6 +318,7 @@ impl RootSearch {
                 },
                 best,
                 bounds.clone(),
+                false,
             )?;
             if let Some(bounds) = bounds {
                 self.bounds = *parallel::lock(&bounds);

@@ -2,9 +2,9 @@
 
 /// 有効なマスインデックス（0..64）に該当しない「手なし / 無効座標」を表す定数です。
 pub const NO_COORD: u8 = 65;
-#[cfg(test)]
+#[allow(dead_code)]
 pub use coordinates::*;
-#[cfg(test)]
+#[allow(dead_code)]
 mod coordinates {
     pub const A1: u8 = 0;
     pub const B1: u8 = 1;

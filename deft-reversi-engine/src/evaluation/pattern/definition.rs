@@ -1,119 +1,38 @@
-//! 11 種類の評価パターン（各 4 回転 = 計 44 個の特徴量）と、3 進数インデックス変換テーブルをコンパイル時に定義します。
+//! 14 種類の線形評価パターン（各 4 回転 = 計 56 特徴量）をコンパイル時に定義します。
+//! M3（`Direct128PwB6W2_16`）では線形テーブルと同一の 14 パターン（586,116 状態/方向）を NN 入力にも直接使用します。
 
 use crate::board::pos::*;
 
-/// `X` がパターンに属するマスを表す 8×8 テキスト定義です（A1 から H8 の行優先順）。
-pub const PATTERN_FEATURES: [&str; N_PATTERNS] = [
-    concat!(
-        "X.XXXX.X\n",
-        "..XXXX..\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        "XXXXXXXX\n",
-        ".X....X.\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        "X......X\n",
-        "XXXXXXXX\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        "........\n",
-        "........\n",
-        "XXXXXXXX\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        "........\n",
-        "........\n",
-        "........\n",
-        "XXXXXXXX\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        "XXX.....\n",
-        "XXX.....\n",
-        "XXX.....\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        "XXXX....\n",
-        "XXX.....\n",
-        "XX......\n",
-        "X.......\n",
-        "........\n",
-        "........\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        "XX..X...\n",
-        "XX.X....\n",
-        "..X.....\n",
-        ".X......\n",
-        "X.......\n",
-        "........\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        ".....X..\n",
-        "....X...\n",
-        "...X....\n",
-        "..X.....\n",
-        ".X......\n",
-        "X.......\n",
-        "........\n",
-        "........",
-    ),
-    concat!(
-        "......X.\n",
-        ".....X..\n",
-        "....X...\n",
-        "...X....\n",
-        "..X.....\n",
-        ".X......\n",
-        "X.......\n",
-        "........",
-    ),
-    concat!(
-        ".......X\n",
-        "......X.\n",
-        ".....X..\n",
-        "....X...\n",
-        "...X....\n",
-        "..X.....\n",
-        ".X......\n",
-        "X.......",
-    ),
+/// 14 種類の評価パターンの座標並び（回転 0 の向き、先頭が 3 進数の最上位桁）。
+pub const PATTERN_COORDS: [&[u8]; N_PATTERNS] = [
+    // 0: edge+2X (10)
+    &[A1, B1, C1, D1, E1, F1, G1, H1, B2, G2],
+    // 1: 2行目＋両角 (10)
+    &[A2, B2, C2, D2, E2, F2, G2, H2, A1, H1],
+    // 2: 3行目 (8)
+    &[A3, B3, C3, D3, E3, F3, G3, H3],
+    // 3: 4行目 (8)
+    &[A4, B4, C4, D4, E4, F4, G4, H4],
+    // 4: 対角8＋2C (10)
+    &[H1, G2, F3, E4, D5, C6, B7, A8, G1, H2],
+    // 5: 対角7＋2隅 (9)
+    &[G1, F2, E3, D4, C5, B6, A7, H1, A8],
+    // 6: 対角6＋2C＋X (9)
+    &[F1, E2, D3, C4, B5, A6, G1, A7, B2],
+    // 7: 対角5＋2X (7)
+    &[E1, D2, C3, B4, A5, G2, B7],
+    // 8: 角三角 (10)
+    &[D1, C2, B3, A4, A1, B1, C1, A2, B2, A3],
+    // 9: 辺＋内側4 (10)
+    &[A1, C1, D1, E1, F1, H1, C2, D2, E2, F2],
+    // 10: 中央の斜めのブロック (10)
+    &[A1, B2, F4, E5, F5, D6, E6, F6, G6, F7],
+    // 11: 4隅と隣のC・X (10)
+    &[A1, H1, A2, H2, B3, G3, B7, G7, A8, H8],
+    // 12: cross (10)
+    &[A1, B1, A2, B2, C2, B3, C3, D3, C4, D4],
+    // 13: anvil (10)
+    &[C1, D1, E1, F1, D2, E2, C3, D3, E3, F3],
 ];
 
 /// 3 のべき乗テーブル（`3^0` .. `3^10`）です。
@@ -123,8 +42,66 @@ pub const POW3: [usize; 11] = [1, 3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 590
 pub const MAX_PATTERN_SQUARE: usize = 10;
 /// 盤面 90 度回転の数（4 方向）です。
 pub const N_ROTATIONS: usize = 4;
-/// パターンの種類数（11 種類）です。
-pub const N_PATTERNS: usize = 11;
+/// 評価パターンの種類数（14 種類）です。
+pub const N_PATTERNS: usize = 14;
+
+/// NN 入力に使うパターンの種類数です（線形と同じ 14 種類）。
+pub const NN_PATTERN_COUNT: usize = 14;
+/// NN 入力の特徴量総数です（14 × 4 回転 = 56）。
+pub const NN_FEATURE_COUNT: usize = NN_PATTERN_COUNT * N_ROTATIONS;
+
+/// `(線形パターン番号, 3進インデックスの除数, NNテーブルサイズ)` の対応表です。
+pub const NN_PATTERN_MAP: [(usize, u16, usize); NN_PATTERN_COUNT] = [
+    (0, 1, POW3[10]),
+    (1, 1, POW3[10]),
+    (2, 1, POW3[8]),
+    (3, 1, POW3[8]),
+    (4, 1, POW3[10]),
+    (5, 1, POW3[9]),
+    (6, 1, POW3[9]),
+    (7, 1, POW3[7]),
+    (8, 1, POW3[10]),
+    (9, 1, POW3[10]),
+    (10, 1, POW3[10]),
+    (11, 1, POW3[10]),
+    (12, 1, POW3[10]),
+    (13, 1, POW3[10]),
+];
+
+/// NN パターンごとのテーブルサイズです。
+pub const NN_TABLE_SIZES: [usize; NN_PATTERN_COUNT] = {
+    let mut out = [0; NN_PATTERN_COUNT];
+    let mut i = 0;
+    while i < NN_PATTERN_COUNT {
+        out[i] = NN_PATTERN_MAP[i].2;
+        i += 1;
+    }
+    out
+};
+
+/// NN パターンごとのフラット埋め込み表オフセットです。
+pub const NN_OFFSETS: [usize; NN_PATTERN_COUNT] = {
+    let mut out = [0; NN_PATTERN_COUNT];
+    let mut off = 0;
+    let mut i = 0;
+    while i < NN_PATTERN_COUNT {
+        out[i] = off;
+        off += NN_TABLE_SIZES[i];
+        i += 1;
+    }
+    out
+};
+
+/// NN 埋め込み表の総状態数（147,582）です。
+pub const TOTAL_NN_WEIGHTS: usize = {
+    let mut total = 0;
+    let mut i = 0;
+    while i < NN_PATTERN_COUNT {
+        total += NN_TABLE_SIZES[i];
+        i += 1;
+    }
+    total
+};
 
 /// 1 つのパターン種別における 4 回転分のマス座標リストです。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,70 +110,49 @@ pub struct CoordToFeature {
     pub feature_coord: [[u8; MAX_PATTERN_SQUARE]; N_ROTATIONS],
 }
 
-/// 全 11 パターンの座標定義テーブル（コンパイル時生成）です。
+/// 全 14 パターンの座標定義テーブル（コンパイル時生成）です。
 pub const FEATURE_COORD: [CoordToFeature; N_PATTERNS] = build_coord_to_features();
 
-/// 8×8 テキスト表現から全パターンの座標定義テーブルを生成します。
+/// 座標リスト定義から全パターンの 4 回転座標テーブルを生成します。
 pub const fn build_coord_to_features() -> [CoordToFeature; N_PATTERNS] {
     let mut result = [CoordToFeature::EMPTY; N_PATTERNS];
     let mut pattern_idx = 0;
 
     while pattern_idx < N_PATTERNS {
-        result[pattern_idx] = build_coord_to_feature(PATTERN_FEATURES[pattern_idx]);
+        result[pattern_idx] = build_coord_to_feature_coords(PATTERN_COORDS[pattern_idx]);
         pattern_idx += 1;
     }
 
     result
 }
 
-/// 1 つのパターンとその 4 回転方向の座標リストを生成します。
-///
-/// `X` はパターン対象マス、`.` は非対象マス、ASCII 空白文字は無視されます。
-/// どの回転方向でも A1→H8 の走査順を保つことで、3 進インデックスの重み対応が回転間で一致します。
-pub const fn build_coord_to_feature(pattern: &str) -> CoordToFeature {
-    let bytes = pattern.as_bytes();
+/// 1 つのパターンの座標並びから 4 回転分の座標リストを生成します。
+pub const fn build_coord_to_feature_coords(coords: &[u8]) -> CoordToFeature {
+    if coords.len() > MAX_PATTERN_SQUARE {
+        panic!("pattern contains too many feature squares");
+    }
     let mut result = CoordToFeature::EMPTY;
-    let mut byte_idx = 0;
-    let mut square = 0;
-
-    while byte_idx < bytes.len() {
-        match bytes[byte_idx] {
-            b'X' => {
-                if square >= N_BOARD_SQUARES {
-                    panic!("pattern contains more than 64 squares");
-                }
-                if result.n_squares as usize >= MAX_PATTERN_SQUARE {
-                    panic!("pattern contains too many feature squares");
-                }
-
-                let feature_square_idx = result.n_squares as usize;
-                let coord = square as u8;
-                let mut rotation = 0;
-                while rotation < N_ROTATIONS {
-                    result.feature_coord[rotation][feature_square_idx] =
-                        rotate_coord(coord, rotation);
-                    rotation += 1;
-                }
-
-                result.n_squares += 1;
-                square += 1;
-            }
-            b'.' => {
-                if square >= N_BOARD_SQUARES {
-                    panic!("pattern contains more than 64 squares");
-                }
-                square += 1;
-            }
-            b' ' | b'\n' | b'\r' | b'\t' => {}
-            _ => panic!("pattern contains an invalid character"),
+    let mut i = 0;
+    while i < coords.len() {
+        let coord = coords[i];
+        if coord as usize >= N_BOARD_SQUARES {
+            panic!("pattern coordinate out of range");
         }
-        byte_idx += 1;
+        let mut prev = 0;
+        while prev < i {
+            if coords[prev] == coord {
+                panic!("pattern contains duplicate square");
+            }
+            prev += 1;
+        }
+        let mut rotation = 0;
+        while rotation < N_ROTATIONS {
+            result.feature_coord[rotation][i] = rotate_coord(coord, rotation);
+            rotation += 1;
+        }
+        i += 1;
     }
-
-    if square != N_BOARD_SQUARES {
-        panic!("pattern must describe exactly 64 squares");
-    }
-
+    result.n_squares = coords.len() as u8;
     result
 }
 
@@ -221,7 +177,7 @@ impl CoordToFeature {
 }
 
 // -----------------------------------------------------------
-pub const MAX_SQUARE_FEATURES: usize = 11;
+pub const MAX_SQUARE_FEATURES: usize = 17;
 pub const N_BOARD_SQUARES: usize = 64;
 
 /// 1 つのマスが影響を与える特徴量と、その 3 進重み（`3^k`）の組です。
@@ -263,6 +219,18 @@ impl SquareFeature {
 
 /// `pattern_idx` ごとの 3 進テーブルサイズ（`3^{n_squares}`）です。
 pub const PATTERN_TABLE_SIZES: [usize; N_PATTERNS] = build_pattern_table_sizes();
+/// `pattern_idx` ごとのフラット重み配列オフセットです。
+pub const PATTERN_OFFSETS: [usize; N_PATTERNS] = {
+    let mut out = [0; N_PATTERNS];
+    let mut off = 0;
+    let mut i = 0;
+    while i < N_PATTERNS {
+        out[i] = off;
+        off += PATTERN_TABLE_SIZES[i];
+        i += 1;
+    }
+    out
+};
 /// 1 フェーズあたりの全パターン重みの総数です。
 pub const TOTAL_PATTERN_WEIGHTS: usize = build_total_pattern_weights();
 
@@ -330,139 +298,20 @@ const fn build_square_to_features() -> [SquareFeatures; N_BOARD_SQUARES] {
 mod tests {
     use super::*;
 
-    // 生成ロジックの正しさを検証するため、以前の手書きテーブルをテスト内に残しています。
-    #[cfg(test)]
-    const EXPECTED_FEATURE_COORD: [CoordToFeature; N_PATTERNS] = [
-        // 1
-        CoordToFeature {
-            n_squares: 10,
-            feature_coord: [
-                [A1, C1, D1, E1, F1, H1, C2, D2, E2, F2],
-                [A8, A6, A5, A4, A3, A1, B6, B5, B4, B3],
-                [H8, F8, E8, D8, C8, A8, F7, E7, D7, C7],
-                [H1, H3, H4, H5, H6, H8, G3, G4, G5, G6],
-            ],
-        },
-        // 2
-        CoordToFeature {
-            n_squares: 10,
-            feature_coord: [
-                [A1, B1, C1, D1, E1, F1, G1, H1, B2, G2],
-                [A8, A7, A6, A5, A4, A3, A2, A1, B7, B2],
-                [H8, G8, F8, E8, D8, C8, B8, A8, G7, B7],
-                [H1, H2, H3, H4, H5, H6, H7, H8, G2, G7],
-            ],
-        },
-        // 3
-        CoordToFeature {
-            n_squares: 10,
-            feature_coord: [
-                [A1, H1, A2, B2, C2, D2, E2, F2, G2, H2],
-                [A8, A1, B8, B7, B6, B5, B4, B3, B2, B1],
-                [H8, A8, H7, G7, F7, E7, D7, C7, B7, A7],
-                [H1, H8, G1, G2, G3, G4, G5, G6, G7, G8],
-            ],
-        },
-        // 4
-        CoordToFeature {
-            n_squares: 8,
-            feature_coord: [
-                [A3, B3, C3, D3, E3, F3, G3, H3, NO_COORD, NO_COORD],
-                [C8, C7, C6, C5, C4, C3, C2, C1, NO_COORD, NO_COORD],
-                [H6, G6, F6, E6, D6, C6, B6, A6, NO_COORD, NO_COORD],
-                [F1, F2, F3, F4, F5, F6, F7, F8, NO_COORD, NO_COORD],
-            ],
-        },
-        // 5
-        CoordToFeature {
-            n_squares: 8,
-            feature_coord: [
-                [A4, B4, C4, D4, E4, F4, G4, H4, NO_COORD, NO_COORD],
-                [D8, D7, D6, D5, D4, D3, D2, D1, NO_COORD, NO_COORD],
-                [H5, G5, F5, E5, D5, C5, B5, A5, NO_COORD, NO_COORD],
-                [E1, E2, E3, E4, E5, E6, E7, E8, NO_COORD, NO_COORD],
-            ],
-        },
-        // 6
-        CoordToFeature {
-            n_squares: 9,
-            feature_coord: [
-                [A1, B1, C1, A2, B2, C2, A3, B3, C3, NO_COORD],
-                [A8, A7, A6, B8, B7, B6, C8, C7, C6, NO_COORD],
-                [H8, G8, F8, H7, G7, F7, H6, G6, F6, NO_COORD],
-                [H1, H2, H3, G1, G2, G3, F1, F2, F3, NO_COORD],
-            ],
-        },
-        // 7
-        CoordToFeature {
-            n_squares: 10,
-            feature_coord: [
-                [A1, B1, C1, D1, A2, B2, C2, A3, B3, A4],
-                [A8, A7, A6, A5, B8, B7, B6, C8, C7, D8],
-                [H8, G8, F8, E8, H7, G7, F7, H6, G6, H5],
-                [H1, H2, H3, H4, G1, G2, G3, F1, F2, E1],
-            ],
-        },
-        // 8
-        CoordToFeature {
-            n_squares: 9,
-            feature_coord: [
-                [A1, B1, E1, A2, B2, D2, C3, B4, A5, NO_COORD],
-                [A8, A7, A4, B8, B7, B5, C6, D7, E8, NO_COORD],
-                [H8, G8, D8, H7, G7, E7, F6, G5, H4, NO_COORD],
-                [H1, H2, H5, G1, G2, G4, F3, E2, D1, NO_COORD],
-            ],
-        },
-        // 9
-        CoordToFeature {
-            n_squares: 6,
-            feature_coord: [
-                [
-                    F1, E2, D3, C4, B5, A6, NO_COORD, NO_COORD, NO_COORD, NO_COORD,
-                ],
-                [
-                    A3, B4, C5, D6, E7, F8, NO_COORD, NO_COORD, NO_COORD, NO_COORD,
-                ],
-                [
-                    C8, D7, E6, F5, G4, H3, NO_COORD, NO_COORD, NO_COORD, NO_COORD,
-                ],
-                [
-                    H6, G5, F4, E3, D2, C1, NO_COORD, NO_COORD, NO_COORD, NO_COORD,
-                ],
-            ],
-        },
-        // 10
-        CoordToFeature {
-            n_squares: 7,
-            feature_coord: [
-                [G1, F2, E3, D4, C5, B6, A7, NO_COORD, NO_COORD, NO_COORD],
-                [A2, B3, C4, D5, E6, F7, G8, NO_COORD, NO_COORD, NO_COORD],
-                [B8, C7, D6, E5, F4, G3, H2, NO_COORD, NO_COORD, NO_COORD],
-                [H7, G6, F5, E4, D3, C2, B1, NO_COORD, NO_COORD, NO_COORD],
-            ],
-        },
-        // 11
-        CoordToFeature {
-            n_squares: 8,
-            feature_coord: [
-                [H1, G2, F3, E4, D5, C6, B7, A8, NO_COORD, NO_COORD],
-                [A1, B2, C3, D4, E5, F6, G7, H8, NO_COORD, NO_COORD],
-                [A8, B7, C6, D5, E4, F3, G2, H1, NO_COORD, NO_COORD],
-                [H8, G7, F6, E5, D4, C3, B2, A1, NO_COORD, NO_COORD],
-            ],
-        },
-    ];
     #[test]
-    fn generated_coordinates_match_the_previous_hand_written_table() {
-        assert_eq!(FEATURE_COORD, EXPECTED_FEATURE_COORD);
+    fn builds_all_patterns_with_the_expected_number_of_squares() {
+        let expected = [10, 10, 8, 8, 10, 9, 9, 7, 10, 10, 10, 10, 10, 10];
+        for (pattern, expected) in FEATURE_COORD.iter().zip(expected) {
+            assert_eq!(pattern.n_squares, expected);
+        }
+        assert_eq!(TOTAL_PATTERN_WEIGHTS, 586_116);
+        assert_eq!(TOTAL_NN_WEIGHTS, 586_116);
     }
 
     #[test]
-    fn builds_all_patterns_with_the_expected_number_of_squares() {
-        let expected = [10, 10, 10, 8, 8, 9, 10, 9, 6, 7, 8];
-
-        for (pattern, expected) in FEATURE_COORD.iter().zip(expected) {
-            assert_eq!(pattern.n_squares, expected);
+    fn nn_division_mapping_matches_linear_table_sizes() {
+        for &(lin_p, div, nn_size) in &NN_PATTERN_MAP {
+            assert_eq!(PATTERN_TABLE_SIZES[lin_p], nn_size * usize::from(div));
         }
     }
 

@@ -28,6 +28,9 @@ pub struct EvalArgs {
     /// 並列実行するスレッド数。
     #[arg(short, long)]
     threads: Option<usize>,
+    /// MAE に加えて RMSE と鏡映ずれ（`|eval(b) - eval(mirror(b))|`）も表示する。
+    #[arg(long)]
+    details: bool,
 }
 
 /// 各石数と各モデルについて、予測スコアと正解ラベルの平均絶対誤差（MAE、石単位）を計算して表示する。
@@ -49,8 +52,11 @@ pub fn run(args: EvalArgs) -> Result<()> {
     for_each_parallel(&stones, threads, |&s| {
         let mut records = rd::read(&rd::path(&args.data, s, &args.split), s)?;
         records.truncate(args.limit.unwrap_or(usize::MAX));
-        let errors = models.iter().map(|m| mae(m, &records)).collect::<Vec<_>>();
-        rows.lock().unwrap().push((s, records.len(), errors));
+        let stats = models
+            .iter()
+            .map(|m| metrics(m, &records, args.details))
+            .collect::<Vec<_>>();
+        rows.lock().unwrap().push((s, records.len(), stats));
         Ok(())
     })?;
     let mut rows = rows.into_inner().unwrap();
@@ -58,21 +64,41 @@ pub fn run(args: EvalArgs) -> Result<()> {
 
     print!("{:>6} {:>10}", "stones", "positions");
     for i in 0..models.len() {
-        print!(" {:>9}", format!("model {}", i + 1));
+        if args.details {
+            print!(
+                " {:>9} {:>9} {:>9}",
+                format!("m{} mae", i + 1),
+                "rmse",
+                "mirror"
+            );
+        } else {
+            print!(" {:>9}", format!("model {}", i + 1));
+        }
     }
     println!();
-    for (s, n, errors) in &rows {
+    for (s, n, stats) in &rows {
         print!("{s:>6} {n:>10}");
-        for e in errors {
-            print!(" {e:>9.3}");
+        for st in stats {
+            if args.details {
+                print!(" {:>9.3} {:>9.3} {:>9.3}", st.mae, st.rmse, st.mirror);
+            } else {
+                print!(" {:>9.3}", st.mae);
+            }
         }
         println!();
     }
     let total: usize = rows.iter().map(|r| r.1).sum();
     print!("{:>6} {total:>10}", "mean");
     for i in 0..models.len() {
-        let mean = rows.iter().map(|r| r.2[i]).sum::<f64>() / rows.len().max(1) as f64;
-        print!(" {mean:>9.3}");
+        let count = rows.len().max(1) as f64;
+        let mean_mae = rows.iter().map(|r| r.2[i].mae).sum::<f64>() / count;
+        if args.details {
+            let mean_rmse = (rows.iter().map(|r| r.2[i].mse).sum::<f64>() / count).sqrt();
+            let mean_mirror = rows.iter().map(|r| r.2[i].mirror).sum::<f64>() / count;
+            print!(" {mean_mae:>9.3} {mean_rmse:>9.3} {mean_mirror:>9.3}");
+        } else {
+            print!(" {mean_mae:>9.3}");
+        }
     }
     println!();
     for (i, path) in args.model.iter().enumerate() {
@@ -81,10 +107,38 @@ pub fn run(args: EvalArgs) -> Result<()> {
     Ok(())
 }
 
-fn mae(model: &PatternModel, records: &[rd::Record]) -> f64 {
-    records
-        .iter()
-        .map(|r| f64::from((model.evaluate(&r.board) - i32::from(r.value)).abs()))
-        .sum::<f64>()
-        / records.len().max(1) as f64
+struct EvalMetrics {
+    mae: f64,
+    mse: f64,
+    rmse: f64,
+    mirror: f64,
+}
+
+fn metrics(model: &PatternModel, records: &[rd::Record], include_mirror: bool) -> EvalMetrics {
+    let mut abs_sum = 0.0;
+    let mut sq_sum = 0.0;
+    let mut mir_sum = 0.0;
+    for r in records {
+        let pred = model.evaluate(&r.board);
+        let err = f64::from(pred - i32::from(r.value));
+        abs_sum += err.abs();
+        sq_sum += err * err;
+        if include_mirror {
+            let mirrored = deft_reversi_engine::Board::from_bits(
+                r.board.player_bits().swap_bytes(),
+                r.board.opponent_bits().swap_bytes(),
+            )
+            .expect("vertical reflection preserves disjointness");
+            let pred_m = model.evaluate(&mirrored);
+            mir_sum += f64::from((pred - pred_m).abs());
+        }
+    }
+    let n = records.len().max(1) as f64;
+    let mse = sq_sum / n;
+    EvalMetrics {
+        mae: abs_sum / n,
+        mse,
+        rmse: mse.sqrt(),
+        mirror: mir_sum / n,
+    }
 }

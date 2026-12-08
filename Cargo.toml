@@ -1,7 +1,8 @@
 [workspace]
 members = ["deft-reversi-engine", "deft-reversi-book", "deft-reversi-train", "deft-reversi-cli", "deft-reversi-desktop"]
 # The web application still uses the legacy API and requires migration.
-exclude = ["deft-reversi-web"]
+# tools/hip-trainer requires AMD ROCm (hipcc) and is built standalone.
+exclude = ["deft-reversi-web", "tools/hip-trainer"]
 resolver = "2"
 
 # Versions are per crate (see README.md).

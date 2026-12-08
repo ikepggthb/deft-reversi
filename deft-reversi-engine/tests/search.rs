@@ -230,12 +230,12 @@ fn configuration_is_validated() {
 #[test]
 fn parallel_matches_serial_at_fixed_depth() {
     let board = Board::new();
-    let serial = engine(1).search(board, &depth(8)).unwrap();
-    let parallel = engine(4).search(board, &depth(8)).unwrap();
+    let serial = engine(1).search(board, &depth(10)).unwrap();
+    let parallel = engine(4).search(board, &depth(10)).unwrap();
     assert_eq!(serial.score, parallel.score);
     assert_eq!(parallel.stop_reason, StopReason::Completed);
-    // Assignment can fail if a helper is still releasing its previous mailbox;
-    // on a fresh pool this position offers enough work for at least one split.
+    // On a fresh pool this position offers enough work for at least one helper
+    // to join a split before the master finishes.
     assert!(parallel.stats.splits > 0);
     assert!(parallel.stats.helper_jobs > 0);
 }
@@ -384,7 +384,7 @@ fn selective_preparation_cannot_supply_the_exact_final_score() {
         let mut engine = engine(threads);
         engine
             .set_probcut_rules(
-                (12..=13)
+                (12..=14)
                     .map(|empties| ProbCutRule {
                         exact: true,
                         depth: empties,
@@ -397,12 +397,12 @@ fn selective_preparation_cannot_supply_the_exact_final_score() {
                     .collect(),
             )
             .unwrap();
-        // Fourteen empties: ProbCut runs only at null-window nodes, and the
-        // thirteen-empty children after the first one are searched so. The
-        // expected value is a solve without any ProbCut rule (the plain
-        // minimax reference is too slow at fourteen empties).
+        // Fifteen empties: ProbCut runs only at null-window nodes, and the
+        // fourteen-empty children after the first one are searched so (exact
+        // preparation disables ProbCut below fourteen empties). The expected
+        // value is a solve without any ProbCut rule.
         for seed in [3, 7, 11] {
-            let board = position(seed, 14);
+            let board = position(seed, 15);
             let mut plain =
                 Engine::new(model(), EngineOptions::default().threads(1).tt_mib(1)).unwrap();
             plain.set_probcut_rules(Vec::new()).unwrap();
@@ -511,22 +511,25 @@ fn selective_midgame_recovers_a_warm_pv_without_changing_the_result() {
 
 #[test]
 fn stopping_after_selective_preparation_does_not_report_exact() {
-    // Exact preparation stops endgame ProbCut below thirteen empties; a rule at
-    // thirteen makes it search the same tree as the selective request.
-    let board = position(3, 14);
+    // Exact preparation stops endgame ProbCut below fourteen empties and starts
+    // at 83%; a rule at fourteen makes it search the same tree as the selective
+    // request.
+    let board = position(3, 15);
     let mut engine = engine(1);
     engine
         .set_probcut_rules(vec![ProbCutRule {
             exact: true,
-            depth: 13,
-            empties: 13,
+            depth: 14,
+            empties: 14,
             shallow_depth: 0,
             slope: 1.0,
             intercept: 0.0,
             deviation: 0.0,
         }])
         .unwrap();
-    let preparation = exact().selectivity(Selectivity::Percent85);
+    let preparation = exact()
+        .selectivity(Selectivity::Percent83)
+        .node_limit(u64::MAX);
     let prepared = engine.search(board, &preparation).unwrap();
     assert_eq!(prepared.stop_reason, StopReason::Completed);
     engine.clear_tt().unwrap();
@@ -538,7 +541,7 @@ fn stopping_after_selective_preparation_does_not_report_exact() {
     assert_eq!(
         stopped.kind,
         Some(ResultKind::Endgame {
-            selectivity: Selectivity::Percent85
+            selectivity: Selectivity::Percent83
         })
     );
     assert_eq!(stopped.score, prepared.score);

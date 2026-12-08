@@ -7,6 +7,7 @@
 mod book;
 mod book_view;
 mod display;
+mod evaluate;
 mod flipsight;
 mod game;
 mod game_clock;
@@ -50,6 +51,8 @@ enum Command {
     Book(book::BookArgs),
     /// OBF 形式の問題集ファイルを読み込み、全局面を探索して表形式で表示する。
     Solve(solve::SolveArgs),
+    /// OBF 局面の静的評価値と、評価処理の所要時間を表示する。
+    Evaluate(evaluate::EvaluateArgs),
     /// 棋譜を解析し、実際に打たれた手と最善手を比較する。
     Review(review::ReviewArgs),
     /// エンジン同士を自己対戦させ、棋譜を書き出す。
@@ -251,6 +254,7 @@ fn main() {
         Command::Play(args) => play::run(args),
         Command::Book(args) => book::run(args),
         Command::Solve(args) => solve::run(args),
+        Command::Evaluate(args) => evaluate::run(args),
         Command::Review(args) => review::run(args),
         Command::SelfPlay(args) => self_play::run(args),
         Command::Gtp(args) => gtp::run(args),

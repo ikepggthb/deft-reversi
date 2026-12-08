@@ -3,10 +3,20 @@
 //! 置換表（TT：一度調べた局面の再利用）、ETC（Enhanced Transposition Cutoff：子局面を事前に置換表で調べて
 //! 枝刈りする手法）、確定石による上界枝刈り、Multi-ProbCut（MPC：浅い探索から枝刈りを統計予測する手法）、
 //! YBWC 並列分割、および葉近傍の簡易探索（`simple_search`）を統合しています。
+//!
+//! ## 出典
+//!
+//! - Null-Window 専用探索経路での親・子置換表プリフェッチ、`cut_node` 追跡による All-node の評価オーダリング省略、
+//!   および空き 13 マスでのスレッドローカル Deep キャッシュ ETC は、
+//!   [Neural Reversi](https://github.com/natsutteatsuiyone/neural-reversi)（GPL-3.0-or-later）の `search/pvs.rs`・`move_list/ordering.rs` に基づいています。
+use super::endgame::endgame_ordering as fast_endgame_ordering;
 use super::endgame::parity::odd_regions;
 use super::*;
 use crate::board::CORNERS;
+use crate::board::flip::BoardFlipCtx;
+use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
+
 // 中盤ノードは残り深さ 4 手（4 プライ）まで並列分割を許可します。
 // 終盤完全読み直前の浅い準備イテレーションでスレッドが遊ばないようにするためです。
 pub(super) const SPLIT_DEPTH: u8 = 4;
@@ -15,27 +25,28 @@ pub(super) const SPLIT_DEPTH: u8 = 4;
 /// 14 マス未満ではルートだけ分割可能で、ローカル終盤ソルバ（`LOCAL_END_MAX`）は分割しません。
 pub(super) const SPLIT_EMPTIES: u8 = 10;
 /// 最終完全読みステージで YBWC 分割を行う最小空きマス数をスレッド数に応じて返します。
-/// スレッド数が多い環境では常に空きスレッドが存在するため、小さすぎる分割はハンドオフと合流（join）の
-/// オーバーヘッドが並列化の削減効果を上回ります（20 スレッド FFO 40-59 で 14→17 により 10% 高速化、
-/// 4 スレッドでは 14 が最速でした。選択ステージは枝刈りが強いため `SPLIT_EMPTIES` を維持します）。
 pub(super) fn split_empties(threads: usize) -> u8 {
     if threads < 8 {
         SPLIT_EMPTIES
     } else {
-        13 + threads.min(16) as u8 / 4
+        12 + threads.min(16) as u8 / 4
     }
 }
+
+/// 公開レジストリへ事前に分割点を登録しておく上限数です（20 スレッド時の Late-Join 供給用）。
+const PROACTIVE_SPLIT_LIMIT: usize = 48;
 /// Null-Window（幅 1 の窓）の中盤ノードでこの深さ未満なら置換表をスキップし、`ORDERED_SEARCH_DEPTH` 未満なら
-/// ムーブオーダリング（候補手の並び替え）もスキップします（旧 `SWITCH_SIMPLE_SEARCH_LEVEL` / `SWITCH_NEGAALPHA_SEARCH_LEVEL` 相当）。
-/// 小型ニューラルネット併用時は 4 と 3 が最速でした（線形評価のみでは 5 と 3）。
+/// ムーブオーダリング（候補手の並び替え）もスキップします。
 pub(super) const SIMPLE_SEARCH_DEPTH: u8 = 4;
 pub(super) const ORDERED_SEARCH_DEPTH: u8 = 3;
+/// Null-Window の中盤ノードで子 TT 事前照会（ETC）を行う最小深さです。
+pub(super) const MIDGAME_ETC_DEPTH: u8 = SIMPLE_SEARCH_DEPTH + 2;
 /// 静的評価からの回帰予測値が現在の探索境界のこのマージン（石数）以内に収まるときだけ
-/// ProbCut の浅い探索を実行します（Egaroucid は 4、小型ニューラルネット併用評価向けに上界マージンを調整済みです）。
+/// ProbCut の浅い探索を実行します。
 const PROBCUT_MIDGAME_UPPER_MARGIN: f64 = 8.0;
 const PROBCUT_EXACT_UPPER_MARGIN: f64 = 2.0;
 const PROBCUT_LOWER_MARGIN: f64 = 4.0;
-/// 終盤ノード（13 マス以上〜汎用探索木）のムーブオーダリング重みです。
+/// 終盤ノード（汎用探索木）のムーブオーダリング重みです。
 struct OrderingWeights {
     mobility: i32,
     corner: i32,
@@ -57,19 +68,20 @@ impl Context {
         cuts: Vec<Arc<Padded<AtomicBool>>>,
     ) -> Self {
         Self {
+            node_limited: runtime.control.node_limit.is_some(),
             runtime,
             stats: SearchStats::default(),
             ancestors,
             cuts,
             end_cache: EndgameCache::default(),
             #[cfg(feature = "endgame-pattern-ordering")]
-            end_ordering: [None; 3],
+            end_ordering: [None; 2],
         }
     }
     /// 現在のステージにおいて完全読みノードが並列分割を行う最小空きマス数を返します。
     pub(super) fn exact_split_empties(&self) -> u8 {
         if self.runtime.selective() {
-            SPLIT_EMPTIES
+            (super::endgame::LOCAL_END_MAX + 2).max(SPLIT_EMPTIES)
         } else {
             self.runtime.split_empties
         }
@@ -79,7 +91,20 @@ impl Context {
         self.runtime.control.check() || self.cuts.iter().any(|cut| cut.load(Ordering::Acquire))
     }
     /// ノード訪問時に呼び出し、中断チェックとノード数上限の予約を行います。
+    #[inline(always)]
     pub(super) fn enter(&mut self) -> Result<(), Aborted> {
+        if !self.node_limited {
+            if self.stats.nodes & 255 == 0 && self.aborted() {
+                return Err(Aborted);
+            }
+            self.stats.nodes += 1;
+            return Ok(());
+        }
+        self.enter_limited()
+    }
+    #[cold]
+    #[inline(never)]
+    fn enter_limited(&mut self) -> Result<(), Aborted> {
         // 停止要求・時間制限のポーリングは負荷軽減のため 256 ノードごとに間引きますが、
         // ハードなノード上限（`node_limit`）は訪問ノードごとに厳密に 1 ずつ予約します。
         if self.stats.nodes & 255 == 0 && self.aborted() {
@@ -101,34 +126,908 @@ impl Context {
         self.stats.nodes += 1;
         Ok(())
     }
-    /// 差分評価状態を用いて静的評価値を計算します。
+    /// 差分評価状態を用いて静的評価値を計算します（スレッドローカル評価キャッシュを使用）。
+    #[inline(never)]
     pub(super) fn evaluate(&mut self, board: Board, state: &EvalState) -> i32 {
         self.stats.evaluations += 1;
-        self.runtime.model.evaluate_state(&board, state)
+        let (slot, cached) = self.end_cache.eval.probe(board, true);
+        let raw = if let Some(raw) = cached {
+            raw
+        } else {
+            let (raw, _) = self.runtime.model.evaluate_raw_indices_and_moves(
+                &board,
+                state.current_indices(),
+                true,
+            );
+            self.end_cache.eval.store(slot, board, raw, true);
+            raw
+        };
+        ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
     }
     /// 静的評価値と、そのモビリティ計算で副産物として得られた合法手ビットマスクを返します。
+    #[inline(never)]
     pub(super) fn evaluate_and_moves(&mut self, board: Board, state: &EvalState) -> (i32, u64) {
         self.stats.evaluations += 1;
-        self.runtime.model.evaluate_state_and_moves(&board, state)
+        let (slot, cached) = self.end_cache.eval.probe(board, true);
+        let (raw, moves) = if let Some(raw) = cached {
+            (raw, board.get_moves())
+        } else {
+            let (raw, moves) = self.runtime.model.evaluate_raw_indices_and_moves(
+                &board,
+                state.current_indices(),
+                true,
+            );
+            self.end_cache.eval.store(slot, board, raw, true);
+            (raw, moves)
+        };
+        (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
     }
-    /// 子ノードで `EvalState` の差分更新が必要かを判定します（完全読みローカル領域では不要な場合が多いです）。
+    /// 子ノードで `EvalState` の差分更新が必要かを判定します（完全読みローカル領域・空き 13 マス狭域では不要です）。
+    #[inline(always)]
     fn child_needs_eval(&self, board: Board, exact: bool, narrow: bool) -> bool {
         if !exact {
             return true;
         }
         let empties = board.empty_count();
-        if empties > super::endgame::LOCAL_END_MAX + 1 {
+        if empties > super::endgame::LOCAL_END_MAX + 2 {
             return true;
         }
         let selective = self.runtime.selective();
-        if empties == super::endgame::LOCAL_END_MAX + 1 {
-            // 空き 13 マスの広域窓子ノードはムーブオーダリングで状態を使います。
-            // 実験的パターンオーダリング有効時は狭域入口でもキャッシュの種まきに使います。
-            return !narrow || selective || cfg!(feature = "endgame-pattern-ordering");
+        if empties > super::endgame::LOCAL_END_MAX {
+            // 空き 13〜14 マスの子（空き 12〜13 マス）は、狭域完全読みまたは準備ステージの 13 空き直行パスでは EvalState 不要です。
+            let direct_13 =
+                !selective || super::endgame::LOCAL_END_MAX + 1 < self.runtime.endgame_probcut_min;
+            return !narrow || !direct_13 || cfg!(feature = "endgame-pattern-ordering");
         }
         selective
     }
+
+    /// Null-Window（幅 1 の窓 `[alpha, alpha + 1]`）専用の高速探索ノードです。
+    /// PV（`Line`、272 バイト）の構築や固定配列のゼロ初期化を省き、スコア（`i32`）だけを返します。
+    pub(super) fn nws_node(
+        &mut self,
+        board: Board,
+        state: Option<&EvalState>,
+        alpha: i32,
+        spec: SearchSpec,
+        cut_node: bool,
+    ) -> Result<i32, Aborted> {
+        let beta = alpha + 1;
+        let SearchSpec {
+            depth,
+            exact,
+            probcut: allow_probcut,
+        } = spec;
+
+        if !exact && (1..SIMPLE_SEARCH_DEPTH).contains(&depth) {
+            let owned;
+            let st = match state {
+                Some(s) => s,
+                None => {
+                    owned = EvalState::from_board(board);
+                    &owned
+                }
+            };
+            return self.simple_search(board, st, alpha, depth, allow_probcut);
+        }
+
+        self.enter()?;
+        let empties = board.empty_count();
+        if exact
+            && empties <= super::endgame::LOCAL_END_MAX
+            && (!self.runtime.selective() || empties < self.runtime.endgame_probcut_min)
+        {
+            #[cfg(feature = "endgame-pattern-ordering")]
+            if empties == super::endgame::LOCAL_END_MAX
+                && let Some(st) = state
+            {
+                self.end_ordering[1] = Some((board, *st));
+            }
+            return self.tail_score_entered(board, alpha, beta);
+        }
+
+        if exact
+            && let Some(score) =
+                crate::board::stability::null_window_upper_with_empties(board, empties, alpha)
+        {
+            self.stats.stability_cuts += 1;
+            return Ok(score);
+        }
+
+        #[cfg(not(feature = "endgame-pattern-ordering"))]
+        if exact
+            && empties == super::endgame::LOCAL_END_MAX + 1
+            && (!self.runtime.selective() || empties < self.runtime.endgame_probcut_min)
+            && !self.node_limited
+            && (!self.runtime.parallel
+                || self.exact_split_empties() > super::endgame::LOCAL_END_MAX + 1)
+        {
+            return self.nws_13_exact(board, alpha, spec);
+        }
+
+        if depth == 0 {
+            self.stats.leaves += 1;
+            let owned;
+            let st = match state {
+                Some(s) => s,
+                None => {
+                    owned = EvalState::from_board(board);
+                    &owned
+                }
+            };
+            return Ok(self.evaluate(board, st));
+        }
+
+        // 親 TT のメモリレイテンシを合法手生成の後ろへ隠すため先にプリフェッチします。
+        let (tt_idx, tt_sig) = self.runtime.table.slot(board);
+        self.runtime.table.prefetch_index(tt_idx);
+
+        let moves = board.get_moves();
+        if moves == 0 {
+            if board.get_opponent_moves() == 0 {
+                self.stats.leaves += 1;
+                return Ok(board.final_score());
+            }
+            let passed_state = state.map(EvalState::passed);
+            return self
+                .nws_node(
+                    board.board_after_pass(),
+                    passed_state.as_ref(),
+                    -beta,
+                    spec,
+                    !cut_node,
+                )
+                .map(|s| -s);
+        }
+
+        let player = board.player_bits();
+        let opponent = board.opponent_bits();
+        let flip_ctx = BoardFlipCtx::new(player, opponent);
+
+        let selective = self.runtime.selective();
+        let use_main_etc = if exact {
+            empties > super::endgame::LOCAL_END_MAX + 1
+                || (empties == super::endgame::LOCAL_END_MAX + 1
+                    && selective
+                    && super::endgame::LOCAL_END_MAX >= self.runtime.endgame_probcut_min)
+        } else {
+            depth >= MIDGAME_ETC_DEPTH
+        };
+        let use_local_etc = exact
+            && empties == super::endgame::LOCAL_END_MAX + 1
+            && (!selective || super::endgame::LOCAL_END_MAX < self.runtime.endgame_probcut_min);
+
+        let mut raw_candidates = [const { MaybeUninit::<Candidate>::uninit() }; 64];
+        let mut child_tt_slots = [const { MaybeUninit::<(usize, u64)>::uninit() }; 64];
+        let mut raw_count = 0usize;
+        let mut remaining = moves;
+        while remaining != 0 {
+            let sq = remaining.trailing_zeros() as usize;
+            let bit = 1u64 << sq;
+            remaining &= remaining - 1;
+            let flips = flip_ctx.flip1(sq);
+            if flips == opponent {
+                self.stats.leaves += 1;
+                return Ok(64);
+            }
+            if use_main_etc {
+                let child = board.after_known_move(bit, flips);
+                let c_slot = self.runtime.table.slot(child);
+                self.runtime.table.prefetch_index(c_slot.0);
+                // SAFETY: 合法手数は最大 64 です。
+                unsafe {
+                    child_tt_slots.get_unchecked_mut(raw_count).write(c_slot);
+                }
+            }
+            // SAFETY: 合法手数は最大 64 です。
+            unsafe {
+                raw_candidates
+                    .get_unchecked_mut(raw_count)
+                    .write(Candidate {
+                        square: Square::lowest(bit),
+                        flips,
+                        ordering: 0,
+                    });
+            }
+            raw_count += 1;
+        }
+
+        let quality = if allow_probcut {
+            self.runtime.quality.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let exact_children = exact && empties <= self.runtime.endgame_probcut_min;
+        let store_quality = if exact_children { 0 } else { quality };
+        let cached = self.runtime.table.get_slot(tt_idx, tt_sig);
+        let mut known_lower = -64;
+        if let Some(entry) = cached {
+            self.stats.tt_hits += 1;
+            if fits(entry, spec, store_quality) {
+                let lower = i32::from(entry.lower);
+                let upper = i32::from(entry.upper);
+                if upper <= alpha {
+                    self.stats.tt_cuts += 1;
+                    return Ok(upper);
+                }
+                if lower >= beta || lower == upper {
+                    self.stats.tt_cuts += 1;
+                    return Ok(lower);
+                }
+                known_lower = lower;
+            }
+        }
+
+        // 子 TT / スレッドローカル Deep キャッシュによる ETC（Enhanced Transposition Cutoff）
+        // SAFETY: `0..raw_count` はすべて初期化済みです。
+        let candidates_slice = unsafe {
+            std::slice::from_raw_parts_mut(raw_candidates.as_mut_ptr() as *mut Candidate, raw_count)
+        };
+        let mut count = raw_count;
+        let mut skipped_upper = -65;
+
+        if use_main_etc {
+            let mut write = 0usize;
+            for i in 0..raw_count {
+                let cand = candidates_slice[i];
+                // SAFETY: `use_main_etc` 時は `0..raw_count` の `child_tt_slots` が初期化済みです。
+                let (c_idx, c_sig) = unsafe { child_tt_slots.get_unchecked(i).assume_init() };
+                if let Some(entry) = self.runtime.table.get_slot(c_idx, c_sig)
+                    && entry.exact_mode == exact
+                    && entry.depth == depth - 1
+                {
+                    let lower = -i32::from(entry.upper);
+                    let upper = -i32::from(entry.lower);
+                    let usable = if exact_children {
+                        entry.quality == 0
+                    } else {
+                        entry.quality == quality
+                            || (exact
+                                && (entry.quality == 0
+                                    || (quality != 0 && entry.quality > quality)))
+                    };
+                    if usable {
+                        if lower >= beta {
+                            self.stats.tt_cuts += 1;
+                            self.store_nws_at(
+                                tt_idx,
+                                tt_sig,
+                                lower.max(known_lower),
+                                alpha,
+                                beta,
+                                cand.square.index(),
+                                spec,
+                                store_quality,
+                            );
+                            return Ok(lower);
+                        }
+                        if upper <= alpha {
+                            self.stats.tt_cuts += 1;
+                            skipped_upper = skipped_upper.max(upper);
+                            continue;
+                        }
+                        known_lower = known_lower.max(lower);
+                    }
+                }
+                candidates_slice[write] = cand;
+                write += 1;
+            }
+            count = write;
+            if count == 0 {
+                let score = skipped_upper.max(known_lower);
+                self.store_nws_at(tt_idx, tt_sig, score, alpha, beta, 64, spec, store_quality);
+                return Ok(score);
+            }
+        } else if use_local_etc {
+            let mut write = 0usize;
+            for i in 0..raw_count {
+                let cand = candidates_slice[i];
+                let child = board.after_known_move(cand.square.bit(), cand.flips);
+                if let Some(child_score) = self.end_cache.deep_fail_low(child, -beta) {
+                    let score = -child_score;
+                    self.stats.tt_cuts += 1;
+                    self.store_nws_at(
+                        tt_idx,
+                        tt_sig,
+                        score.max(known_lower),
+                        alpha,
+                        beta,
+                        cand.square.index(),
+                        spec,
+                        store_quality,
+                    );
+                    return Ok(score);
+                }
+                candidates_slice[write] = cand;
+                write += 1;
+            }
+            count = write;
+        }
+
+        let mut owned_state: Option<EvalState> = None;
+        macro_rules! ensure_state {
+            () => {{
+                match state {
+                    Some(s) => s,
+                    None => owned_state.get_or_insert_with(|| EvalState::from_board(board)),
+                }
+            }};
+        }
+
+        if allow_probcut && selective && (!exact || empties >= self.runtime.endgame_probcut_min) {
+            let st = ensure_state!();
+            if let Some(score) = self.probcut(board, st, depth, alpha, beta, exact)? {
+                return Ok(score);
+            }
+        }
+
+        let candidates = &mut candidates_slice[..count];
+        let child_spec = SearchSpec {
+            depth: depth - 1,
+            ..spec
+        };
+        let update_child_eval = self.child_needs_eval(board, exact, true);
+
+        // 1 手確定時の即座探索（オーダリング不要）
+        if count == 1 {
+            let cand = candidates[0];
+            let child_board = board.after_known_move(cand.square.bit(), cand.flips);
+            let child_state = if update_child_eval {
+                Some(ensure_state!().played(cand.square.bit(), cand.flips))
+            } else {
+                None
+            };
+            let score = -self.nws_node(
+                child_board,
+                child_state.as_ref(),
+                -beta,
+                child_spec,
+                !cut_node,
+            )?;
+            let final_score = score.max(skipped_upper).max(known_lower);
+            let best_sq = if score >= beta {
+                self.stats.beta_cuts += 1;
+                cand.square.index()
+            } else {
+                64
+            };
+            self.store_nws_at(
+                tt_idx,
+                tt_sig,
+                final_score,
+                alpha,
+                beta,
+                best_sq,
+                spec,
+                store_quality,
+            );
+            return Ok(final_score);
+        }
+
+        // 置換表に記録された最善手（および終盤では次善手）をオーダリング前に先行探索します。
+        let tt_move = cached.map_or(64, |e| e.best);
+        let second = cached.map_or(64, |e| e.second);
+        let mut best_score = -65;
+        let mut best_sq = 64u8;
+        let mut tt_move_tried = false;
+        let mut remaining_count = count;
+
+        for (pass, try_move) in [(0usize, tt_move), (1usize, second)] {
+            if pass == 1 && (!exact || remaining_count <= 1 || try_move == tt_move) {
+                break;
+            }
+            if try_move < 64 {
+                let mut found = None;
+                for (i, c) in candidates[..remaining_count].iter().enumerate() {
+                    if c.square.index() == try_move {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                if let Some(index) = found {
+                    let cand = candidates[index];
+                    remaining_count -= 1;
+                    candidates[index] = candidates[remaining_count];
+                    let child_board = board.after_known_move(cand.square.bit(), cand.flips);
+                    let child_state = if update_child_eval {
+                        Some(ensure_state!().played(cand.square.bit(), cand.flips))
+                    } else {
+                        None
+                    };
+                    let score = -self.nws_node(
+                        child_board,
+                        child_state.as_ref(),
+                        -beta,
+                        child_spec,
+                        !cut_node,
+                    )?;
+                    if score >= beta {
+                        self.stats.beta_cuts += 1;
+                        let final_score = score.max(known_lower);
+                        self.store_nws_at(
+                            tt_idx,
+                            tt_sig,
+                            final_score,
+                            alpha,
+                            beta,
+                            cand.square.index(),
+                            spec,
+                            store_quality,
+                        );
+                        return Ok(final_score);
+                    }
+                    if score > best_score {
+                        best_score = score;
+                    }
+                    tt_move_tried = true;
+                }
+            }
+        }
+
+        let rem = &mut candidates[..remaining_count];
+
+        if remaining_count > 1 {
+            let tt_priority = if exact { ORDERING.tt } else { 1 << 8 };
+            if !exact {
+                if !cut_node && depth <= 5 {
+                    score_fast_ordering(board, rem, second, tt_priority);
+                } else {
+                    let st: &EvalState = ensure_state!();
+                    for cand in rem.iter_mut() {
+                        let bit = cand.square.bit();
+                        let child = board.after_known_move(bit, cand.flips);
+                        let mut ord =
+                            self.midgame_ordering(st, child, bit, cand.flips, alpha, depth)?;
+                        if cand.square.index() == second {
+                            ord += tt_priority / 2;
+                        }
+                        cand.ordering = ord;
+                    }
+                }
+            } else if empties <= super::endgame::LOCAL_END_MAX + 1 {
+                // 空き 13 マスの狭域終盤ノードは高速なモビリティ＋隅確定石オーダリングのみ用います。
+                score_fast_ordering(board, rem, second, tt_priority);
+            } else {
+                // All-node（`!cut_node`）では全手を探索する可能性が高いため、
+                // 浅い空きマス域（22 空き以下）、TT 手が fail-low 済み、または静的評価が alpha を下回る場合は
+                // 重い評価関数オーダリングを省きます。
+                let skip_eval_ordering = !cut_node
+                    && (empties <= 22 || tt_move_tried || {
+                        let st: &EvalState = ensure_state!();
+                        self.evaluate(board, st) + 4 < alpha
+                    });
+                if skip_eval_ordering {
+                    score_fast_ordering(board, rem, second, tt_priority);
+                } else {
+                    let st: &EvalState = ensure_state!();
+                    for cand in rem.iter_mut() {
+                        let bit = cand.square.bit();
+                        let child = board.after_known_move(bit, cand.flips);
+                        let mut ord = self
+                            .narrow_endgame_ordering(st, child, bit, cand.flips, empties, alpha)?;
+                        if cand.square.index() == second {
+                            ord += tt_priority / 2;
+                        }
+                        cand.ordering = ord;
+                    }
+                }
+            }
+        }
+
+        let can_split = self.runtime.parallel
+            && child_spec.probcut
+            && if exact {
+                empties >= self.exact_split_empties()
+            } else {
+                depth >= SPLIT_DEPTH
+            };
+
+        let mut index = 0usize;
+        while index < remaining_count {
+            let searched_eldest = tt_move_tried || index > 0;
+            if can_split
+                && searched_eldest
+                && remaining_count - index >= 2
+                && (self.runtime.pool.can_offer(&self.ancestors)
+                    || (exact && self.runtime.pool.open_splits() < PROACTIVE_SPLIT_LIMIT))
+            {
+                let st = *ensure_state!();
+                let split_line = self.split(
+                    Position { board, state: st },
+                    rem[index..].to_vec(),
+                    (alpha, beta),
+                    child_spec,
+                    Line::leaf(best_score),
+                    None,
+                    cut_node,
+                )?;
+                let final_score = split_line.score.max(skipped_upper).max(known_lower);
+                let sq = match split_line.actions[0] {
+                    Some(Action::Place(s)) if final_score >= beta => s.index(),
+                    _ => 64,
+                };
+                self.store_nws_at(
+                    tt_idx,
+                    tt_sig,
+                    final_score,
+                    alpha,
+                    beta,
+                    sq,
+                    spec,
+                    store_quality,
+                );
+                return Ok(final_score);
+            }
+            if remaining_count - index > 1 {
+                pick_best(rem, index);
+            }
+            let cand = rem[index];
+            index += 1;
+            let child_board = board.after_known_move(cand.square.bit(), cand.flips);
+            let child_state = if update_child_eval {
+                Some(ensure_state!().played(cand.square.bit(), cand.flips))
+            } else {
+                None
+            };
+            let score = -self.nws_node(
+                child_board,
+                child_state.as_ref(),
+                -beta,
+                child_spec,
+                !cut_node,
+            )?;
+            if score > best_score {
+                best_score = score;
+                if score >= beta {
+                    self.stats.beta_cuts += 1;
+                    best_sq = cand.square.index();
+                    break;
+                }
+            }
+        }
+
+        if self.runtime.control.reason.load(Ordering::Relaxed) != 0
+            || (!self.cuts.is_empty() && self.aborted())
+        {
+            return Err(Aborted);
+        }
+        let final_score = best_score.max(skipped_upper).max(known_lower);
+        self.store_nws_at(
+            tt_idx,
+            tt_sig,
+            final_score,
+            alpha,
+            beta,
+            if final_score >= beta { best_sq } else { 64 },
+            spec,
+            store_quality,
+        );
+        Ok(final_score)
+    }
+
+    /// 空き 13 マスの厳密 Null-Window 専用パスです。
+    /// 子盤面と `child.get_moves()` を 1 度だけ計算し、[`ordered_fast`](super::endgame::ordered_fast) へ
+    /// 直接受け渡すことで、`nws_node` 再帰・`tail_score_entered`・二重の合法手生成・`Empties` 再構築を省きます。
+    #[cfg(not(feature = "endgame-pattern-ordering"))]
+    #[inline(never)]
+    fn nws_13_exact(&mut self, board: Board, alpha: i32, spec: SearchSpec) -> Result<i32, Aborted> {
+        use super::endgame::parity::Empties;
+        use super::endgame::{endgame_ordering_sq, ordered_fast};
+        use crate::board::flip::flip_square;
+
+        #[derive(Clone, Copy)]
+        struct Move13 {
+            child: Board,
+            next_moves: u64,
+            ordering: i32,
+            square: u8,
+        }
+
+        let beta = alpha + 1;
+        let (tt_idx, tt_sig) = self.runtime.table.slot(board);
+        self.runtime.table.prefetch_index(tt_idx);
+
+        let moves = board.get_moves();
+        if moves == 0 {
+            if board.get_opponent_moves() == 0 {
+                self.stats.leaves += 1;
+                return Ok(board.final_score());
+            }
+            let passed = board.board_after_pass();
+            self.enter()?;
+            if let Some(score) = crate::board::stability::null_window_upper_with_empties(
+                passed,
+                super::endgame::LOCAL_END_MAX + 1,
+                -beta,
+            ) {
+                self.stats.stability_cuts += 1;
+                return Ok(-score);
+            }
+            return self.nws_13_exact(passed, -beta, spec).map(|s| -s);
+        }
+
+        let player = board.player_bits();
+        let opponent = board.opponent_bits();
+        let cached = self.runtime.table.get_slot(tt_idx, tt_sig);
+        let mut known_lower = -64;
+        if let Some(entry) = cached {
+            self.stats.tt_hits += 1;
+            if fits(entry, spec, 0) {
+                let lower = i32::from(entry.lower);
+                let upper = i32::from(entry.upper);
+                if upper <= alpha {
+                    self.stats.tt_cuts += 1;
+                    return Ok(upper);
+                }
+                if lower >= beta || lower == upper {
+                    self.stats.tt_cuts += 1;
+                    return Ok(lower);
+                }
+                known_lower = lower;
+            }
+        }
+
+        self.end_cache.prepare(self.runtime.threads);
+        let empties_13 = Empties::from_mask(!(player | opponent));
+
+        if moves.is_power_of_two() {
+            let sq = moves.trailing_zeros() as usize;
+            let flips = flip_square(sq, player, opponent);
+            if flips == opponent {
+                self.stats.leaves += 1;
+                return Ok(64);
+            }
+            let child = board.after_known_move(moves, flips);
+            let next_moves = child.get_moves();
+            let mut child_nodes = 1u64;
+            let score = -ordered_fast(
+                child,
+                -beta,
+                next_moves,
+                empties_13.without(sq),
+                &mut self.end_cache,
+                &mut child_nodes,
+            );
+            let prev_bucket = self.stats.nodes >> 8;
+            self.stats.nodes += child_nodes;
+            if (self.stats.nodes >> 8) != prev_bucket && self.aborted() {
+                return Err(Aborted);
+            }
+            let final_score = score.max(known_lower);
+            let best_sq = if score >= beta {
+                self.stats.beta_cuts += 1;
+                sq as u8
+            } else {
+                64
+            };
+            self.store_nws_at(tt_idx, tt_sig, final_score, alpha, beta, best_sq, spec, 0);
+            return Ok(final_score);
+        }
+
+        let flip_ctx = BoardFlipCtx::new(player, opponent);
+        let mut items = [const { MaybeUninit::<Move13>::uninit() }; 13];
+        let mut count = 0usize;
+        let mut rem_moves = moves;
+        while rem_moves != 0 {
+            let sq = rem_moves.trailing_zeros() as usize;
+            let bit = 1u64 << sq;
+            rem_moves &= rem_moves - 1;
+            let flips = flip_ctx.flip1(sq);
+            if flips == opponent {
+                self.stats.leaves += 1;
+                return Ok(64);
+            }
+            let child = board.after_known_move(bit, flips);
+            // SAFETY: 空き 13 マスでは合法手数は最大 13 です。
+            unsafe {
+                items.get_unchecked_mut(count).write(Move13 {
+                    child,
+                    next_moves: 0,
+                    ordering: 0,
+                    square: sq as u8,
+                });
+            }
+            count += 1;
+        }
+        // SAFETY: `0..count` はすべて初期化済みです。
+        let list =
+            unsafe { std::slice::from_raw_parts_mut(items.as_mut_ptr() as *mut Move13, count) };
+
+        // スレッドローカル Deep キャッシュによる ETC（子盤面をそのまま再利用します）。
+        for mv in list.iter() {
+            if let Some(child_score) = self.end_cache.deep_fail_low(mv.child, -beta) {
+                let score = -child_score;
+                self.stats.tt_cuts += 1;
+                self.store_nws_at(
+                    tt_idx,
+                    tt_sig,
+                    score.max(known_lower),
+                    alpha,
+                    beta,
+                    mv.square,
+                    spec,
+                    0,
+                );
+                return Ok(score);
+            }
+        }
+
+        let tt_move = cached.map_or(64, |e| e.best);
+        let mut best_score = -65;
+        let mut best_sq = 64u8;
+        let mut rem_count = count;
+
+        if tt_move < 64 {
+            let mut found = None;
+            for (i, mv) in list[..rem_count].iter().enumerate() {
+                if mv.square == tt_move {
+                    found = Some(i);
+                    break;
+                }
+            }
+            if let Some(index) = found {
+                let mv = list[index];
+                rem_count -= 1;
+                list[index] = list[rem_count];
+                let next_moves = mv.child.get_moves();
+                let mut child_nodes = 1u64;
+                let score = -ordered_fast(
+                    mv.child,
+                    -beta,
+                    next_moves,
+                    empties_13.without(usize::from(mv.square)),
+                    &mut self.end_cache,
+                    &mut child_nodes,
+                );
+                let prev_bucket = self.stats.nodes >> 8;
+                self.stats.nodes += child_nodes;
+                if (self.stats.nodes >> 8) != prev_bucket && self.aborted() {
+                    return Err(Aborted);
+                }
+                if score >= beta {
+                    self.stats.beta_cuts += 1;
+                    let final_score = score.max(known_lower);
+                    self.store_nws_at(tt_idx, tt_sig, final_score, alpha, beta, mv.square, spec, 0);
+                    return Ok(final_score);
+                }
+                best_score = score;
+            }
+        }
+
+        let rem = &mut list[..rem_count];
+        if rem_count == 1 {
+            let mv = rem[0];
+            let next_moves = mv.child.get_moves();
+            let mut child_nodes = 1u64;
+            let score = -ordered_fast(
+                mv.child,
+                -beta,
+                next_moves,
+                empties_13.without(usize::from(mv.square)),
+                &mut self.end_cache,
+                &mut child_nodes,
+            );
+            let prev_bucket = self.stats.nodes >> 8;
+            self.stats.nodes += child_nodes;
+            if (self.stats.nodes >> 8) != prev_bucket && self.aborted() {
+                return Err(Aborted);
+            }
+            if score > best_score {
+                best_score = score;
+                if score >= beta {
+                    self.stats.beta_cuts += 1;
+                    best_sq = mv.square;
+                }
+            }
+        } else if rem_count > 1 {
+            let second = cached.map_or(64, |e| e.second);
+            for mv in rem.iter_mut() {
+                let next_moves = mv.child.get_moves();
+                mv.next_moves = next_moves;
+                let mut ord = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
+                if mv.square == second {
+                    ord += ORDERING.tt / 2;
+                }
+                mv.ordering = ord;
+            }
+            for from in 0..rem_count {
+                let mv = unsafe {
+                    let first = rem.as_mut_ptr().add(from);
+                    let end = first.add(rem_count - from);
+                    let mut best = first;
+                    let mut best_ord = (*first).ordering;
+                    let mut ptr = first.add(1);
+                    while ptr < end {
+                        let ord = (*ptr).ordering;
+                        if ord > best_ord {
+                            best_ord = ord;
+                            best = ptr;
+                        }
+                        ptr = ptr.add(1);
+                    }
+                    let chosen = *best;
+                    *best = *first;
+                    chosen
+                };
+                let mut child_nodes = 1u64;
+                let score = -ordered_fast(
+                    mv.child,
+                    -beta,
+                    mv.next_moves,
+                    empties_13.without(usize::from(mv.square)),
+                    &mut self.end_cache,
+                    &mut child_nodes,
+                );
+                let prev_bucket = self.stats.nodes >> 8;
+                self.stats.nodes += child_nodes;
+                if (self.stats.nodes >> 8) != prev_bucket && self.aborted() {
+                    return Err(Aborted);
+                }
+                if score > best_score {
+                    best_score = score;
+                    if score >= beta {
+                        self.stats.beta_cuts += 1;
+                        best_sq = mv.square;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.runtime.control.reason.load(Ordering::Relaxed) != 0
+            || (!self.cuts.is_empty() && self.aborted())
+        {
+            return Err(Aborted);
+        }
+        let final_score = best_score.max(known_lower);
+        self.store_nws_at(
+            tt_idx,
+            tt_sig,
+            final_score,
+            alpha,
+            beta,
+            if final_score >= beta { best_sq } else { 64 },
+            spec,
+            0,
+        );
+        Ok(final_score)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn store_nws_at(
+        &mut self,
+        tt_idx: usize,
+        tt_sig: u64,
+        score: i32,
+        alpha: i32,
+        beta: i32,
+        best_move: u8,
+        spec: SearchSpec,
+        quality: u8,
+    ) {
+        let (lower, upper) = if score <= alpha {
+            (-64, score as i8)
+        } else if score >= beta {
+            (score as i8, 64)
+        } else {
+            (score as i8, score as i8)
+        };
+        let entry = Entry {
+            lower,
+            upper,
+            depth: spec.depth,
+            quality,
+            best: best_move,
+            second: 64,
+            generation: self.runtime.generation,
+            exact_mode: spec.exact,
+        };
+        self.runtime.table.store_slot(tt_idx, tt_sig, entry);
+    }
+
     /// 汎用探索ノード（PVS / Alpha-Beta）のエントリポイントです。
+    /// Null-Window（`beta - alpha == 1`）の場合は軽量な [`nws_node`](Self::nws_node) へ委譲します。
     pub(super) fn node(
         &mut self,
         position: Position,
@@ -136,26 +1035,18 @@ impl Context {
         mut beta: i32,
         spec: SearchSpec,
     ) -> Result<Line, Aborted> {
+        if beta - alpha == 1 {
+            return self
+                .nws_node(position.board, Some(&position.state), alpha, spec, true)
+                .map(Line::leaf);
+        }
         let Position { board, state } = position;
         let SearchSpec {
             depth,
             exact,
             probcut: allow_probcut,
         } = spec;
-        // 浅い Null-Window 中盤ノードは置換表をスキップして軽量探索へ流します。
-        if !exact && beta - alpha == 1 && (1..SIMPLE_SEARCH_DEPTH).contains(&depth) {
-            return self
-                .simple_search(position, alpha, depth, allow_probcut)
-                .map(Line::leaf);
-        }
         self.enter()?;
-        if exact && beta - alpha == 1 && board.empty_count() <= super::endgame::LOCAL_END_MAX {
-            #[cfg(feature = "endgame-pattern-ordering")]
-            if board.empty_count() == super::endgame::LOCAL_END_MAX {
-                self.end_ordering[2] = Some((board, state));
-            }
-            return self.tail_score_entered(board, alpha, beta).map(Line::leaf);
-        }
         if exact && board.empty_count() <= super::endgame::TAIL_EMPTIES {
             return self.tail_entered(board, alpha, beta);
         }
@@ -190,7 +1081,7 @@ impl Context {
         } else {
             0
         };
-        let cached = self.probe_tables(board, spec, quality, beta - alpha > 1);
+        let cached = self.probe_tables(board, spec, quality, true);
         let mut known_lower = -64;
         if let Some(entry) = cached {
             self.stats.tt_hits += 1;
@@ -213,19 +1104,6 @@ impl Context {
                 known_lower = lower;
             }
         }
-        if exact
-            && beta - alpha == 1
-            && let Some(score) = crate::board::stability::null_window_upper(board, alpha)
-        {
-            self.stats.stability_cuts += 1;
-            return Ok(Line::leaf(score));
-        }
-        if allow_probcut
-            && let Some(score) = self.probcut(board, state, depth, alpha, beta, exact)?
-        {
-            return Ok(Line::leaf(score));
-        }
-        // 候補手リストは最大 64 要素の固定配列で持ち、ノードごとのヒープ割り当てを避けます。
         let mut candidates = [Candidate {
             square: Square::lowest(1),
             flips: 0,
@@ -254,8 +1132,6 @@ impl Context {
             depth: depth - 1,
             ..spec
         };
-        // 子 TT カットオフ（ETC）で安価に枝刈りできるものを先に処理してから、置換表に記録された最善手の探索へ進みます。
-        // 残りの手はこの時点ではまだ評価関数を通していません。
         let tt_move = cached.map_or(64, |e| e.best);
         let preferred =
             if let Some(index) = (0..count).find(|&i| candidates[i].square.index() == tt_move) {
@@ -323,9 +1199,8 @@ impl Context {
         self.store_node_line(board, &best, window, spec, quality);
         Ok(best)
     }
+
     /// `board` に対応する置換表エントリを取得します。
-    /// 広域の完全読み窓の場合は PV 専用テーブルも参照し、両方適合すれば窓が狭い方（より情報が正確な方）を優先します。
-    // この関数と続く 3 つのヘルパーは `node` の一部であり、1 スレッド時 0.6% の呼び出しコストを避けるためインライン化しています。
     #[inline(always)]
     fn probe_tables(
         &self,
@@ -356,9 +1231,8 @@ impl Context {
             _ => pv.or(main),
         }
     }
-    /// Enhanced Transposition Cutoff（ETC）：すべての局面を実際に展開する前に子局面をメイン置換表で事前照会し、
-    /// 探索が必要な手だけを `candidates` に詰めて、その個数とスキップした手の最大上界を返します。
-    /// 1 手でもベータカットが確定した場合はそのスコアで即座に `Break` します。
+
+    /// 広域窓ノード向けの Enhanced Transposition Cutoff（ETC）です。
     #[inline(always)]
     fn child_tt_pass(
         &mut self,
@@ -372,14 +1246,15 @@ impl Context {
         let SearchSpec { depth, exact, .. } = spec;
         let mut count = 0;
         let mut skipped_upper = -65;
+        let flip_ctx = BoardFlipCtx::new(board.player_bits(), board.opponent_bits());
         while moves != 0 {
-            let bit = moves.isolate_lowest_one();
+            let sq = moves.trailing_zeros() as usize;
+            let bit = 1u64 << sq;
             moves &= moves - 1;
-            let flips = board.flip_mask(bit);
-            // 空き 13 マス以下の Null-Window 子ノードはローカル終盤キャッシュだけに存在するため、
-            // メイン置換表での照会は無駄になります。パス中に窓が狭まる可能性があるため毎手判定します。
+            let flips = flip_ctx.flip1(sq);
             let probe = if exact {
-                board.empty_count() > 12 + 2 * u8::from(bounds.beta - bounds.alpha == 1)
+                board.empty_count()
+                    > super::endgame::LOCAL_END_MAX + u8::from(bounds.beta - bounds.alpha == 1)
             } else {
                 depth >= 4
             };
@@ -387,16 +1262,13 @@ impl Context {
                 && let Some(entry) = self.runtime.table.get(board.after_known_move(bit, flips))
                 && entry.exact_mode == exact
                 && entry.depth == depth - 1
-                && entry.quality == quality
+                && (entry.quality == quality || (exact && entry.quality == 0))
             {
                 let lower = -i32::from(entry.upper);
                 let upper = -i32::from(entry.lower);
                 if lower >= bounds.beta {
                     return ControlFlow::Break(lower);
                 }
-                // 参照 ETC と同様に元の alpha を基準にスキップします。
-                // fail-low（すべての手が alpha 以下で終わる場合）の上界の正しさを保つため、
-                // スキップした手の最大上界を記録しておきます。
                 if upper <= bounds.original_alpha {
                     skipped_upper = skipped_upper.max(upper);
                     continue;
@@ -416,7 +1288,8 @@ impl Context {
         }
         ControlFlow::Continue((count, skipped_upper, bounds))
     }
-    /// 各候補手にオーダリングキーを付与します。`second` は置換表の次善手インデックスです。
+
+    /// 各候補手にオーダリングキーを付与します（広域窓ノード向け）。
     #[inline(always)]
     fn score_moves(
         &mut self,
@@ -439,7 +1312,7 @@ impl Context {
             let mut ordering = if only_move {
                 0
             } else if !exact {
-                self.midgame_ordering(position, child, bit, flips, alpha, depth)?
+                self.midgame_ordering(&position.state, child, bit, flips, alpha, depth)?
             } else if board.empty_count() >= super::endgame::LOCAL_END_MAX {
                 self.endgame_ordering(position, child, bit, flips, alpha, beta)?
             } else {
@@ -459,8 +1332,8 @@ impl Context {
         }
         Ok(())
     }
+
     /// 先頭手探索後、残りの兄弟候補 `candidates[start..]` を探索します。
-    /// 空きスレッドがあれば YBWC 分割（[`split`](Self::split)）へ移行します。
     #[inline(always)]
     fn search_siblings(
         &mut self,
@@ -487,14 +1360,12 @@ impl Context {
             };
         let mut index = start;
         while index < count {
-            // 参照 `node_split` と同様に各兄弟の終了ごとに再試行します。
-            // その間に空いたスレッドが次の分割点を待たずに残り候補を引き受けられるようにするためです。
-            let enough = if index == start {
-                count >= 3
-            } else {
-                count - index >= 2
-            };
-            if can_split && enough && self.runtime.pool.can_offer(&self.ancestors) {
+            if can_split
+                && count - index >= 2
+                && (self.runtime.pool.can_offer(&self.ancestors)
+                    || (child_spec.exact
+                        && self.runtime.pool.open_splits() < PROACTIVE_SPLIT_LIMIT))
+            {
                 return self.split(
                     position,
                     candidates[index..].to_vec(),
@@ -502,6 +1373,7 @@ impl Context {
                     child_spec,
                     best,
                     None,
+                    false,
                 );
             }
             pick_best(candidates, index);
@@ -518,6 +1390,7 @@ impl Context {
         }
         Ok(best)
     }
+
     fn store_node_line(
         &mut self,
         board: Board,
@@ -552,6 +1425,7 @@ impl Context {
             self.runtime.pv_table.store(board, entry);
         }
     }
+
     /// 2 番目以降の手を Null-Window で探索し、窓内（`alpha < score < beta`）に入った場合だけフルウィンドウで再探索します。
     pub(super) fn sibling(
         &mut self,
@@ -561,38 +1435,51 @@ impl Context {
         beta: i32,
         spec: SearchSpec,
     ) -> Result<Line, Aborted> {
+        let bit = candidate.square.bit();
+        let child_board = position.board.after_known_move(bit, candidate.flips);
         let update_eval = self.child_needs_eval(position.board, spec.exact, true);
-        let next = candidate.child(position, update_eval);
-        let child = self.node(next, -alpha - 1, -alpha, spec)?;
-        let mut line = Line::prepend(candidate.action(), &child);
-        if line.score > alpha && line.score < beta {
-            let next = if !update_eval && self.child_needs_eval(position.board, spec.exact, false) {
-                candidate.child(position, true)
-            } else {
-                next
+        let child_state = if update_eval {
+            Some(position.state.played(bit, candidate.flips))
+        } else {
+            None
+        };
+        let score = -self.nws_node(child_board, child_state.as_ref(), -alpha - 1, spec, true)?;
+        if score > alpha && score < beta {
+            let next_state = match child_state {
+                Some(s) => s,
+                None => position.state.played(bit, candidate.flips),
             };
-            let child = self.node(next, -beta, -alpha, spec)?;
-            line = Line::prepend(candidate.action(), &child);
+            let child = self.node(
+                Position {
+                    board: child_board,
+                    state: next_state,
+                },
+                -beta,
+                -alpha,
+                spec,
+            )?;
+            return Ok(Line::prepend(candidate.action(), &child));
         }
+        let mut line = Line::leaf(score);
+        line.actions[0] = Some(candidate.action());
+        line.len = 1;
         Ok(line)
     }
+
     /// Multi-ProbCut（MPC）：浅い探索結果と回帰モデルを用いて、高い確率でベータカットまたはアルファカットを判定します。
     pub(super) fn probcut(
         &mut self,
         board: Board,
-        state: EvalState,
+        state: &EvalState,
         depth: u8,
         alpha: i32,
         beta: i32,
         exact: bool,
     ) -> Result<Option<i32>, Aborted> {
-        // 現在のイテレーションの選択率タグです（0 は全幅探索のため枝刈りしません）。
         let quality = self.runtime.quality.load(Ordering::Relaxed);
         if quality == 0 {
             return Ok(None);
         }
-        // Edax と同様、Null-Window ノードだけで ProbCut を試みます。
-        // 広い窓は PV ノードであり、誤って枝刈りしたときの悪影響が最も大きいためです。
         if beta - alpha > 1 {
             return Ok(None);
         }
@@ -607,8 +1494,7 @@ impl Context {
             return Ok(None);
         };
         self.stats.probcut_tries += 1;
-        // 静的評価による予測値が境界から遠すぎる場合は、浅い探索自体をスキップします。
-        let predicted = rule.slope * f64::from(self.evaluate(board, &state)) + rule.intercept;
+        let predicted = rule.slope * f64::from(self.evaluate(board, state)) + rule.intercept;
         let upper_margin = if exact {
             PROBCUT_EXACT_UPPER_MARGIN
         } else {
@@ -618,11 +1504,9 @@ impl Context {
             ((f64::from(beta) - rule.intercept + sigma * rule.deviation) / rule.slope).ceil();
         if high < 64.0 && predicted >= high - upper_margin {
             let bound = high.max(-64.0) as i32;
-            let score = self.probcut_shallow(board, state, bound - 1, bound, rule.shallow_depth)?;
+            let score = self.probcut_shallow(board, state, bound - 1, rule.shallow_depth)?;
             if score >= bound {
                 self.stats.probcut_cuts += 1;
-                // 完全読みスコアは常に偶数（空き 60 マスの標準盤面）であるため、
-                // `beta` 以上を意味する切り上げ偶数へ丸めて奇数窓端がルートへ漏れるのを防ぎます。
                 return Ok(Some(if exact { beta + (beta & 1) } else { beta }));
             }
         }
@@ -630,7 +1514,7 @@ impl Context {
             ((f64::from(alpha) - rule.intercept - sigma * rule.deviation) / rule.slope).floor();
         if low > -64.0 && predicted <= low + PROBCUT_LOWER_MARGIN {
             let bound = low.min(64.0) as i32;
-            let score = self.probcut_shallow(board, state, bound, bound + 1, rule.shallow_depth)?;
+            let score = self.probcut_shallow(board, state, bound, rule.shallow_depth)?;
             if score <= bound {
                 self.stats.probcut_cuts += 1;
                 return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
@@ -638,86 +1522,98 @@ impl Context {
         }
         Ok(None)
     }
-    /// ProbCut 用の浅い探索です。ルール測定時と同じ条件（ProbCut なしの純粋なミニマックス中盤探索）で実行します。
+
+    /// ProbCut 用の浅い探索です。
+    /// 単独の選択探索ではルール測定時と同じ条件（ProbCut なしの純粋なミニマックス中盤探索）で実行し、
+    /// 完全読み直前の準備ステージでは深さ 6 以上の検証に中盤 ProbCut を許可して準備時間を短縮します。
     fn probcut_shallow(
         &mut self,
         board: Board,
-        state: EvalState,
+        state: &EvalState,
         alpha: i32,
-        beta: i32,
         depth: u8,
     ) -> Result<i32, Aborted> {
         let spec = SearchSpec {
             depth,
             exact: false,
-            probcut: false,
+            probcut: self.runtime.exact_preparation && depth >= 4,
         };
-        Ok(self
-            .node(Position { board, state }, alpha, beta, spec)?
-            .score)
+        self.nws_node(board, Some(state), alpha, spec, true)
     }
-    /// 葉近傍の Null-Window 中盤探索です（置換表を使わず、評価値とモビリティでオーダリングします。
-    /// `ORDERED_SEARCH_DEPTH` 未満ではオーダリングも省略し、窓外の値もそのまま返す Fail-soft 方式で動作します）。
+
+    /// 葉近傍の Null-Window 中盤探索です（置換表を使わず、評価値とモビリティでオーダリングします）。
     fn simple_search(
         &mut self,
-        position: Position,
+        board: Board,
+        state: &EvalState,
         alpha: i32,
         depth: u8,
         allow_probcut: bool,
     ) -> Result<i32, Aborted> {
         let beta = alpha + 1;
         if depth < ORDERED_SEARCH_DEPTH {
-            return self.ordering_search(position, alpha, beta, depth);
+            return self.ordering_search(board, state, alpha, beta, depth);
         }
         self.enter()?;
-        let Position { board, state } = position;
         let mut moves = board.get_moves();
         if moves == 0 {
             if board.get_opponent_moves() == 0 {
                 self.stats.leaves += 1;
                 return Ok(board.final_score());
             }
-            let passed = Position {
-                board: board.board_after_pass(),
-                state: state.passed(),
-            };
-            return Ok(-self.simple_search(passed, -beta, depth, allow_probcut)?);
+            let passed = state.passed();
+            return Ok(-self.simple_search(
+                board.board_after_pass(),
+                &passed,
+                -beta,
+                depth,
+                allow_probcut,
+            )?);
         }
         if allow_probcut
             && let Some(score) = self.probcut(board, state, depth, alpha, beta, false)?
         {
             return Ok(score);
         }
-        let mut candidates = [Candidate {
-            square: Square::lowest(1),
-            flips: 0,
-            ordering: 0,
-        }; 64];
+        let mut raw_candidates = [const { MaybeUninit::<Candidate>::uninit() }; 64];
         let mut count = 0;
+        let flip_ctx = BoardFlipCtx::new(board.player_bits(), board.opponent_bits());
         while moves != 0 {
-            let bit = moves.isolate_lowest_one();
+            let sq = moves.trailing_zeros() as usize;
+            let bit = 1u64 << sq;
             moves &= moves - 1;
-            candidates[count] = Candidate {
-                square: Square::lowest(bit),
-                flips: board.flip_mask(bit),
-                ordering: 0,
-            };
+            // SAFETY: 合法手数は最大 64 です。
+            unsafe {
+                raw_candidates.get_unchecked_mut(count).write(Candidate {
+                    square: Square::lowest(bit),
+                    flips: flip_ctx.flip1(sq),
+                    ordering: 0,
+                });
+            }
             count += 1;
         }
-        let candidates = &mut candidates[..count];
+        // SAFETY: `0..count` は初期化済みです。
+        let candidates = unsafe {
+            std::slice::from_raw_parts_mut(raw_candidates.as_mut_ptr() as *mut Candidate, count)
+        };
         if count > 1 {
             for candidate in candidates.iter_mut() {
                 let bit = candidate.square.bit();
                 let child = board.after_known_move(bit, candidate.flips);
-                candidate.ordering =
-                    self.midgame_ordering(position, child, bit, candidate.flips, alpha, depth)?;
+                candidate.ordering = fast_endgame_ordering(child, child.get_moves(), bit, 0);
             }
         }
         let mut best = -65;
         for index in 0..count {
-            pick_best(candidates, index);
-            let child = candidates[index].child(position, true);
-            let score = -self.simple_search(child, -beta, depth - 1, allow_probcut)?;
+            if count - index > 1 {
+                pick_best(candidates, index);
+            }
+            let cand = candidates[index];
+            let bit = cand.square.bit();
+            let child_board = board.after_known_move(bit, cand.flips);
+            let child_state = state.played(bit, cand.flips);
+            let score =
+                -self.simple_search(child_board, &child_state, -beta, depth - 1, allow_probcut)?;
             if score >= beta {
                 self.stats.beta_cuts += 1;
                 return Ok(score);
@@ -727,10 +1623,16 @@ impl Context {
         Ok(best)
     }
 }
+
 /// 置換表エントリが現在の探索仕様（深さ・品質・完全読みモード）に適合し、その上下界が有効かを判定します。
+#[inline(always)]
 fn fits(entry: Entry, spec: SearchSpec, quality: u8) -> bool {
-    entry.depth == spec.depth && entry.quality == quality && entry.exact_mode == spec.exact
+    entry.depth == spec.depth
+        && entry.exact_mode == spec.exact
+        && (entry.quality == quality
+            || (spec.exact && (entry.quality == 0 || (quality != 0 && entry.quality > quality))))
 }
+
 /// 子 TT パス（ETC）が読み取り・更新する境界値です。
 #[derive(Clone, Copy)]
 struct ChildBounds {
@@ -739,11 +1641,33 @@ struct ChildBounds {
     beta: i32,
     known_lower: i32,
 }
+
+/// `candidates` に高速なモビリティ＋隅確定石ベースのオーダリングスコアを付与します。
+#[inline(always)]
+fn score_fast_ordering(board: Board, candidates: &mut [Candidate], second: u8, tt_priority: i32) {
+    for cand in candidates.iter_mut() {
+        let bit = cand.square.bit();
+        let child = board.after_known_move(bit, cand.flips);
+        let mut ord = fast_endgame_ordering(child, child.get_moves(), bit, 0);
+        if cand.square.index() == second {
+            ord += tt_priority / 2;
+        }
+        cand.ordering = ord;
+    }
+}
+
 /// `candidates[index..]` の中で最もオーダリングスコアが高い要素を `index` 位置へスワップします。
+#[inline(always)]
 pub(super) fn pick_best(candidates: &mut [Candidate], index: usize) {
-    let best = (index..candidates.len())
-        .max_by_key(|&i| candidates[i].ordering)
-        .unwrap();
+    let mut best = index;
+    let mut best_score = candidates[index].ordering;
+    for (i, cand) in candidates.iter().enumerate().skip(index + 1) {
+        let s = cand.ordering;
+        if s > best_score {
+            best_score = s;
+            best = i;
+        }
+    }
     candidates.swap(index, best);
 }
 
@@ -926,10 +1850,10 @@ mod tt_tests {
         context.runtime.table.store(board, entry(1, -64, 64));
         context.runtime.table.store(
             board.board_after_move(bit),
-            entry(SIMPLE_SEARCH_DEPTH, -7, -7),
+            entry(MIDGAME_ETC_DEPTH - 1, -7, -7),
         );
         let spec = SearchSpec {
-            depth: SIMPLE_SEARCH_DEPTH + 1,
+            depth: MIDGAME_ETC_DEPTH,
             exact: false,
             probcut: true,
         };

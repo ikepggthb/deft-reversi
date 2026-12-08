@@ -388,6 +388,26 @@ fn commands_work_through_the_binary() {
             .success()
     );
     assert!(!f.call(&["gtp", "--level", "61"], "").status.success());
+    let output = f.success(
+        &["gtp", "--depth", "2", "--threads", "1", "--tt-mib", "1"],
+        "genmove black\nquit\n",
+    );
+    assert!(!output.contains('?'));
+    assert!(
+        !f.call(&["gtp", "--depth", "2", "--level", "2"], "")
+            .status
+            .success()
+    );
+    assert!(
+        !f.call(&["gtp", "--depth", "2", "--game-ms", "100"], "")
+            .status
+            .success()
+    );
+    let output = f.success(
+        &["evaluate", positions.to_str().unwrap(), "--repeat", "2"],
+        "",
+    );
+    assert!(output.starts_with("position\tscore\n"));
     fs::write(
         &positions,
         format!("{} X; G8:+64\n", "O".repeat(32) + &"X".repeat(30) + "--"),

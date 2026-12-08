@@ -1,6 +1,6 @@
 # 計測ツール
 
-Deft の速さと強さを測るスクリプトです。測った結果は `deft-reversi-notes/<テーマ>/<日付>-<名前>/` に、README（何を、どのコマンドで測ったか、結果と結論）と結果のデータを置きます。スクリプトは測定のたびに写さず、ここのものを使います。
+Deft の速さと強さを測るスクリプトです。測った結果は `deft-reversi-notes/studies/<日付>-<名前>/` に、README（何を、どのコマンドで測ったか、結果と結論）と結果のデータを置きます。スクリプトは測定のたびに写さず、ここのものを使います。
 
 性能・局面解析・対局の測定は `deft-reversi-cli` の公開コマンドを使います。CLIに必要な出力や機能がなければCLIに追加し、エンジンのexampleを計測用の入口には使いません。過去の記録の実行条件は当時のものとして保持します。
 
@@ -76,6 +76,16 @@ XOT=large XOT_FIRST=2000 MATCH_CPUS=0,1,2,3,4,5,6,7 \
 
 別のビルドの Deft を相手にするときは、`OPP_GTP` にそのCLIバイナリを指定します。`MATCH_THREADS=N` で各エンジンを N スレッドで動かします（1局ずつ）。使い方の詳細はファイルの先頭にあります。
 
+## 評価関数の研究
+
+`train_oriented.py --data DATA --out RUN --epochs 8` は、同じ棋譜データで M3 方向共有評価ネットワーク（`direct128-pw-b6-w2-16`、`OPN3` i8 埋め込み）を学習する。コマンド・ログ・モデルの SHA-256 を保存する。[構造と比較条件](../../deft-reversi-train/docs/oriented-pen.md) を参照。速度・対局の測定は学習が全て終わってから行う。
+
+`compare_oriented.py --models RUN --data DATA --out OUT --xot FILE --release-model MODEL` は MPC 校正、test の MAE、CLI 静的評価、固定深さ・同じ持ち時間の先後入替 XOT 対局を実行する。既定の校正は 64 局面×空き 12〜52、全幅深さ 10・完全読み 12〜22。学習が全て終わってから実行する。
+
+`match.py deft depth5 48 OUT.tsv` は、CLI の `gtp --depth 5` を使い、両モデルを全幅の同じ eval search 深さで96局対戦させる。終盤への自動切替はしない。相手もDeftの場合に限る。`time1` と同じ XOT 序盤で比較できる。
+
+`deft-reversi-cli evaluate FILE --model MODEL --repeat 1000` は静的評価の出力と所要時間を測る。読込とウォームアップは除く。計時時はCPUを固定し、ビルド・学習・他対局を同時に走らせない。
+
 ## 局面
 
 | ファイル | 中身 |
@@ -89,7 +99,7 @@ XOT=large XOT_FIRST=2000 MATCH_CPUS=0,1,2,3,4,5,6,7 \
 
 - 時間の比較は、同じ機械・同じスレッド数・同じ TT で測った値どうしだけで行う。
 - 時間を測っている間は、ビルドやほかの重い処理を動かさない。測定は1つずつ順に動かす。
-- 結果は `deft-reversi-notes/<テーマ>/<日付>-<名前>/` に置く。README には、使ったコマンド、機械、コミット、モデルを書く。
+- 結果は `deft-reversi-notes/studies/<日付>-<名前>/` に置く。README には、使ったコマンド、機械、コミット、モデルを書く。
 
 ## ツール自身の確認
 

@@ -255,3 +255,14 @@ python3 -m unittest discover -s tools/bench/tests
 `deft-reversi-cli` の名称を維持し、旧エンジンAPIから現行APIへ移植している。旧 `--eval-path` は `--model`、`--self-play N` は `self-play N`、`--self-play-out` は `--out`、`--self-play-start-rand` は `--random`、`--perft N` は `perft N`。旧JSON評価ファイルの代わりにDPR2モデルを指定する。
 
 CLI内蔵FFOベンチ、対局の保存・再開、定石機能の拡張、OBF出力専用コマンド、人対AI用の対局時計は保留として追加していない。
+
+## 評価モデルの比較
+
+`gtp --depth 5` で、終盤への自動切替を伴わない固定深さの eval search 対局ができる。`--level`・`--game-ms` とは排他。研究用 DPR2 v5 は、このブランチでビルドしたCLIの `--model` で使える。
+
+```sh
+deft-reversi-cli gtp --model model.dpr2 --depth 5 --threads 1
+deft-reversi-cli evaluate positions.obf --model model.dpr2 --repeat 1000
+```
+
+`evaluate` は OBF 各局面の静的評価を標準出力へ TSV で表示し、評価回数・所要秒数・1 局面あたりの µs・検算用の和を標準エラーへ出す。モデル読込と最初の 1 巡は計時に含めない。差分更新を含まない盤面からの静的評価時間なので、探索速度とは分けて見る。x86-64-v3 ビルドでは実行時に AVX-VNNI を自動検出し、対応 CPU では `vpdpbusd` 経路を自動で選択する。モデル比較の対局手順は [計測ツール](../tools/bench/README.md)、構造の詳細は [方向を残す PEN](../deft-reversi-train/docs/oriented-pen.md) を参照。

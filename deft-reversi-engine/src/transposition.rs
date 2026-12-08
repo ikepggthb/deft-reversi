@@ -1,11 +1,35 @@
 //! ロックフリー置換表（Transposition Table：一度調べた局面の探索結果を保存し、別の手順で同じ局面に到達したときに再利用する表）です。
 //!
-//! 複数スレッドから同時に読み書きしてもミューテックスで待たされないよう、
-//! 各スロットを seqlock 風のシーケンス番号と全フィールドの原子操作で保護しています。
-//! 読み取り中に他スレッドの書き込みと競合して整合性チェックに失敗した場合は、
-//! 単にキャッシュミスとして扱い探索を続けます。
+//! 複数スレッドから同時に読み書きしてもミューテックスや CAS（`lock cmpxchg`）で待たされないよう、
+//! Hyatt / Mann 型の XOR ロックレスハッシング（`key_xor_data = sig ^ data`）を採用しています。
+//! 1 スロットを 16 バイト（64 ビット署名 XOR データ + 64 ビットパック済みエントリ）に収めることで、
+//! 64 バイトのキャッシュラインあたり 4-way 連想クラスタ（256 MiB で 1,677 万スロット）を実現します。
+//!
+//! Linux 環境で 2 MiB 以上のテーブルを確保する場合は 2 MiB 境界へ揃えて
+//! `madvise(MADV_HUGEPAGE)` を発行し、ランダムアクセス時の dTLB ミスを削減します。
 use crate::Board;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 盤面 `(player, opponent)` からクラスタ索引ハッシュと 64 ビット検証署名のペアを高速に計算します。
+#[inline(always)]
+fn board_hash_pair(board: Board) -> (u64, u64) {
+    const K1: u64 = 0x2d35_8dcc_aa6c_78a5;
+    const K2: u64 = 0x8bb8_4b93_962e_acc9;
+    const K3: u64 = 0x4b33_a62e_d433_d4a3;
+    let p = board.player_bits();
+    let o = board.opponent_bits();
+    let m1 = u128::from(p ^ K1).wrapping_mul(u128::from(o ^ K2));
+    let lo1 = m1 as u64;
+    let hi1 = (m1 >> 64) as u64;
+    let m2 = u128::from(lo1 ^ K3).wrapping_mul(u128::from(hi1 ^ K1));
+    let lo2 = m2 as u64;
+    let hi2 = (m2 >> 64) as u64;
+    let idx_hash = lo2 ^ hi2;
+    let sig = lo1 ^ hi2.rotate_left(31) ^ p.rotate_left(17) ^ o.rotate_left(43);
+    (idx_hash, sig)
+}
 
 /// 置換表の 1 エントリに格納する探索結果です（8 バイトにパックされます）。
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +53,7 @@ pub(crate) struct Entry {
 }
 impl Entry {
     /// 8 バイトの `u64` にパックします。`b[6]` の最上位ビット（128）を有効エントリの目印として立てます。
+    #[inline(always)]
     fn pack(self) -> u64 {
         u64::from_le_bytes([
             self.lower as u8,
@@ -42,6 +67,7 @@ impl Entry {
         ])
     }
     /// `u64` から `Entry` を復元します。有効フラグ（`b[6] & 128`）が立っていなければ `None` を返します。
+    #[inline(always)]
     fn unpack(bits: u64) -> Option<Self> {
         let b = bits.to_le_bytes();
         (b[6] & 128 != 0).then_some(Self {
@@ -56,69 +82,129 @@ impl Entry {
         })
     }
 }
-/// 置換表内の 1 スロット（32 バイト）です。`sequence` の偶奇で書き込み中かどうかを表現します。
+/// 置換表内の 1 スロット（16 バイト）です。XOR ロックレスハッシングで原子性と整合性を保ちます。
 #[derive(Default)]
 struct Slot {
-    sequence: AtomicU64,
-    player: AtomicU64,
-    opponent: AtomicU64,
+    key_xor_data: AtomicU64,
     data: AtomicU64,
 }
 impl Slot {
-    /// 整合性の取れたスナップショットをロックフリーで読み取ります。書き込み競合中または空スロットなら `None` を返します。
-    fn read(&self) -> Option<(u64, u64, Entry)> {
-        // Acquire ロードで直前の書き込み完了を観測し、後続の Acquire フェンスで各フィールドの読み取りが
-        // `sequence` 再検証より前に完了することを保証します。
-        let before = self.sequence.load(Ordering::Acquire);
-        if before & 1 != 0 {
-            return None;
-        }
-        let player = self.player.load(Ordering::Relaxed);
-        let opponent = self.opponent.load(Ordering::Relaxed);
+    /// 64 ビット署名 `sig` に一致する場合のみエントリを返します（並列・単一スレッド共通のロックフリー経路）。
+    #[inline(always)]
+    fn read_matching(&self, sig: u64) -> Option<Entry> {
         let data = self.data.load(Ordering::Relaxed);
-        fence(Ordering::Acquire);
-        if self.sequence.load(Ordering::Relaxed) != before {
-            return None;
+        let key = self.key_xor_data.load(Ordering::Relaxed);
+        if (key ^ data) == sig {
+            Entry::unpack(data)
+        } else {
+            None
         }
-        Some((player, opponent, Entry::unpack(data)?))
     }
-    /// スロットが空いている（`sequence` が偶数）場合だけ CAS（Compare-And-Swap）で書き込み権を取り書き込みます。
-    /// 他スレッドが書き込み中なら待たずにスキップします。
-    fn write(&self, board: Board, value: Entry) {
-        let seq = self.sequence.load(Ordering::Relaxed);
-        if seq & 1 != 0
-            || self
-                .sequence
-                .compare_exchange(
-                    seq,
-                    seq.wrapping_add(1),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-        {
-            return;
-        }
-        // 奇数（書き込み中）を公開した後にデータを書き換え、最後に偶数へ戻して Release 公開します。
-        fence(Ordering::Release);
-        self.player.store(board.player_bits(), Ordering::Relaxed);
-        self.opponent
-            .store(board.opponent_bits(), Ordering::Relaxed);
-        self.data.store(value.pack(), Ordering::Relaxed);
-        self.sequence.store(seq.wrapping_add(2), Ordering::Release);
+
+    /// スロットの `(sig, Entry)` スナップショットを読み取ります。空スロットなら `None` を返します。
+    #[inline(always)]
+    fn read(&self) -> Option<(u64, Entry)> {
+        let data = self.data.load(Ordering::Relaxed);
+        let entry = Entry::unpack(data)?;
+        let key = self.key_xor_data.load(Ordering::Relaxed);
+        Some((key ^ data, entry))
+    }
+
+    /// ロックフリー（`lock cmpxchg` なし）でスロットへ書き込みます。
+    #[inline(always)]
+    fn write(&self, sig: u64, value: Entry) {
+        let packed = value.pack();
+        self.key_xor_data.store(sig ^ packed, Ordering::Relaxed);
+        self.data.store(packed, Ordering::Relaxed);
     }
 }
-/// 64 バイトのキャッシュラインに収まる 2-way 連想クラスタ（`Slot` × 2 = 64 バイト）です。
+/// 64 バイトのキャッシュラインに収まる 4-way 連想クラスタ（`Slot` × 4 = 64 バイト）です。
 #[repr(align(64))]
 #[derive(Default)]
 struct Cluster {
-    slots: [Slot; 2],
+    slots: [Slot; 4],
 }
+
+/// ゼロ初期化済みクラスタ配列を保持するアラインバッファです（Linux では THP ヒントを付与します）。
+struct ClusterBuffer {
+    ptr: NonNull<Cluster>,
+    len: usize,
+    layout: Layout,
+}
+
+// SAFETY: `Cluster` はすべて原子型（`AtomicU64`）で構成されており、複数スレッド間で安全に共有・送信できます。
+unsafe impl Send for ClusterBuffer {}
+unsafe impl Sync for ClusterBuffer {}
+
+impl ClusterBuffer {
+    fn new_zeroed(count: usize) -> Result<Self, &'static str> {
+        let bytes = count
+            .checked_mul(std::mem::size_of::<Cluster>())
+            .ok_or("TT size overflow")?;
+        const HUGE_PAGE: usize = 2 * 1024 * 1024;
+        let align = if cfg!(target_os = "linux") && bytes >= HUGE_PAGE {
+            HUGE_PAGE
+        } else {
+            std::mem::align_of::<Cluster>()
+        };
+        let layout = Layout::from_size_align(bytes, align).map_err(|_| "invalid TT layout")?;
+        // SAFETY: `bytes >= 64 > 0` かつ `Cluster` の全フィールドは 0 ビット表現が妥当な初期状態（空スロット）です。
+        let raw = unsafe { alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(raw.cast::<Cluster>()) else {
+            return Err("TT allocation failed");
+        };
+        #[cfg(target_os = "linux")]
+        if bytes >= HUGE_PAGE {
+            const MADV_HUGEPAGE: i32 = 14;
+            unsafe extern "C" {
+                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            }
+            // SAFETY: `ptr` は `bytes` バイトの有効なメモリ領域を指し、`MADV_HUGEPAGE` の失敗は無視して安全です。
+            unsafe {
+                let _ = madvise(ptr.as_ptr().cast(), bytes, MADV_HUGEPAGE);
+            }
+        }
+        Ok(Self {
+            ptr,
+            len: count,
+            layout,
+        })
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[Cluster] {
+        // SAFETY: `ptr` は `len` 個の初期化済み `Cluster` を所有します。
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    fn clear(&mut self) {
+        // SAFETY: `ptr` は `self.layout.size()` バイトの所有済み領域であり、全 0 ビットは有効な空スロット状態です。
+        unsafe {
+            std::ptr::write_bytes(self.ptr.as_ptr().cast::<u8>(), 0, self.layout.size());
+        }
+    }
+}
+
+impl Drop for ClusterBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` は `alloc_zeroed(self.layout)` で確保された領域です。
+        unsafe {
+            dealloc(self.ptr.as_ptr().cast(), self.layout);
+        }
+    }
+}
+
 /// 2 のべき乗個のクラスタからなる共有置換表です。
 pub(crate) struct Table {
-    clusters: Box<[Cluster]>,
+    clusters: ClusterBuffer,
+    mask: usize,
 }
 impl Table {
+    /// 既存のバッファを再利用して全スロットをゼロクリアします。
+    pub(crate) fn clear(&mut self) {
+        self.clusters.clear();
+    }
+
     /// 指定サイズ（MiB）以下の最大の 2 のべき乗クラスタ数で置換表を確保します。
     pub(crate) fn new(mib: usize) -> Result<Self, &'static str> {
         let bytes = mib.checked_mul(1024 * 1024).ok_or("TT size overflow")?;
@@ -126,45 +212,78 @@ impl Table {
             return Err("TT must be at least 1 MiB");
         }
         let count = 1usize << (usize::BITS - 1 - (bytes / 64).leading_zeros());
-        let mut clusters = Vec::new();
-        clusters
-            .try_reserve_exact(count)
-            .map_err(|_| "TT allocation failed")?;
-        clusters.resize_with(count, Cluster::default);
+        let clusters = ClusterBuffer::new_zeroed(count)?;
         Ok(Self {
-            clusters: clusters.into_boxed_slice(),
+            clusters,
+            mask: count - 1,
         })
     }
-    /// SplitMix64 風のハッシュミキシングで盤面から対応するクラスタを算出します。
-    fn cluster(&self, board: Board) -> &Cluster {
-        let mut key = board
-            .player_bits()
-            .wrapping_add(board.opponent_bits().rotate_left(23));
-        key = (key ^ (key >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        key = (key ^ (key >> 27)).wrapping_mul(0x94d049bb133111eb);
-        &self.clusters[(key ^ (key >> 31)) as usize & (self.clusters.len() - 1)]
+
+    /// 盤面に対応する `(クラスタインデックス, 64 ビット検証署名)` を返します。
+    #[inline(always)]
+    pub(crate) fn slot(&self, board: Board) -> (usize, u64) {
+        let (idx_hash, sig) = board_hash_pair(board);
+        ((idx_hash as usize) & self.mask, sig)
     }
+
+    /// 指定クラスタを L1/L2 キャッシュへプリフェッチします。
+    #[inline(always)]
+    pub(crate) fn prefetch_index(&self, index: usize) {
+        debug_assert!(index <= self.mask);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `index <= self.mask` より範囲内ポインタへの読み取りヒント命令です。
+        unsafe {
+            let ptr = self.clusters.as_slice().get_unchecked(index) as *const Cluster;
+            std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = index;
+    }
+
+    /// 算出済み `(index, sig)` から盤面に一致するエントリを検索して返します。
+    #[inline(always)]
+    pub(crate) fn get_slot(&self, index: usize, sig: u64) -> Option<Entry> {
+        debug_assert!(index <= self.mask);
+        // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
+        let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
+        slots[0]
+            .read_matching(sig)
+            .or_else(|| slots[1].read_matching(sig))
+            .or_else(|| slots[2].read_matching(sig))
+            .or_else(|| slots[3].read_matching(sig))
+    }
+
     /// 盤面に一致するエントリを検索して返します。
+    #[inline(always)]
     pub(crate) fn get(&self, board: Board) -> Option<Entry> {
-        self.cluster(board)
-            .slots
-            .iter()
-            .filter_map(Slot::read)
-            .find_map(|(p, o, e)| {
-                (p == board.player_bits() && o == board.opponent_bits()).then_some(e)
-            })
+        let (index, sig) = self.slot(board);
+        self.get_slot(index, sig)
     }
-    /// 置換表へエントリを格納します。
-    /// 同じ盤面が既にあれば最善手・次善手の履歴や上下界をマージし、
-    /// なければ空きスロット、または世代が古く探索が浅い側のスロットを上書きします。
-    pub(crate) fn store(&self, board: Board, mut value: Entry) {
-        let slots = &self.cluster(board).slots;
-        let snapshots = [slots[0].read(), slots[1].read()];
-        let same = snapshots.iter().position(|s| {
-            s.is_some_and(|(p, o, _)| p == board.player_bits() && o == board.opponent_bits())
-        });
+
+    /// 算出済み `(index, sig)` へエントリを格納します（4-way 置換＋XOR ロックレス書き込み）。
+    #[inline(always)]
+    pub(crate) fn store_slot(&self, index: usize, sig: u64, mut value: Entry) {
+        debug_assert!(index <= self.mask);
+        // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
+        let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
+        let snapshots = [
+            slots[0].read(),
+            slots[1].read(),
+            slots[2].read(),
+            slots[3].read(),
+        ];
+        let same = snapshots
+            .iter()
+            .position(|s| s.is_some_and(|(s_sig, _)| s_sig == sig));
         let target = if let Some(i) = same {
-            let old = snapshots[i].unwrap().2;
+            let old = snapshots[i].unwrap().1;
+            let entry_rank = |e: Entry| {
+                let q = if e.quality == 0 { u8::MAX } else { e.quality };
+                (e.exact_mode, e.depth, q)
+            };
+            if old.generation == value.generation && entry_rank(value) < entry_rank(old) {
+                return;
+            }
             if value.best >= 64 {
                 value.best = old.best;
                 value.second = old.second;
@@ -185,19 +304,35 @@ impl Table {
                 }
             }
             i
+        } else if let Some(empty) = snapshots.iter().position(Option::is_none) {
+            empty
         } else {
-            snapshots
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or_else(|| {
-                    let rank = |i: usize| {
-                        let e = snapshots[i].unwrap().2;
-                        (e.generation == value.generation, e.depth)
-                    };
-                    if rank(0) <= rank(1) { 0 } else { 1 }
-                })
+            let rank = |i: usize| {
+                let e = snapshots[i].unwrap().1;
+                let q = if e.quality == 0 { u8::MAX } else { e.quality };
+                (e.generation == value.generation, e.exact_mode, e.depth, q)
+            };
+            let mut victim = 0;
+            let mut victim_rank = rank(0);
+            for i in 1..4 {
+                let r = rank(i);
+                if r < victim_rank {
+                    victim = i;
+                    victim_rank = r;
+                }
+            }
+            victim
         };
-        slots[target].write(board, value);
+        slots[target].write(sig, value);
+    }
+
+    /// 置換表へエントリを格納します。
+    /// 同じ盤面が既にあれば最善手・次善手の履歴や上下界をマージし、
+    /// なければ空きスロット、または世代が古く探索が浅い側のスロットを上書きします。
+    #[inline(always)]
+    pub(crate) fn store(&self, board: Board, value: Entry) {
+        let (index, sig) = self.slot(board);
+        self.store_slot(index, sig, value);
     }
 }
 
@@ -241,7 +376,8 @@ mod concurrent_tests {
     #[test]
     fn concurrent_snapshots_match_their_board() {
         let table = Arc::new(Table {
-            clusters: vec![Cluster::default()].into_boxed_slice(),
+            clusters: ClusterBuffer::new_zeroed(1).unwrap(),
+            mask: 0,
         });
         let mut threads = Vec::new();
         for id in 0..4 {

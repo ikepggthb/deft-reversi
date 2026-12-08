@@ -3,13 +3,13 @@
 //! ## 出典
 //!
 //! AVX2 版は、[Edax](https://github.com/abulmo/edax-reversi)（Richard Delorme・奥原俊彦、GPL-3.0）の `flip_avx_acepck.c`（奥原俊彦氏作、acepck 氏の最適化
-//! <https://github.com/Nyanyan/Egaroucid/pull/293>）を Rust に移植したものです。
+//! <https://github.com/Nyanyan/Egaroucid/pull/293>）を参考にして書いたものです。
 //! `LR_MASK` は Edax の `MASK_LR` 表と同じ内容です。
 
 #[cfg(target_feature = "avx2")]
-pub use avx2::flip;
+pub use avx2::{BoardFlipCtx, flip, flip_square};
 #[cfg(not(target_feature = "avx2"))]
-pub use generic::flip;
+pub use generic::{BoardFlipCtx, flip, flip_square};
 
 #[cfg(target_feature = "avx2")]
 mod avx2 {
@@ -685,56 +685,78 @@ mod avx2 {
         ]),
     ];
 
-    #[cfg(target_feature = "avx2")]
-    #[inline(always)]
-    fn load_256(v: &V8DI) -> [__m256i; 2] {
-        // SAFETY: このモジュールは AVX2 有効時のみコンパイルされます。V8DI は 64 バイト境界に
-        // アラインされており 8 個の u64 を持つため、256 ビット（32 バイト）のロード 2 回は安全です。
-        unsafe {
-            // `v.0.as_ptr()`（*const u64）を 32 バイト単位の `__m256i` ポインタにキャストして読み込みます。
-            [
-                _mm256_load_si256(v.0.as_ptr() as *const __m256i),
-                _mm256_load_si256(v.0.as_ptr().add(4) as *const __m256i),
-            ]
+    /// 同一盤面 `(player, opponent)` に対する複数マスの反転計算で AVX2 ブロードキャストを共有するコンテキストです。
+    #[derive(Copy, Clone)]
+    pub struct BoardFlipCtx {
+        pp: __m256i,
+        oo: __m256i,
+    }
+
+    impl BoardFlipCtx {
+        #[inline(always)]
+        pub fn new(player: u64, opponent: u64) -> Self {
+            // SAFETY: このモジュールは AVX2 有効時のみコンパイルされます。
+            unsafe {
+                Self {
+                    pp: _mm256_set1_epi64x(player as i64),
+                    oo: _mm256_set1_epi64x(opponent as i64),
+                }
+            }
+        }
+
+        #[inline(always)]
+        pub fn flip1(&self, pos: usize) -> u64 {
+            flip_prepared(self.pp, self.oo, pos)
+        }
+
+        #[inline(always)]
+        pub fn flip3(&self, x0: usize, x1: usize, x2: usize) -> (u64, u64, u64) {
+            (self.flip1(x0), self.flip1(x1), self.flip1(x2))
+        }
+
+        #[inline(always)]
+        pub fn flip4(&self, x0: usize, x1: usize, x2: usize, x3: usize) -> (u64, u64, u64, u64) {
+            (
+                self.flip1(x0),
+                self.flip1(x1),
+                self.flip1(x2),
+                self.flip1(x3),
+            )
         }
     }
 
-    /// 着手マス `pos`（0..63）に手番側が打ったときに裏返る石のマスクを AVX2 で計算します。
-    #[inline]
-    fn mm_flip(op: __m128i, pos: usize) -> __m128i {
-        // SAFETY: モジュール全体が AVX2 有効時のみコンパイルされ、`pos` に対するマスク参照も範囲内です。
+    /// ブロードキャスト済みの `pp`/`oo` と着手マス `pos`（0..65）から裏返る石のマスクを AVX2 で計算します。
+    #[inline(always)]
+    fn mm_flip_prepared(pp: __m256i, oo: __m256i, pos: usize) -> __m128i {
+        debug_assert!(pos < LR_MASK.len());
+        // SAFETY: モジュール全体が AVX2 有効時のみコンパイルされ、`pos < 66` は呼び出し側で保証されます。
+        // `LR_MASK` は 64 バイトアラインされた 2 本の YMM マスクを保持します。
         unsafe {
-            let pp = _mm256_broadcastq_epi64(op);
-            let op_hi = _mm_unpackhi_epi64(op, op);
-            let oo = _mm256_broadcastq_epi64(op_hi);
-
-            let masks = load_256(&LR_MASK[pos]);
-            let mut mask = masks[1];
-
-            // 右シフト側 4 方向について、着手点に最も近い自分の石（MSB 側）から着手点までの区間を特定します。
-            let rp = _mm256_and_si256(pp, mask);
-            let shift1 = _mm256_srlv_epi64(rp, _mm256_set_epi64x(7, 9, 8, 1));
-            let mut rs = _mm256_or_si256(rp, shift1);
-            let shift2 = _mm256_srlv_epi64(rs, _mm256_set_epi64x(14, 18, 16, 2));
-            rs = _mm256_or_si256(rs, shift2);
-            let shift3 = _mm256_srlv_epi64(rs, _mm256_set_epi64x(28, 36, 32, 4));
-            rs = _mm256_or_si256(rs, shift3);
-
-            let re = _mm256_xor_si256(_mm256_andnot_si256(oo, mask), rp);
-            let flip = _mm256_and_si256(_mm256_andnot_si256(rs, mask), _mm256_cmpgt_epi64(rp, re));
+            let mask_ptr = LR_MASK.get_unchecked(pos).0.as_ptr() as *const __m256i;
+            let right_mask = _mm256_load_si256(mask_ptr.add(1));
+            let left_mask = _mm256_load_si256(mask_ptr);
 
             // 左シフト側 4 方向は、連続する相手石が途切れる位置を加算の桁上がり（キャリー）で検出します。
-            mask = masks[0];
-            let lo = {
-                let tmp = _mm256_andnot_si256(oo, mask);
-                _mm256_and_si256(
-                    _mm256_xor_si256(_mm256_add_epi64(tmp, _mm256_set1_epi64x(-1)), tmp),
-                    mask,
-                )
-            };
+            let mut lo = _mm256_andnot_si256(oo, left_mask);
+            lo = _mm256_and_si256(
+                _mm256_xor_si256(_mm256_add_epi64(lo, _mm256_set1_epi64x(-1)), lo),
+                left_mask,
+            );
 
+            // 右シフト側 4 方向について、着手点に最も近い自分の石（MSB 側）から着手点までの区間を特定します。
+            let rp = _mm256_and_si256(pp, right_mask);
+            let mut rs = _mm256_or_si256(rp, _mm256_srlv_epi64(rp, _mm256_set_epi64x(7, 9, 8, 1)));
             let lf = _mm256_andnot_si256(pp, lo);
-            let flip = _mm256_or_si256(flip, _mm256_andnot_si256(_mm256_cmpeq_epi64(lf, lo), lf));
+            let left_flip = _mm256_andnot_si256(_mm256_cmpeq_epi64(lf, lo), lf);
+            rs = _mm256_or_si256(rs, _mm256_srlv_epi64(rs, _mm256_set_epi64x(14, 18, 16, 2)));
+            rs = _mm256_or_si256(rs, _mm256_srlv_epi64(rs, _mm256_set_epi64x(28, 36, 32, 4)));
+
+            let re = _mm256_xor_si256(_mm256_andnot_si256(oo, right_mask), rp);
+            // `right_mask & cmpgt` を最長依存鎖 `rs` と並列に計算し、末尾の `andnot` 1 回で結合します。
+            let right_flip =
+                _mm256_andnot_si256(rs, _mm256_and_si256(right_mask, _mm256_cmpgt_epi64(rp, re)));
+
+            let flip = _mm256_or_si256(right_flip, left_flip);
 
             _mm_or_si128(
                 _mm256_castsi256_si128(flip),
@@ -743,21 +765,60 @@ mod avx2 {
         }
     }
 
+    #[inline(always)]
+    fn flip_prepared(pp: __m256i, oo: __m256i, pos: usize) -> u64 {
+        let flip = mm_flip_prepared(pp, oo, pos);
+        // SAFETY: AVX2 有効時のみコンパイルされます。
+        unsafe { _mm_cvtsi128_si64(_mm_or_si128(flip, _mm_shuffle_epi32(flip, 0x4e))) as u64 }
+    }
+
+    /// マス番号 `pos`（0..63、パス時は 64）に手番石 `p` を置いたときに裏返る相手石 `o` のビットマスクを返します（AVX2 版）。
+    #[inline(always)]
+    pub fn flip_square(pos: usize, p: u64, o: u64) -> u64 {
+        BoardFlipCtx::new(p, o).flip1(pos)
+    }
+
     /// 単一ビット `x` に手番石 `p` を置いたときに裏返る相手石 `o` のビットマスクを返します（AVX2 版）。
-    #[cfg(target_feature = "avx2")]
-    #[inline]
+    #[inline(always)]
     pub fn flip(x: u64, p: u64, o: u64) -> u64 {
-        unsafe {
-            let op = _mm_set_epi64x(o as i64, p as i64);
-            let flip = mm_flip(op, x.trailing_zeros() as usize);
-            let rflip = _mm_or_si128(flip, _mm_shuffle_epi32(flip, 0x4e));
-            _mm_cvtsi128_si64(rflip) as u64
-        }
+        BoardFlipCtx::new(p, o).flip1(x.trailing_zeros() as usize)
     }
 }
 
 #[cfg(not(target_feature = "avx2"))]
 mod generic {
+    /// 同一盤面 `(player, opponent)` に対する反転計算コンテキスト（汎用版）。
+    #[derive(Copy, Clone)]
+    pub struct BoardFlipCtx {
+        p: u64,
+        o: u64,
+    }
+
+    impl BoardFlipCtx {
+        #[inline(always)]
+        pub fn new(player: u64, opponent: u64) -> Self {
+            Self {
+                p: player,
+                o: opponent,
+            }
+        }
+
+        #[inline(always)]
+        pub fn flip1(&self, pos: usize) -> u64 {
+            flip_square(pos, self.p, self.o)
+        }
+    }
+
+    /// マス番号 `pos`（0..63、パス時は 64）に手番石 `p` を置いたときに裏返る相手石 `o` のビットマスクを返します（汎用版）。
+    #[inline(always)]
+    pub fn flip_square(pos: usize, p: u64, o: u64) -> u64 {
+        if pos >= 64 {
+            0
+        } else {
+            flip(1u64 << pos, p, o)
+        }
+    }
+
     /// 単一ビット `move_bit` に手番石 `p` を置いたときに裏返る相手石 `o` のビットマスクを返します（汎用版）。
     #[inline(always)]
     pub fn flip(move_bit: u64, p: u64, o: u64) -> u64 {

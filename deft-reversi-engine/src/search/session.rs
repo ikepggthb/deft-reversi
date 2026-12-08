@@ -63,6 +63,7 @@ pub(super) struct Runtime {
     pub(super) pending_lock: Mutex<()>,
     pub(super) pending_ready: Padded<std::sync::Condvar>,
     pub(super) parallel: bool,
+    pub(super) threads: usize,
     /// 終盤完全読みにおいてノード分割（YBWC による並列化）を許可する最小空きマス数（`tree::split_empties`）です。
     pub(super) split_empties: u8,
     /// 実行中イテレーションの選択率タグ（`Selectivity::quality`）です。0 なら ProbCut なしの全幅探索を行います。
@@ -72,6 +73,8 @@ pub(super) struct Runtime {
     pub(super) sigmas: ProbCutSigmas,
     /// ローカル終盤ソルバが ProbCut を試みる最小空きマス数です。
     pub(super) endgame_probcut_min: u8,
+    /// 完全読み（`Selectivity::Full`）直前の準備ステージとして選択探索を実行しているかを表します。
+    pub(super) exact_preparation: bool,
     /// スレッドローカル終盤キャッシュを再利用できるエポック番号です。
     pub(super) cache_epoch: u64,
 }
@@ -178,8 +181,10 @@ pub(super) struct Context {
     pub(super) ancestors: Vec<Arc<Helper>>,
     pub(super) cuts: Vec<Arc<Padded<AtomicBool>>>,
     pub(super) end_cache: EndgameCache,
+    /// ノード数上限が設定されているか（`enter` の高速経路用）。
+    pub(super) node_limited: bool,
     #[cfg(feature = "endgame-pattern-ordering")]
-    pub(super) end_ordering: [Option<(Board, EvalState)>; 3],
+    pub(super) end_ordering: [Option<(Board, EvalState)>; 2],
 }
 impl Drop for Context {
     fn drop(&mut self) {
@@ -216,11 +221,13 @@ pub(super) fn test_context() -> Context {
         pending_lock: Mutex::new(()),
         pending_ready: Padded(std::sync::Condvar::new()),
         parallel: false,
+        threads: 1,
         split_empties: u8::MAX,
         quality: AtomicU8::new(0),
         rules: Arc::from([]),
         sigmas: ProbCutSigmas::NORMAL,
         endgame_probcut_min: super::endgame::PROBCUT_MIN_EMPTIES,
+        exact_preparation: false,
         cache_epoch: 0,
     });
     Context::new(runtime, Vec::new(), Vec::new())

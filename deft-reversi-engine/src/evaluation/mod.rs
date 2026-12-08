@@ -7,12 +7,15 @@
 
 #[cfg(feature = "endgame-pattern-ordering")]
 mod end_ordering;
+pub mod oriented;
 mod pattern;
 mod pen;
 use crate::Board;
 use pattern::definition::{
-    FEATURE_COORD, PATTERN_TABLE_SIZES, SQUARE_TO_FEATURES, TOTAL_PATTERN_WEIGHTS,
+    FEATURE_COORD, N_PATTERNS, NN_OFFSETS, NN_PATTERN_MAP, NN_TABLE_SIZES, PATTERN_OFFSETS,
+    PATTERN_TABLE_SIZES, SQUARE_TO_FEATURES, TOTAL_NN_WEIGHTS, TOTAL_PATTERN_WEIGHTS,
 };
+pub use pattern::definition::{NN_FEATURE_COUNT, NN_PATTERN_COUNT};
 #[allow(unused_imports)]
 pub use pen::{PEN_DIM, PEN_GLOBALS, PEN_HIDDEN, PEN_INPUTS, PenPhase, global_inputs};
 use std::{
@@ -20,15 +23,17 @@ use std::{
     sync::Arc,
 };
 
-/// 評価に使うパターンの種類数（11 種類）です。
-pub const PATTERN_COUNT: usize = 11;
+/// 評価に使う線形パターンの種類数（14 種類）です。
+pub const PATTERN_COUNT: usize = N_PATTERNS;
 /// ゲーム進行度を表すフェーズ数（60：空きマス 60..=1 に対応し、空き 0 マスもフェーズ 59 に丸めます）です。
 pub const PHASE_COUNT: usize = 60;
 /// 1 フェーズあたりのパターン重み数（全パターンテーブルを連結した合計要素数）です。
 pub const PATTERN_WEIGHT_COUNT: usize = TOTAL_PATTERN_WEIGHTS;
+/// NN 埋め込み表の総状態数（10 パターン連結）です。
+pub const NN_WEIGHT_COUNT: usize = TOTAL_NN_WEIGHTS;
 /// 1 フェーズあたりの着手可能数（モビリティ）重み数です（`64 + 自分の合法手数 - 相手の合法手数` で索引付けします）。
 pub const MOBILITY_WEIGHT_COUNT: usize = 128;
-/// 1 回の評価で参照するパターン特徴量の総数（11 パターン × 4 回転方向 = 44 個）です。
+/// 1 回の評価で参照する線形パターン特徴量の総数（14 パターン × 4 回転方向 = 56 個）です。
 pub const FEATURE_COUNT: usize = PATTERN_COUNT * 4;
 
 /// 1 回の評価で参照する線形特徴量（学習・チューニング用）です。
@@ -70,7 +75,24 @@ impl Features {
             mobility: mobility_index(board.get_moves(), board),
         }
     }
+
+    /// 14 種の線形パターン特徴量から、上位桁の除算により 10 種（40 特徴量）の NN 埋め込みインデックスを切り出します。
+    #[inline]
+    pub fn nn_patterns(&self) -> [u32; NN_FEATURE_COUNT] {
+        let mut out = [0u32; NN_FEATURE_COUNT];
+        for (k, &(lin_p, div, _)) in NN_PATTERN_MAP.iter().enumerate() {
+            let lin_off = PATTERN_OFFSETS[lin_p] as u32;
+            let nn_off = NN_OFFSETS[k] as u32;
+            let div = u32::from(div);
+            for r in 0..4 {
+                let raw = self.patterns[lin_p * 4 + r] - lin_off;
+                out[k * 4 + r] = nn_off + raw / div;
+            }
+        }
+        out
+    }
 }
+
 /// 空きマス数から 0..60 のフェーズインデックスを返します。
 fn phase_of(board: &Board) -> usize {
     usize::from(60u8.saturating_sub(board.empty_count())).min(59)
@@ -84,6 +106,12 @@ fn mobility_index(moves: u64, board: &Board) -> usize {
 #[cfg_attr(not(feature = "tuning"), allow(dead_code))]
 pub fn pattern_table_sizes() -> [usize; PATTERN_COUNT] {
     PATTERN_TABLE_SIZES
+}
+
+/// NN 埋め込み表（10 パターン）の各テーブルサイズを返します。
+#[cfg_attr(not(feature = "tuning"), allow(dead_code))]
+pub fn nn_table_sizes() -> [usize; NN_PATTERN_COUNT] {
+    NN_TABLE_SIZES
 }
 
 /// 各パターン重みインデックスに対して、左右反転（鏡像）盤面に対応する重みインデックスを返します。
@@ -125,12 +153,131 @@ pub fn mirror_weights() -> Vec<u32> {
     mirror
 }
 
+/// 2 MiB 境界アラインメント＋Linux `MADV_HUGEPAGE` で確保した読み取り中心の連続配列です。
+pub(super) struct HugeSlice<T: Copy> {
+    ptr: std::ptr::NonNull<T>,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: `HugeSlice<T>` は不変参照共有のみ行い、`T: Copy + Send + Sync` の値を格納します。
+unsafe impl<T: Copy + Send> Send for HugeSlice<T> {}
+unsafe impl<T: Copy + Sync> Sync for HugeSlice<T> {}
+
+impl<T: Copy> Default for HugeSlice<T> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T: Copy> std::ops::Deref for HugeSlice<T> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy> HugeSlice<T> {
+    pub(super) fn empty() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling(),
+            len: 0,
+            layout: std::alloc::Layout::from_size_align(0, 1).unwrap(),
+        }
+    }
+
+    pub(super) fn new_filled(len: usize, fill: T) -> Self {
+        if len == 0 {
+            return Self::empty();
+        }
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .expect("HugeSlice size overflow")
+            .max(1);
+        const HUGE_PAGE: usize = 2 * 1024 * 1024;
+        let use_huge =
+            cfg!(target_arch = "x86_64") && cfg!(target_os = "linux") && bytes >= HUGE_PAGE;
+        let alloc_bytes = if use_huge {
+            (bytes + HUGE_PAGE - 1) & !(HUGE_PAGE - 1)
+        } else {
+            bytes
+        };
+        let align = if use_huge {
+            HUGE_PAGE.max(std::mem::align_of::<T>())
+        } else {
+            64.max(std::mem::align_of::<T>())
+        };
+        let layout = std::alloc::Layout::from_size_align(alloc_bytes, align)
+            .expect("valid HugeSlice layout");
+        // SAFETY: `alloc_bytes > 0` です。直後に `0..len` を `fill` で初期化します。
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw.cast::<T>()) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        #[cfg(target_os = "linux")]
+        if use_huge {
+            const MADV_HUGEPAGE: i32 = 14;
+            unsafe extern "C" {
+                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            }
+            // SAFETY: `ptr` は `alloc_bytes` バイトの有効な領域を指します。
+            unsafe {
+                let _ = madvise(ptr.as_ptr().cast(), alloc_bytes, MADV_HUGEPAGE);
+            }
+        }
+        // SAFETY: `ptr` は `len` 個以上の `T` を格納できる有効な領域です。`MaybeUninit<T>` スライス経由で初期化します。
+        unsafe {
+            std::slice::from_raw_parts_mut(ptr.as_ptr().cast::<std::mem::MaybeUninit<T>>(), len)
+                .fill(std::mem::MaybeUninit::new(fill));
+        }
+        Self { ptr, len, layout }
+    }
+
+    #[inline(always)]
+    pub(super) fn as_slice(&self) -> &[T] {
+        // SAFETY: `0..self.len` は初期化済みです（`len == 0` のときは `dangling` ポインタで長さ 0）。
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline(always)]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `0..self.len` は初期化済みです（`len == 0` のときは `dangling` ポインタで長さ 0）。
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T: Copy> Drop for HugeSlice<T> {
+    fn drop(&mut self) {
+        if self.layout.size() > 0 {
+            // SAFETY: `self.ptr` は `alloc(self.layout)` で確保された領域です。
+            unsafe {
+                std::alloc::dealloc(self.ptr.as_ptr().cast(), self.layout);
+            }
+        }
+    }
+}
+
+struct PhaseMeta {
+    mobility: [i16; 128],
+    bias: i16,
+}
+
+struct FusedPen {
+    tables: HugeSlice<pen::FusedWeight>,
+    phases: Box<[pen::PenMeta]>,
+}
+
 /// 実行時に使う評価モデルです（パターン順の重みテーブルを持ち、4 回転方向で重みを共有します）。
 #[derive(Clone)]
 pub struct PatternModel {
-    phases: Arc<[PatternPhase]>,
-    /// 各フェーズの補助ニューラルネットパラメータ（存在する場合）。
-    pen: Option<Arc<[PenPhase]>>,
+    flat_weights: Arc<HugeSlice<i16>>,
+    phase_meta: Arc<[PhaseMeta]>,
+    /// True when any phase has a non-zero linear pattern/mobility weight or bias.
+    has_linear: bool,
+    /// 各フェーズの補助ニューラルネット（線形重みと埋め込みを同一キャッシュラインへ統合したスラブ）。
+    pen: Option<Arc<FusedPen>>,
+    oriented: Option<Arc<oriented::OrientedNetwork>>,
 }
 /// 1 フェーズ分の線形評価パラメータ（パターン重み・モビリティ重み・バイアス）です。
 #[derive(Clone)]
@@ -177,14 +324,50 @@ impl PatternPhase {
     }
 }
 impl PatternModel {
+    #[inline(always)]
+    pub(super) fn phase_weights(&self, phase: usize) -> &[i16] {
+        let start = phase * TOTAL_PATTERN_WEIGHTS;
+        &self.flat_weights.as_slice()[start..start + TOTAL_PATTERN_WEIGHTS]
+    }
+
+    /// 学習器向けに、指定フェーズの線形パターン重み・モビリティ重み・バイアス（1/128 石単位）を返します。
+    #[cfg(feature = "tuning")]
+    pub fn linear_phase_weights(&self, phase: usize) -> (&[i16], [i16; 128], i16) {
+        let meta = &self.phase_meta[phase];
+        (self.phase_weights(phase), meta.mobility, meta.bias)
+    }
+
+    #[cfg(feature = "endgame-pattern-ordering")]
+    #[inline(always)]
+    pub(super) fn phase_bias(&self, phase: usize) -> i16 {
+        self.phase_meta[phase].bias
+    }
+
     /// 60 フェーズ分の [`PatternPhase`] から [`PatternModel`] を構築します。
     pub fn new(phases: Vec<PatternPhase>) -> Result<Self, &'static str> {
         if phases.len() != PHASE_COUNT {
             return Err("model requires 60 phases");
         }
+        let has_linear = phases.iter().any(|p| {
+            p.bias != 0 || p.mobility.iter().any(|&x| x != 0) || p.weights.iter().any(|&x| x != 0)
+        });
+        let mut flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
+        let mut meta = Vec::with_capacity(PHASE_COUNT);
+        for (p, phase) in phases.into_iter().enumerate() {
+            let start = p * TOTAL_PATTERN_WEIGHTS;
+            flat.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS]
+                .copy_from_slice(&phase.weights);
+            meta.push(PhaseMeta {
+                mobility: phase.mobility,
+                bias: phase.bias,
+            });
+        }
         Ok(Self {
-            phases: phases.into(),
+            flat_weights: Arc::new(flat),
+            phase_meta: meta.into(),
+            has_linear,
             pen: None,
+            oriented: None,
         })
     }
     /// 60 フェーズ分の補助ニューラルネットをモデルに付加します。
@@ -192,25 +375,65 @@ impl PatternModel {
         if pen.len() != PHASE_COUNT {
             return Err("PEN requires 60 phases");
         }
-        self.pen = Some(pen.into());
+        let mut tables = HugeSlice::new_filled(
+            PHASE_COUNT * TOTAL_PATTERN_WEIGHTS,
+            pen::FusedWeight {
+                weight: 0,
+                emb: [0; PEN_DIM],
+            },
+        );
+        let mut metas = Vec::with_capacity(PHASE_COUNT);
+        for (p, phase) in pen.into_iter().enumerate() {
+            let (embeddings, meta) = phase.into_parts();
+            let linear = self.phase_weights(p);
+            let start = p * TOTAL_PATTERN_WEIGHTS;
+            let dst = &mut tables.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
+            for ((slot, &w), &emb) in dst.iter_mut().zip(linear.iter()).zip(embeddings.iter()) {
+                *slot = pen::FusedWeight { weight: w, emb };
+            }
+            metas.push(meta);
+        }
+        self.pen = Some(Arc::new(FusedPen {
+            tables,
+            phases: metas.into_boxed_slice(),
+        }));
+        self.oriented = None;
+        Ok(self)
+    }
+    /// 全フェーズ共有の状態埋め込みと、60 個の方向共有ヘッドを付加します。
+    pub fn with_oriented(
+        mut self,
+        mut network: oriented::OrientedNetwork,
+    ) -> Result<Self, &'static str> {
+        network.validate()?;
+        network.ensure_packed();
+        self.oriented = Some(Arc::new(network));
+        self.pen = None;
         Ok(self)
     }
     /// 補助ニューラルネットを保持しているかを返します。
     pub fn has_pen(&self) -> bool {
-        self.pen.is_some()
+        self.pen.is_some() || self.oriented.is_some()
+    }
+    pub fn oriented(&self) -> Option<&oriented::OrientedNetwork> {
+        self.oriented.as_deref()
     }
     /// 全重みが 0 のダミーモデルを返します（ルール検証や探索テスト用であり、学習済み AI ではありません）。
     pub fn zero() -> Self {
-        Self::new(
-            (0..PHASE_COUNT)
-                .map(|_| PatternPhase {
-                    weights: vec![0; TOTAL_PATTERN_WEIGHTS].into_boxed_slice(),
-                    mobility: [0; 128],
-                    bias: 0,
-                })
-                .collect(),
-        )
-        .unwrap()
+        let flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
+        let meta: Vec<PhaseMeta> = (0..PHASE_COUNT)
+            .map(|_| PhaseMeta {
+                mobility: [0; 128],
+                bias: 0,
+            })
+            .collect();
+        Self {
+            flat_weights: Arc::new(flat),
+            phase_meta: meta.into(),
+            has_linear: false,
+            pen: None,
+            oriented: None,
+        }
     }
     /// 手番側から見た `board` の静的評価値（石差単位、-64..=64）を返します。
     /// 終局局面でも通常と同じ評価式を適用します（探索の末端では終局スコアを別途使います）。
@@ -219,64 +442,124 @@ impl PatternModel {
     }
     #[cfg(test)]
     pub(crate) fn nonzero_for_tests() -> Self {
-        let mut model = Self::zero();
-        for (phase, values) in Arc::get_mut(&mut model.phases)
-            .unwrap()
-            .iter_mut()
-            .enumerate()
-        {
-            for (i, weight) in values.weights.iter_mut().enumerate() {
-                *weight = ((i * 37 + phase * 19) % 257) as i16 - 128;
-            }
-            for (i, weight) in values.mobility.iter_mut().enumerate() {
-                *weight = (i as i16 - 64) * 3;
-            }
-            values.bias = phase as i16 - 30;
-        }
-        model
+        let phases = (0..PHASE_COUNT)
+            .map(|phase| {
+                let mut weights = vec![0i16; TOTAL_PATTERN_WEIGHTS].into_boxed_slice();
+                for (i, weight) in weights.iter_mut().enumerate() {
+                    *weight = ((i * 37 + phase * 19) % 257) as i16 - 128;
+                }
+                let mut mobility = [0i16; 128];
+                for (i, weight) in mobility.iter_mut().enumerate() {
+                    *weight = (i as i16 - 64) * 3;
+                }
+                PatternPhase {
+                    weights,
+                    mobility,
+                    bias: phase as i16 - 30,
+                }
+            })
+            .collect();
+        Self::new(phases).unwrap()
     }
     pub(crate) fn evaluate_state(&self, board: &Board, state: &EvalState) -> i32 {
-        self.evaluate_state_and_moves(board, state).0
+        let (raw, _) = self.evaluate_raw(board, state, true);
+        ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
     }
-    /// 差分更新された [`EvalState`] を用いて評価値を計算し、同時にモビリティ計算で求めた合法手マスクも返します。
-    pub(crate) fn evaluate_state_and_moves(&self, board: &Board, state: &EvalState) -> (i32, u64) {
-        let weights = &self.phases[phase_of(board)];
-        let mut raw = i32::from(weights.bias);
-        let mut offset = 0;
-        for (p, size) in PATTERN_TABLE_SIZES.iter().enumerate() {
-            for r in 0..4 {
-                raw += i32::from(weights.weights[offset + state.current[p * 4 + r] as usize]);
-            }
-            offset += size;
-        }
+    /// 片側視点インデックスのみを用いて丸める前の評価値（1/128 石単位）と合法手マスクを返します。
+    #[inline(always)]
+    pub(crate) fn evaluate_raw_indices_and_moves(
+        &self,
+        board: &Board,
+        indices: &[u16; LANES],
+        use_pen: bool,
+    ) -> (i32, u64) {
+        let (raw, moves) = self.evaluate_raw_indices(board, indices, use_pen);
+        (raw.clamp(-64 * 128, 64 * 128), moves)
+    }
+    #[inline(always)]
+    fn evaluate_raw(&self, board: &Board, state: &EvalState, use_pen: bool) -> (i32, u64) {
+        self.evaluate_raw_indices(board, &state.current, use_pen)
+    }
+    #[inline(always)]
+    fn evaluate_raw_indices(
+        &self,
+        board: &Board,
+        indices: &[u16; LANES],
+        use_pen: bool,
+    ) -> (i32, u64) {
+        let phase = phase_of(board);
         let moves = board.get_moves();
         let opponent_moves = board.get_opponent_moves();
-        raw += i32::from(
-            weights.mobility
-                [64 + moves.count_ones() as usize - opponent_moves.count_ones() as usize],
-        );
-        if let Some(pen) = &self.pen {
-            raw += pen[phase_of(board)].evaluate(
-                board,
-                state,
-                moves.count_ones(),
-                opponent_moves.count_ones(),
+        let my_m = moves.count_ones();
+        let opp_m = opponent_moves.count_ones();
+        let meta = &self.phase_meta[phase];
+        let mob_idx = 64 + my_m as usize - opp_m as usize;
+        // SAFETY: 合法手数は最大 33 のため `mob_idx` は常に `0..128` に収まります。
+        let mut raw = if self.has_linear {
+            i32::from(meta.bias) + i32::from(unsafe { *meta.mobility.get_unchecked(mob_idx) })
+        } else {
+            0
+        };
+        if use_pen
+            && self.has_linear
+            && self.pen.is_none()
+            && let Some(network) = &self.oriented
+        {
+            let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
+            raw += network.evaluate_m3_fused_linear(
+                phase,
+                self.phase_weights(phase),
+                &indices[..FEATURE_COUNT],
+                globals,
             );
+            return (raw, moves);
         }
-        (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
+        if use_pen && let Some(pen) = &self.pen {
+            let start = phase * TOTAL_PATTERN_WEIGHTS;
+            let table = &pen.tables.as_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
+            let (linear, pen_out) =
+                pen.phases[phase].evaluate_fused(table, board, indices, my_m, opp_m);
+            raw += linear + pen_out;
+            return (raw, moves);
+        }
+        if self.has_linear {
+            let weights = self.phase_weights(phase);
+            for (p, &offset) in PATTERN_OFFSETS.iter().enumerate() {
+                let base = p * 4;
+                // SAFETY: `indices[p * 4 + r] < PATTERN_TABLE_SIZES[p]` かつ `weights.len() == TOTAL_PATTERN_WEIGHTS` です。
+                unsafe {
+                    let i0 = offset + usize::from(*indices.get_unchecked(base));
+                    let i1 = offset + usize::from(*indices.get_unchecked(base + 1));
+                    let i2 = offset + usize::from(*indices.get_unchecked(base + 2));
+                    let i3 = offset + usize::from(*indices.get_unchecked(base + 3));
+                    raw += i32::from(*weights.get_unchecked(i0))
+                        + i32::from(*weights.get_unchecked(i1))
+                        + i32::from(*weights.get_unchecked(i2))
+                        + i32::from(*weights.get_unchecked(i3));
+                }
+            }
+        }
+        if use_pen && let Some(network) = &self.oriented {
+            let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
+            raw += network.evaluate_m3(phase, &indices[..FEATURE_COUNT], globals);
+        }
+        (raw, moves)
     }
     /// この評価重みが対応する DPR2 バージョンを返します。
-    /// 石数入力を読むネットワーク（`PEN2`）を持つ場合は 4、それ以外のネットワーク（`PEN1`）を持つ場合は 3、
+    /// 方向共有ネットワーク（`OPN1`）を持つ場合は 5、石数入力を読むネットワーク（`PEN2`）を持つ場合は 4、それ以外のネットワーク（`PEN1`）を持つ場合は 3、
     /// ネットワークを持たない場合は 1 です。[`Model::write_to`](crate::Model::write_to) で較正データを末尾に書くと
     /// バージョン 1 はバージョン 2 になります。
     pub(crate) fn version(&self) -> u32 {
+        if self.oriented.is_some() {
+            return 5;
+        }
         match &self.pen {
-            Some(pen) if pen.iter().any(PenPhase::needs_pen2) => 4,
+            Some(pen) if pen.phases.iter().any(pen::PenMeta::needs_pen2) => 4,
             Some(_) => 3,
             None => 1,
         }
     }
-    /// 較正データを除いた評価モデル全体を書き出します（補助ニューラルネットを持つ場合は DPR2 バージョン 4 または 3、なければバージョン 1）。
+    /// 較正データを除いた評価モデル全体を書き出します（補助ニューラルネットを持つ場合は DPR2 バージョン 5・4・3、なければバージョン 1）。
     /// 較正データも含めた書き出しは [`Model::write_to`](crate::Model::write_to) を使用してください（レイアウトは `model.rs` 参照）。
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
         let version = self.version();
@@ -313,13 +596,14 @@ impl PatternModel {
     /// 60 フェーズ分の重み（リトルエンディアン `i16` のパターンテーブル、モビリティ、バイアス）を書き出します。
     pub(crate) fn write_phases(&self, mut out: impl Write) -> io::Result<()> {
         let mut bytes = Vec::with_capacity((TOTAL_PATTERN_WEIGHTS + 129) * 2);
-        for phase in self.phases.iter() {
+        for p in 0..PHASE_COUNT {
             bytes.clear();
-            for &value in phase
-                .weights
+            let meta = &self.phase_meta[p];
+            for &value in self
+                .phase_weights(p)
                 .iter()
-                .chain(phase.mobility.iter())
-                .chain(std::iter::once(&phase.bias))
+                .chain(meta.mobility.iter())
+                .chain(std::iter::once(&meta.bias))
             {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
@@ -327,21 +611,32 @@ impl PatternModel {
         }
         Ok(())
     }
-    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`）と 60 フェーズ分のネットワークを書き出します（`pen.rs` 参照）。
+    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`、5 では `OPN1`）とネットワークのネットワークを書き出します（`pen.rs` 参照）。
     pub(crate) fn write_pen(&self, mut out: impl Write) -> io::Result<()> {
+        if let Some(network) = &self.oriented {
+            return network.write(&mut out);
+        }
         let (tag, inputs) = if self.version() == 4 {
             (b"PEN2", PEN_INPUTS)
         } else {
             (b"PEN1", pen::PEN1_INPUTS)
         };
         out.write_all(tag)?;
-        for phase in self.pen.iter().flat_map(|p| p.iter()) {
-            phase.write(&mut out, inputs)?;
+        if let Some(pen) = &self.pen {
+            for (p, phase) in pen.phases.iter().enumerate() {
+                let start = p * TOTAL_PATTERN_WEIGHTS;
+                let table = &pen.tables.as_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
+                phase.write(table, &mut out, inputs)?;
+            }
         }
         Ok(())
     }
-    /// タグに続く 60 フェーズ分のネットワークを読み込みます（DPR2 バージョン 3 では `PEN1`、バージョン 4 では `PEN2`）。
+    /// タグに続く 60 フェーズ分のネットワークを読み込みます（DPR2 バージョン 3 では `PEN1`、4 では `PEN2`、5 では共有表と `OPN1`）。
     pub(crate) fn read_pen(mut self, mut input: impl Read, version: u32) -> io::Result<Self> {
+        if version == 5 {
+            self.oriented = Some(Arc::new(oriented::OrientedNetwork::read(&mut input)?));
+            return Ok(self);
+        }
         let (expected, inputs) = if version == 4 {
             (b"PEN2", PEN_INPUTS)
         } else {
@@ -355,40 +650,71 @@ impl PatternModel {
                 "missing pattern embedding network",
             ));
         }
-        let pen = (0..PHASE_COUNT)
-            .map(|_| PenPhase::read(&mut input, inputs))
-            .collect::<io::Result<Vec<_>>>()?;
-        self.pen = Some(pen.into());
+        let mut tables = HugeSlice::new_filled(
+            PHASE_COUNT * TOTAL_PATTERN_WEIGHTS,
+            pen::FusedWeight {
+                weight: 0,
+                emb: [0; PEN_DIM],
+            },
+        );
+        let mut metas = Vec::with_capacity(PHASE_COUNT);
+        for p in 0..PHASE_COUNT {
+            let start = p * TOTAL_PATTERN_WEIGHTS;
+            let linear = self.phase_weights(p);
+            let dst = &mut tables.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
+            metas.push(pen::PenMeta::read_into(&mut input, inputs, linear, dst)?);
+        }
+        self.pen = Some(Arc::new(FusedPen {
+            tables,
+            phases: metas.into_boxed_slice(),
+        }));
         Ok(self)
     }
     pub(crate) fn read_phases(mut input: impl Read) -> io::Result<Self> {
-        let mut phases = Vec::with_capacity(PHASE_COUNT);
+        let mut flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
+        let mut meta = Vec::with_capacity(PHASE_COUNT);
         let mut bytes = vec![0; (TOTAL_PATTERN_WEIGHTS + 129) * 2];
-        for _ in 0..PHASE_COUNT {
+        let mut has_linear = false;
+        for p in 0..PHASE_COUNT {
             input.read_exact(&mut bytes)?;
             let mut values = bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|b| i16::from_le_bytes([b[0], b[1]]));
-            let weights = values.by_ref().take(TOTAL_PATTERN_WEIGHTS).collect();
+            let start = p * TOTAL_PATTERN_WEIGHTS;
+            for dst in &mut flat.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS] {
+                let v = values.next().unwrap();
+                if v != 0 {
+                    has_linear = true;
+                }
+                *dst = v;
+            }
             let mobility = std::array::from_fn(|_| values.next().unwrap());
             let bias = values.next().unwrap();
-            phases.push(PatternPhase {
-                weights,
-                mobility,
-                bias,
-            });
+            if bias != 0 || mobility.iter().any(|&x| x != 0) {
+                has_linear = true;
+            }
+            meta.push(PhaseMeta { mobility, bias });
         }
-        Ok(Self::new(phases).unwrap())
+        Ok(Self {
+            flat_weights: Arc::new(flat),
+            phase_meta: meta.into(),
+            has_linear,
+            pen: None,
+            oriented: None,
+        })
     }
 }
 
-/// ベクトル加算で一括差分更新できるよう、44 レーンを 48 に切り上げたレーン数です。
-const LANES: usize = 48;
+/// ベクトル加算で一括差分更新できるよう、56 レーンを 64 に切り上げたレーン数です。
+const LANES: usize = 64;
 
-/// `SQUARE_DELTA[sq][f]` はマス `sq` が特徴量 `f` に持つ 3 進重みです（無関係な場合は 0）。
-static SQUARE_DELTA: [[u16; LANES]; 64] = {
+#[repr(align(32))]
+struct Align32<T>(T);
+
+/// `SQUARE_DELTA.0[sq][f]` はマス `sq` が特徴量 `f` に持つ 3 進重みです（無関係な場合は 0）。
+static SQUARE_DELTA: Align32<[[u16; LANES]; 64]> = Align32({
     let mut table = [[0u16; LANES]; 64];
     let mut sq = 0;
     while sq < 64 {
@@ -402,14 +728,15 @@ static SQUARE_DELTA: [[u16; LANES]; 64] = {
         sq += 1;
     }
     table
-};
+});
 
 /// 差分評価用の 3 進パターンインデックスを保持する状態です。
 ///
-/// 1 手進めるたびに 44 個の特徴量を盤面全体から計算し直すと重いため、変化したマス分だけ加減算します。
+/// 1 手進めるたびに 56 個の特徴量を盤面全体から計算し直すと重いため、変化したマス分だけ加減算します。
 /// さらに手番側視点（`current`）と相手側視点（`swapped`）の両方をあらかじめ保持しておくことで、
 /// 手番交代時に 3 進数の各桁（1 ↔ 2）を反転させる手間をなくしています。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(align(32))]
 pub(crate) struct EvalState {
     current: [u16; LANES],
     swapped: [u16; LANES],
@@ -441,10 +768,76 @@ impl EvalState {
         state
     }
     /// パス時に手番側と相手側の視点を入れ替えます。
-    pub(crate) fn passed(self) -> Self {
+    pub(crate) fn passed(&self) -> Self {
         Self {
             current: self.swapped,
             swapped: self.current,
+        }
+    }
+    /// 現在の手番側視点のパターンインデックス配列を返します。
+    #[inline(always)]
+    pub(crate) fn current_indices(&self) -> &[u16; LANES] {
+        &self.current
+    }
+    /// 着手（`bit` に石を置き、`flips` を裏返す）後の子局面について、手番側視点（`current`）のみを計算します。
+    /// 1 手先の静的評価だけを行うムーブオーダリングで、相手視点（`swapped`）の更新とコピーを省きます。
+    #[inline]
+    pub(crate) fn played_current(&self, bit: u64, mut flips: u64) -> [u16; LANES] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            const {
+                assert!(LANES == 64);
+            }
+            // SAFETY: `EvalState` と `SQUARE_DELTA` は 32 バイト境界へアラインされており、64 × u16 = 128 バイト = 4 × 32 バイトです。
+            unsafe {
+                let sw = self.swapped.as_ptr() as *const __m256i;
+                let pl = SQUARE_DELTA
+                    .0
+                    .get_unchecked(bit.trailing_zeros() as usize)
+                    .as_ptr() as *const __m256i;
+                let mut c0 = _mm256_add_epi16(_mm256_load_si256(sw), _mm256_load_si256(pl));
+                let mut c1 =
+                    _mm256_add_epi16(_mm256_load_si256(sw.add(1)), _mm256_load_si256(pl.add(1)));
+                let mut c2 =
+                    _mm256_add_epi16(_mm256_load_si256(sw.add(2)), _mm256_load_si256(pl.add(2)));
+                let mut c3 =
+                    _mm256_add_epi16(_mm256_load_si256(sw.add(3)), _mm256_load_si256(pl.add(3)));
+                while flips != 0 {
+                    let sq = flips.trailing_zeros() as usize;
+                    flips &= flips - 1;
+                    let d = SQUARE_DELTA.0.get_unchecked(sq).as_ptr() as *const __m256i;
+                    c0 = _mm256_sub_epi16(c0, _mm256_load_si256(d));
+                    c1 = _mm256_sub_epi16(c1, _mm256_load_si256(d.add(1)));
+                    c2 = _mm256_sub_epi16(c2, _mm256_load_si256(d.add(2)));
+                    c3 = _mm256_sub_epi16(c3, _mm256_load_si256(d.add(3)));
+                }
+                let mut out = std::mem::MaybeUninit::<[u16; LANES]>::uninit();
+                let dst = out.as_mut_ptr() as *mut __m256i;
+                _mm256_storeu_si256(dst, c0);
+                _mm256_storeu_si256(dst.add(1), c1);
+                _mm256_storeu_si256(dst.add(2), c2);
+                _mm256_storeu_si256(dst.add(3), c3);
+                out.assume_init()
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut indices = self.swapped;
+            for (index, d) in indices
+                .iter_mut()
+                .zip(&SQUARE_DELTA.0[bit.trailing_zeros() as usize])
+            {
+                *index = index.wrapping_add(*d);
+            }
+            while flips != 0 {
+                let delta = &SQUARE_DELTA.0[flips.trailing_zeros() as usize];
+                flips &= flips - 1;
+                for (index, d) in indices.iter_mut().zip(delta) {
+                    *index = index.wrapping_sub(*d);
+                }
+            }
+            indices
         }
     }
     /// 着手（`bit` に石を置き、`flips` を裏返す）後の差分インデックスを計算します。
@@ -452,26 +845,99 @@ impl EvalState {
     /// 着手マスは手番側で 0→2（相手視点で 0→1）、裏返ったマスは手番側で 1→2（相手視点で 2→1）へ
     /// 変化するため、それに対応する 3 進重みを加減算したうえで両視点を入れ替えます。
     #[inline]
-    pub(crate) fn played(self, bit: u64, mut flips: u64) -> Self {
-        let mut flipped = [0u16; LANES];
-        while flips != 0 {
-            let delta = &SQUARE_DELTA[flips.trailing_zeros() as usize];
-            flips &= flips - 1;
-            for (sum, d) in flipped.iter_mut().zip(delta) {
-                *sum = sum.wrapping_add(*d);
+    pub(crate) fn played(&self, bit: u64, mut flips: u64) -> Self {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            const {
+                assert!(LANES == 64);
+            }
+            // SAFETY: `EvalState` と `SQUARE_DELTA` は 32 バイト境界へアラインされており、64 × u16 = 4 × __m256i です。
+            unsafe {
+                let mut f0 = _mm256_setzero_si256();
+                let mut f1 = _mm256_setzero_si256();
+                let mut f2 = _mm256_setzero_si256();
+                let mut f3 = _mm256_setzero_si256();
+                while flips != 0 {
+                    let sq = flips.trailing_zeros() as usize;
+                    flips &= flips - 1;
+                    let d = SQUARE_DELTA.0.get_unchecked(sq).as_ptr() as *const __m256i;
+                    f0 = _mm256_add_epi16(f0, _mm256_load_si256(d));
+                    f1 = _mm256_add_epi16(f1, _mm256_load_si256(d.add(1)));
+                    f2 = _mm256_add_epi16(f2, _mm256_load_si256(d.add(2)));
+                    f3 = _mm256_add_epi16(f3, _mm256_load_si256(d.add(3)));
+                }
+                let pl = SQUARE_DELTA
+                    .0
+                    .get_unchecked(bit.trailing_zeros() as usize)
+                    .as_ptr() as *const __m256i;
+                let p0 = _mm256_load_si256(pl);
+                let p1 = _mm256_load_si256(pl.add(1));
+                let p2 = _mm256_load_si256(pl.add(2));
+                let p3 = _mm256_load_si256(pl.add(3));
+
+                let cur = self.current.as_ptr() as *const __m256i;
+                let sw = self.swapped.as_ptr() as *const __m256i;
+
+                let nc0 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_load_si256(sw), p0), f0);
+                let nc1 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_load_si256(sw.add(1)), p1), f1);
+                let nc2 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_load_si256(sw.add(2)), p2), f2);
+                let nc3 = _mm256_sub_epi16(_mm256_add_epi16(_mm256_load_si256(sw.add(3)), p3), f3);
+
+                let ns0 = _mm256_add_epi16(
+                    _mm256_add_epi16(_mm256_load_si256(cur), _mm256_add_epi16(p0, p0)),
+                    f0,
+                );
+                let ns1 = _mm256_add_epi16(
+                    _mm256_add_epi16(_mm256_load_si256(cur.add(1)), _mm256_add_epi16(p1, p1)),
+                    f1,
+                );
+                let ns2 = _mm256_add_epi16(
+                    _mm256_add_epi16(_mm256_load_si256(cur.add(2)), _mm256_add_epi16(p2, p2)),
+                    f2,
+                );
+                let ns3 = _mm256_add_epi16(
+                    _mm256_add_epi16(_mm256_load_si256(cur.add(3)), _mm256_add_epi16(p3, p3)),
+                    f3,
+                );
+
+                let mut out = std::mem::MaybeUninit::<Self>::uninit();
+                let ptr = out.as_mut_ptr();
+                let dst_c = std::ptr::addr_of_mut!((*ptr).current) as *mut __m256i;
+                let dst_s = std::ptr::addr_of_mut!((*ptr).swapped) as *mut __m256i;
+                _mm256_store_si256(dst_c, nc0);
+                _mm256_store_si256(dst_c.add(1), nc1);
+                _mm256_store_si256(dst_c.add(2), nc2);
+                _mm256_store_si256(dst_c.add(3), nc3);
+                _mm256_store_si256(dst_s, ns0);
+                _mm256_store_si256(dst_s.add(1), ns1);
+                _mm256_store_si256(dst_s.add(2), ns2);
+                _mm256_store_si256(dst_s.add(3), ns3);
+                out.assume_init()
             }
         }
-        let placed = &SQUARE_DELTA[bit.trailing_zeros() as usize];
-        let mut next = self;
-        for i in 0..LANES {
-            next.current[i] = self.swapped[i]
-                .wrapping_add(placed[i])
-                .wrapping_sub(flipped[i]);
-            next.swapped[i] = self.current[i]
-                .wrapping_add(placed[i].wrapping_mul(2))
-                .wrapping_add(flipped[i]);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut flipped = [0u16; LANES];
+            while flips != 0 {
+                let delta = &SQUARE_DELTA.0[flips.trailing_zeros() as usize];
+                flips &= flips - 1;
+                for (sum, d) in flipped.iter_mut().zip(delta) {
+                    *sum = sum.wrapping_add(*d);
+                }
+            }
+            let placed = &SQUARE_DELTA.0[bit.trailing_zeros() as usize];
+            let mut next = *self;
+            for i in 0..LANES {
+                next.current[i] = self.swapped[i]
+                    .wrapping_add(placed[i])
+                    .wrapping_sub(flipped[i]);
+                next.swapped[i] = self.current[i]
+                    .wrapping_add(placed[i].wrapping_mul(2))
+                    .wrapping_add(flipped[i]);
+            }
+            next
         }
-        next
     }
 }
 
@@ -517,12 +983,11 @@ mod tests {
         for (i, &m) in mirror.iter().enumerate() {
             assert_eq!(mirror[m as usize] as usize, i);
         }
-        // 長対角線だけは回転のなかに自身の鏡像が含まれるため不変になりますが、
-        // それ以外のすべてのテーブルでは状態同士が鏡像のペアを作ります。
+        // 14 パターンすべて鏡像が自身の回転のどれかに一致するため、各テーブルで状態同士が鏡像のペアを作ります。
         let mut offset = 0;
         for (p, size) in PATTERN_TABLE_SIZES.into_iter().enumerate() {
             let moved = (offset..offset + size).any(|i| mirror[i] as usize != i);
-            assert_eq!(moved, p != PATTERN_COUNT - 1, "pattern {p}");
+            assert!(moved, "pattern {p}");
             offset += size;
         }
         let flip = |bits: u64| {
@@ -571,13 +1036,14 @@ mod score_tests {
         let mut board = Board::new();
         while !board.is_terminal() {
             let f = Features::of(&board);
-            let phase = &model.phases[f.phase];
-            let raw = i32::from(phase.bias)
+            let weights = model.phase_weights(f.phase);
+            let meta = &model.phase_meta[f.phase];
+            let raw = i32::from(meta.bias)
                 + f.patterns
                     .iter()
-                    .map(|&i| i32::from(phase.weights[i as usize]))
+                    .map(|&i| i32::from(weights[i as usize]))
                     .sum::<i32>()
-                + i32::from(phase.mobility[f.mobility]);
+                + i32::from(meta.mobility[f.mobility]);
             assert_eq!(
                 model.evaluate(&board),
                 ((raw + raw.signum() * 64) / 128).clamp(-64, 64)

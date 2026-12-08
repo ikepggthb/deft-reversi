@@ -17,11 +17,33 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import common  # noqa: E402
 import clock_match  # noqa: E402
+import match as match_bench  # noqa: E402
 from common import POSITIONS, Deft, DEFAULTS, empties, engine, fetch_xot, paths, read_answers  # noqa: E402
 
 
 class Common(unittest.TestCase):
     """common.py のパス解決・局面読み込み・エンジン設定・CLI 呼び出しを検証するテスト群。"""
+
+    def test_fixed_depth_is_symmetric_and_ignores_level_endgame_override(self):
+        with patch.dict("os.environ", {"DEFT_ENDGAME": "100:20", "OPP_MODEL": "/tmp/model"}), patch.object(match_bench, "Gtp") as gtp:
+            for kind in ("deft", "deft-opp"):
+                match_bench.engine(kind, "depth5", 0)
+                argv = gtp.call_args.args[0]
+                self.assertEqual(argv[argv.index("--depth") + 1], "5")
+                self.assertNotIn("--endgame", argv)
+                self.assertNotIn("--level", argv)
+
+    def test_deft_opp_uses_opponent_model_and_time_limit(self):
+        with patch.dict("os.environ", {"OPP_MODEL": "/tmp/model"}), patch.object(match_bench, "Gtp") as gtp:
+            match_bench.engine("deft-opp", "time1:1.45", 0)
+            argv = gtp.call_args.args[0]
+            self.assertEqual(argv[argv.index("--model") + 1], "/tmp/model")
+            self.assertEqual(argv[argv.index("--game-ms") + 1], "1000")
+
+    def test_match_worker_failure_is_not_reported_as_a_complete_match(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"XOT": "", "XOT_FIRST": ""}), patch.object(match_bench, "engine", side_effect=RuntimeError("test engine failure")), patch.object(sys, "argv", ["match.py", "deft", "depth5", "1", str(Path(directory) / "match.tsv")]):
+            with self.assertRaisesRegex(RuntimeError, "match worker failed"):
+                match_bench.main()
 
     def test_answers_are_the_best_scores(self):
         """正解付き .obf から最善手スコアと空きマス数を正しく読み取れることを確認する。"""

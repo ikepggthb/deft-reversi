@@ -1,6 +1,6 @@
 //! reversi-dataset-gen（rdg）形式の `.rd` データセットを読み書きし、内容確認用のフィンガープリントを計算するモジュール。
 //!
-//! `.rd` データセットは、盤面と「その局面から最善を尽くしたときの最終石差」をペアにした学習用バイナリ形式である。
+//! `.rd` データセットは、盤面と「手番側から見た実際の終局石差などのラベル」をペアにした学習用バイナリ形式である。
 //! ディレクトリ構成は `phase_<NN>/<split>.rd` となっており、フェーズ番号 `NN` は「石数 − 4」の 2 桁の数値（例：12 石なら `phase_08`）を表す。
 //! 各ファイルは先頭 10 バイトの識別子 `RDGBBVAL1\n` に続いて、18 バイトのレコードが連続して並ぶ：
 //! - 手番側の石ビットボード（`u64` リトルエンディアン）
@@ -74,13 +74,22 @@ pub fn fingerprint(path: &Path) -> io::Result<Fingerprint> {
 
 /// `path` の全レコードを読み込み、各盤面が `stones` 個の石を持ちラベルが `-64..=64` に収まることを検証する。
 pub fn read(path: &Path, stones: u8) -> io::Result<Vec<Record>> {
-    let n = count(path)?;
+    read_slice(path, stones, 0, usize::MAX)
+}
+
+/// Bounded block read for joint training across phases without loading the full corpus.
+pub fn read_slice(path: &Path, stones: u8, start: u64, limit: usize) -> io::Result<Vec<Record>> {
+    use std::io::{Seek, SeekFrom};
+    let n = count(path)?.saturating_sub(start).min(limit as u64);
     let mut input = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut magic = [0; MAGIC.len()];
     input.read_exact(&mut magic)?;
     if magic != MAGIC {
         return Err(invalid(path, "not an RDGBBVAL1 file"));
     }
+    input.seek(SeekFrom::Start(
+        MAGIC.len() as u64 + start * RECORD_SIZE as u64,
+    ))?;
     let mut records = Vec::with_capacity(n as usize);
     let mut bytes = [0; RECORD_SIZE];
     for i in 0..n {
@@ -132,6 +141,9 @@ mod tests {
         write(&file, &records);
         assert_eq!(count(&file).unwrap(), 2);
         assert_eq!(read(&file, 4).unwrap(), records);
+        assert_eq!(read_slice(&file, 4, 1, 1).unwrap(), records[1..]);
+        assert_eq!(read_slice(&file, 4, 0, 1).unwrap(), records[..1]);
+        assert!(read_slice(&file, 4, 2, 1).unwrap().is_empty());
         let print = fingerprint(&file).unwrap();
         write(&file, &[records[1], records[0]]);
         assert_ne!(fingerprint(&file).unwrap(), print);
