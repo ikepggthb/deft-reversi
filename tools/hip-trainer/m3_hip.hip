@@ -181,14 +181,10 @@ __device__ __forceinline__ float screlu(float x) {
     return c * c;
 }
 __device__ __forceinline__ float screlu_grad(float x, float u) {
-    if (x > 0.0f && x < 1.0f) return u * (2.0f * x);
-    if ((x <= 0.0f && u < 0.0f) || (x >= 1.0f && u > 0.0f)) return u * 0.01f;
-    return 0.0f;
+    return (x > 0.0f && x < 1.0f) ? (u * (2.0f * x)) : (u * 0.01f);
 }
 __device__ __forceinline__ float clip_grad(float x, float u) {
-    if (x > 0.0f && x < 1.0f) return u;
-    if ((x <= 0.0f && u < 0.0f) || (x >= 1.0f && u > 0.0f)) return u * 0.01f;
-    return 0.0f;
+    return (x > 0.0f && x < 1.0f) ? u : (u * 0.01f);
 }
 __device__ __forceinline__ float wave32_sum(float v) {
     v += __shfl_xor(v, 16, 32);
@@ -735,7 +731,7 @@ __global__ void m3_update_heads_and_reset_kernel(
         w -= dlr * (m / c1) / (sqrtf(v / c2) + 1e-8f);
         if (i < OFF_B1) {
             w = fminf(fmaxf(w, -127.0f / 64.0f), 127.0f / 64.0f);
-        } else if (i >= OFF_W2 && i < OFF_OUT) {
+        } else if (i < OFF_OUT) {
             w = fminf(fmaxf(w, -15.0f), 15.0f);
         }
         h[i] = w;

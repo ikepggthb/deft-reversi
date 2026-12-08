@@ -184,22 +184,14 @@ fn screlu(x: f32) -> f32 {
 fn screlu_grad(x: f32, u: f32) -> f32 {
     if x > 0. && x < 1. {
         u * (2. * x)
-    } else if (x <= 0. && u < 0.) || (x >= 1. && u > 0.) {
-        u * 0.01
     } else {
-        0.
+        u * 0.01
     }
 }
 
 #[inline]
 fn clip_grad(x: f32, u: f32) -> f32 {
-    if x > 0. && x < 1. {
-        u
-    } else if (x <= 0. && u < 0.) || (x >= 1. && u > 0.) {
-        u * 0.01
-    } else {
-        0.
-    }
+    if x > 0. && x < 1. { u } else { u * 0.01 }
 }
 
 #[inline]
@@ -1296,7 +1288,7 @@ pub fn run(args: TrainArgs) -> Result<()> {
                 for w in &mut state.network.heads[p][..l.b1] {
                     *w = w.clamp(-127. / 64., 127. / 64.);
                 }
-                for w in &mut state.network.heads[p][l.w2..l.output] {
+                for w in &mut state.network.heads[p][l.b1..l.output] {
                     *w = w.clamp(-15.0, 15.0);
                 }
             }
@@ -1528,15 +1520,11 @@ mod tests {
 
     #[test]
     fn sparse_adamw_paired_mirror_and_freeze_linear() {
-        // Verify one-sided leaky gradient never pushes saturated units further outward.
-        assert_eq!(screlu_grad(1.5, -1.0), 0.0);
-        assert!(screlu_grad(1.5, 1.0) > 0.0);
-        assert_eq!(screlu_grad(-0.5, 1.0), 0.0);
-        assert!(screlu_grad(-0.5, -1.0) < 0.0);
-        assert_eq!(clip_grad(1.5, -1.0), 0.0);
-        assert!(clip_grad(1.5, 1.0) > 0.0);
-        assert_eq!(clip_grad(-0.5, 1.0), 0.0);
-        assert!(clip_grad(-0.5, -1.0) < 0.0);
+        // Verify unbiased bidirectional leaky gradient (zero-mean noise stays zero-mean).
+        assert_eq!(screlu_grad(1.5, 1.0) + screlu_grad(1.5, -1.0), 0.0);
+        assert_eq!(screlu_grad(-0.5, 1.0) + screlu_grad(-0.5, -1.0), 0.0);
+        assert_eq!(clip_grad(1.5, 1.0) + clip_grad(1.5, -1.0), 0.0);
+        assert_eq!(clip_grad(-0.5, 1.0) + clip_grad(-0.5, -1.0), 0.0);
 
         let mut board_rng = StdRng::seed_from_u64(502);
         let asymmetric = crate::test_records(&mut board_rng, 28, 1)[0].board;
