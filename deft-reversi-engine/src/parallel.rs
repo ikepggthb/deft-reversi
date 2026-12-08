@@ -35,6 +35,8 @@ pub(crate) trait SplitWork: Send + Sync {
     fn is_joinable(&self) -> bool;
     /// 優先度（大きいほど優先して盗まれます。空きマス数または残り探索深さ）。
     fn priority(&self) -> u8;
+    /// 祖先 ID 群の 64 ビットブルームフィルタです（非子孫を 1 命令で除外します）。
+    fn ancestor_mask(&self) -> u64;
     /// 指定された祖先 ID の配下にある子孫分割点かを返します。
     fn has_ancestor(&self, ancestor_id: u64) -> bool;
     /// ヘルパーとして参加を試み、参加できた場合はその場で探索を実行して `true` を返します。
@@ -68,9 +70,17 @@ struct WakeState {
     direct_jobs: VecDeque<Job>,
 }
 
+/// 公開レジストリ内にキャッシュする分割点メタデータです（ロック下の仮想呼び出しとキャッシュミスを削減します）。
+struct SplitEntry {
+    id: u64,
+    priority: u8,
+    ancestor_mask: u64,
+    work: Arc<dyn SplitWork>,
+}
+
 /// Pull / Late-Join 型ワーカープールです。
 pub(crate) struct Pool {
-    splits: Mutex<Vec<Arc<dyn SplitWork>>>,
+    splits: Mutex<Vec<SplitEntry>>,
     open_splits: Padded<AtomicUsize>,
     work_epoch: Padded<AtomicU64>,
     idle_workers: Padded<AtomicUsize>,
@@ -247,13 +257,20 @@ impl Pool {
         ancestors: &[Arc<Helper>],
         wake_workers: usize,
     ) {
+        let entry = SplitEntry {
+            id: split.id(),
+            priority: split.priority(),
+            ancestor_mask: split.ancestor_mask(),
+            work: split,
+        };
         {
             let mut splits = lock(&self.splits);
-            splits.push(split);
+            splits.push(entry);
             self.open_splits.store(splits.len(), Ordering::Release);
         }
         self.work_epoch.fetch_add(1, Ordering::SeqCst);
         for ancestor in ancestors.iter().rev() {
+            ancestor.descendant_epoch.fetch_add(1, Ordering::SeqCst);
             if ancestor.available.load(Ordering::Acquire) {
                 ancestor.wake();
             }
@@ -274,7 +291,7 @@ impl Pool {
     /// 完了またはカットされた分割点を公開レジストリから除去します。
     pub(crate) fn unregister_split(&self, id: u64) {
         let mut splits = lock(&self.splits);
-        if let Some(pos) = splits.iter().position(|s| s.id() == id) {
+        if let Some(pos) = splits.iter().position(|s| s.id == id) {
             splits.swap_remove(pos);
             self.open_splits.store(splits.len(), Ordering::Release);
         }
@@ -288,11 +305,16 @@ impl Pool {
             }
             let candidate = {
                 let splits = lock(&self.splits);
-                splits
-                    .iter()
-                    .filter(|s| s.is_joinable())
-                    .max_by_key(|s| s.priority())
-                    .cloned()
+                let mut best: Option<&SplitEntry> = None;
+                for s in splits.iter() {
+                    if best.is_some_and(|b| s.priority <= b.priority) {
+                        continue;
+                    }
+                    if s.work.is_joinable() {
+                        best = Some(s);
+                    }
+                }
+                best.map(|s| s.work.clone())
             };
             let Some(split) = candidate else {
                 return false;
@@ -306,17 +328,25 @@ impl Pool {
 
     /// 指定された祖先 ID の配下にある最も優先度が高い参加可能分割点を 1 つ選んで実行します（待機中マスター用）。
     pub(crate) fn steal_descendant(&self, ancestor_id: u64) -> bool {
+        let mask_bit = 1u64 << (ancestor_id & 63);
         for _ in 0..8 {
             if self.open_splits.load(Ordering::Acquire) == 0 {
                 return false;
             }
             let candidate = {
                 let splits = lock(&self.splits);
-                splits
-                    .iter()
-                    .filter(|s| s.has_ancestor(ancestor_id) && s.is_joinable())
-                    .max_by_key(|s| s.priority())
-                    .cloned()
+                let mut best: Option<&SplitEntry> = None;
+                for s in splits.iter() {
+                    if (s.ancestor_mask & mask_bit) == 0
+                        || best.is_some_and(|b| s.priority <= b.priority)
+                    {
+                        continue;
+                    }
+                    if s.work.has_ancestor(ancestor_id) && s.work.is_joinable() {
+                        best = Some(s);
+                    }
+                }
+                best.map(|s| s.work.clone())
             };
             let Some(split) = candidate else {
                 return false;
@@ -352,6 +382,7 @@ struct HelpState;
 /// 子タスクの完了を待つ間、子孫分割点をスティーリングしながら合流待機するための同期プリミティブです。
 pub(crate) struct Helper {
     id: u64,
+    descendant_epoch: AtomicU64,
     available: AtomicBool,
     sleeping: AtomicBool,
     state: Mutex<HelpState>,
@@ -363,6 +394,7 @@ impl Helper {
     pub(crate) fn new(id: u64) -> Self {
         Self {
             id,
+            descendant_epoch: AtomicU64::new(0),
             available: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             state: Mutex::new(HelpState),
@@ -390,20 +422,30 @@ impl Helper {
         const SPIN_ITERS: u32 = 2000;
         const MAX_WAIT_YIELDS: u32 = 256;
         let mut yields = 0u32;
+        let mut need_steal = true;
+        let mut depoch = self.descendant_epoch.load(Ordering::SeqCst);
         loop {
             if complete() {
                 self.available.store(false, Ordering::Release);
                 return;
             }
-            let epoch = pool.work_epoch.load(Ordering::SeqCst);
-            if pool.steal_descendant(self.id) {
-                yields = 0;
-                continue;
+            if need_steal {
+                self.available.store(false, Ordering::Release);
+                depoch = self.descendant_epoch.load(Ordering::SeqCst);
+                if pool.steal_descendant(self.id) {
+                    yields = 0;
+                    continue;
+                }
+                need_steal = false;
             }
             self.available.store(true, Ordering::Release);
             let mut woke = false;
             for _ in 0..SPIN_ITERS {
-                if complete() || pool.work_epoch.load(Ordering::Acquire) != epoch {
+                if complete() {
+                    self.available.store(false, Ordering::Release);
+                    return;
+                }
+                if self.descendant_epoch.load(Ordering::Acquire) != depoch {
                     woke = true;
                     break;
                 }
@@ -411,22 +453,26 @@ impl Helper {
             }
             if woke {
                 yields = 0;
+                need_steal = true;
                 self.available.store(false, Ordering::Release);
                 continue;
             }
             if pool.thinking.load(Ordering::Acquire) > 0 && yields < MAX_WAIT_YIELDS {
                 yields += 1;
                 thread::yield_now();
-                self.available.store(false, Ordering::Release);
+                if self.descendant_epoch.load(Ordering::Acquire) != depoch {
+                    need_steal = true;
+                }
                 continue;
             }
             let state = lock(&self.state);
             self.sleeping.store(true, Ordering::SeqCst);
-            if complete() || pool.work_epoch.load(Ordering::SeqCst) != epoch {
+            if complete() || self.descendant_epoch.load(Ordering::SeqCst) != depoch {
                 self.sleeping.store(false, Ordering::Release);
                 self.available.store(false, Ordering::Release);
                 drop(state);
                 yields = 0;
+                need_steal = true;
                 continue;
             }
             let (_state, _) = self
@@ -436,6 +482,7 @@ impl Helper {
             self.sleeping.store(false, Ordering::Release);
             self.available.store(false, Ordering::Release);
             yields = 0;
+            need_steal = true;
         }
     }
 }
@@ -459,6 +506,11 @@ mod tests {
         }
         fn priority(&self) -> u8 {
             10
+        }
+        fn ancestor_mask(&self) -> u64 {
+            self.ancestors
+                .iter()
+                .fold(0u64, |acc, &id| acc | (1u64 << (id & 63)))
         }
         fn has_ancestor(&self, ancestor_id: u64) -> bool {
             self.ancestors.contains(&ancestor_id)

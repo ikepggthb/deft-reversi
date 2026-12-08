@@ -1,7 +1,8 @@
 //! 空き 5 マスおよび 6 マス専用の Null-Window 終盤カーネルです。
 //!
 //! 孤立空きマス → 奇数象限の隅 → 奇数象限の非隅 → 偶数象限の隅 → 偶数象限の非隅 の 5 段階で
-//! 候補手を試し、空き 4・5・6 マスすべてでスレッドローカルの Shallow キャッシュを参照・更新します。
+//! 候補手を試し、空き 5〜6 マスでスレッドローカルの Shallow キャッシュを参照・更新します
+//! （空き 4 マスは高速カーネル `solve4` へ直行させ、キャッシュ汚染を防ぎます）。
 //!
 //! ## 出典
 //!
@@ -175,10 +176,6 @@ fn shallow_move_fast<const EMPTIES: u8>(
     let next_empties = node.empties.without(sq);
     *nodes += 1;
     if EMPTIES == 5 {
-        let child_slot = sc.slot(board_hash(child));
-        if let Some(score) = sc.probe(child_slot, child, next_alpha) {
-            return -score;
-        }
         if let Some(score) =
             crate::board::stability::null_window_upper_with_empties(child, 4, next_alpha)
         {
@@ -186,7 +183,6 @@ fn shallow_move_fast<const EMPTIES: u8>(
         }
         let (sq1, sq2, sq3, sq4) = sort_last4(next_empties, node.odd ^ quadrant_mask(sq));
         let score = solve_four_fast(child, next_alpha, sq1, sq2, sq3, sq4, nodes);
-        sc.store(child_slot, child, next_alpha, score);
         -score
     } else {
         let next_moves = child.get_moves();

@@ -4,9 +4,9 @@
 //! プールの公開レジストリへ登録します。空いているワーカーおよび合流待ちの祖先マスターが
 //! 優先度（空きマス数／残り深さ）の高い分割点へ途中参加（Late-Join）して並列に探索します。
 //! 途中でベータカットが発生したら残りの兄弟探索を即座に中断して合流します。
-use super::tree::pick_best;
 use super::*;
 use crate::parallel::SplitWork;
+use std::sync::atomic::AtomicI32;
 
 /// 1 つの分割点へ同時に参加できる最大ヘルパー数です（All-node / PV・Root / Cut-node 別）。
 const MAX_HELPERS_ALL: usize = 12;
@@ -37,9 +37,26 @@ impl Context {
         let helper = Arc::new(Helper::new(id));
         let mut ancestors = self.ancestors.clone();
         ancestors.push(helper.clone());
-        let ancestor_ids: Vec<u64> = ancestors.iter().map(|h| h.id()).collect();
+        let mut ancestor_ids = Vec::with_capacity(ancestors.len());
+        let mut ancestor_mask = 0u64;
+        for h in &ancestors {
+            let hid = h.id();
+            ancestor_ids.push(hid);
+            ancestor_mask |= 1u64 << (hid & 63);
+        }
         let mut cuts = self.cuts.clone();
         cuts.push(cut.clone());
+        let mut candidates = candidates;
+        // 候補手は分割点生成時に 1 度だけ降順ソートし、`split_loop` 内のロックと走査を完全に排除します。
+        for i in 1..candidates.len() {
+            let key = candidates[i];
+            let mut j = i;
+            while j > 0 && candidates[j - 1].ordering < key.ordering {
+                candidates[j] = candidates[j - 1];
+                j -= 1;
+            }
+            candidates[j] = key;
+        }
         let remaining_moves = candidates.len();
         let base_priority = if exact {
             position.board.empty_count()
@@ -55,22 +72,22 @@ impl Context {
         } else {
             MAX_HELPERS_ALL
         };
+        let initial_best_score = best.score;
         let point = Arc::new(Split {
             id,
             runtime: self.runtime.clone(),
             position,
             root_bounds,
-            state: Mutex::new(SplitState {
-                candidates,
-                next: 0,
-                alpha,
-                best,
-            }),
-            remaining: AtomicUsize::new(remaining_moves),
+            candidates: candidates.into_boxed_slice(),
+            next: AtomicUsize::new(0),
+            alpha: AtomicI32::new(alpha),
+            best_score: AtomicI32::new(initial_best_score),
+            best: Mutex::new(best),
             helpers: AtomicUsize::new(0),
             max_helpers,
             closed: AtomicBool::new(false),
             priority,
+            ancestor_mask,
             beta,
             depth,
             exact,
@@ -99,7 +116,6 @@ impl Context {
         let old_cuts = std::mem::replace(&mut self.cuts, point.cuts.clone());
         self.split_loop(&point);
         point.closed.store(true, Ordering::SeqCst);
-        point.remaining.store(0, Ordering::Release);
         self.runtime.pool.unregister_split(point.id);
 
         let join_start = Instant::now();
@@ -115,35 +131,26 @@ impl Context {
         if self.aborted() {
             return Err(Aborted);
         }
-        let result = parallel::lock(&point.state).best.clone();
+        let result = parallel::lock(&point.best).clone();
         Ok(result)
     }
 
-    /// 分割点から未探索の候補手を 1 手ずつ取り出して探索し、最善手・α値・ベータカットを更新するループです。
+    /// 分割点から未探索の候補手をロックフリーに 1 手ずつ取り出して探索し、最善手・α値・ベータカットを更新するループです。
     fn split_loop(&mut self, point: &Split) {
+        let len = point.candidates.len();
         loop {
             if self.aborted() {
                 break;
             }
-            let next = {
-                let mut state = parallel::lock(&point.state);
-                if state.next == state.candidates.len() || state.alpha >= point.beta {
-                    point.remaining.store(0, Ordering::Release);
-                    None
-                } else {
-                    let index = state.next;
-                    pick_best(&mut state.candidates, index);
-                    let candidate = state.candidates[index];
-                    state.next += 1;
-                    point
-                        .remaining
-                        .store(state.candidates.len() - state.next, Ordering::Release);
-                    Some((candidate, state.alpha))
-                }
-            };
-            let Some((candidate, alpha)) = next else {
+            let alpha = point.alpha.load(Ordering::Acquire);
+            if alpha >= point.beta {
                 break;
-            };
+            }
+            let idx = point.next.fetch_add(1, Ordering::AcqRel);
+            if idx >= len {
+                break;
+            }
+            let candidate = point.candidates[idx];
             let Ok(line) = self.sibling(
                 point.position,
                 candidate,
@@ -161,17 +168,22 @@ impl Context {
                 parallel::lock(bounds)[candidate.square.index() as usize]
                     .update(line.score, alpha, point.beta);
             }
-            let mut state = parallel::lock(&point.state);
-            if line.score > state.best.score {
-                state.best = line;
-            }
-            state.alpha = state.alpha.max(state.best.score);
-            if state.alpha >= point.beta {
-                point.cut.store(true, Ordering::Release);
-                point.remaining.store(0, Ordering::Release);
-                self.stats.beta_cuts += 1;
-                point.helper.wake();
-                break;
+            if line.score > point.best_score.load(Ordering::Acquire) || line.score >= point.beta {
+                let mut best = parallel::lock(&point.best);
+                if line.score > best.score {
+                    *best = line;
+                    point.best_score.store(best.score, Ordering::Release);
+                }
+                let updated_alpha = point
+                    .alpha
+                    .fetch_max(best.score, Ordering::AcqRel)
+                    .max(best.score);
+                if updated_alpha >= point.beta {
+                    point.cut.store(true, Ordering::Release);
+                    self.stats.beta_cuts += 1;
+                    point.helper.wake();
+                    break;
+                }
             }
         }
     }
@@ -187,13 +199,18 @@ impl SplitWork for Split {
     fn is_joinable(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
             && !self.cut.load(Ordering::Acquire)
-            && self.remaining.load(Ordering::Acquire) > 0
+            && self.next.load(Ordering::Acquire) < self.candidates.len()
             && self.helpers.load(Ordering::Acquire) < self.max_helpers
     }
 
     #[inline(always)]
     fn priority(&self) -> u8 {
         self.priority
+    }
+
+    #[inline(always)]
+    fn ancestor_mask(&self) -> u64 {
+        self.ancestor_mask
     }
 
     #[inline(always)]
@@ -207,7 +224,7 @@ impl SplitWork for Split {
         self.active.fetch_add(1, Ordering::SeqCst);
         if self.closed.load(Ordering::SeqCst)
             || self.cut.load(Ordering::Acquire)
-            || self.remaining.load(Ordering::Acquire) == 0
+            || self.next.load(Ordering::Acquire) >= self.candidates.len()
         {
             if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
                 self.helper.wake();
@@ -220,7 +237,7 @@ impl SplitWork for Split {
             if current >= self.max_helpers
                 || self.closed.load(Ordering::Acquire)
                 || self.cut.load(Ordering::Acquire)
-                || self.remaining.load(Ordering::Acquire) == 0
+                || self.next.load(Ordering::Acquire) >= self.candidates.len()
             {
                 if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
                     self.helper.wake();
@@ -254,7 +271,6 @@ impl SplitWork for Split {
         if result.is_err() {
             self.runtime.control.fail();
             self.cut.store(true, Ordering::Release);
-            self.remaining.store(0, Ordering::Release);
         }
 
         self.helpers.fetch_sub(1, Ordering::AcqRel);
@@ -266,14 +282,6 @@ impl SplitWork for Split {
     }
 }
 
-/// 分割点のミューテックスで保護された動的共有状態です。
-struct SplitState {
-    candidates: Vec<Candidate>,
-    next: usize,
-    alpha: i32,
-    best: Line,
-}
-
 #[repr(align(128))]
 /// YBWC の 1 つの並列分割点です。
 struct Split {
@@ -281,12 +289,16 @@ struct Split {
     runtime: Arc<Runtime>,
     position: Position,
     root_bounds: Option<Arc<Mutex<[root::RootBound; 64]>>>,
-    state: Mutex<SplitState>,
-    remaining: AtomicUsize,
+    candidates: Box<[Candidate]>,
+    next: AtomicUsize,
+    alpha: AtomicI32,
+    best_score: AtomicI32,
+    best: Mutex<Line>,
     helpers: AtomicUsize,
     max_helpers: usize,
     closed: AtomicBool,
     priority: u8,
+    ancestor_mask: u64,
     beta: i32,
     depth: u8,
     exact: bool,
@@ -312,7 +324,6 @@ impl Drop for JoinOnUnwind {
             self.runtime.control.fail();
             self.point.closed.store(true, Ordering::SeqCst);
             self.point.cut.store(true, Ordering::Release);
-            self.point.remaining.store(0, Ordering::Release);
             self.runtime.pool.unregister_split(self.point.id);
             self.point.helper.wait(&self.runtime.pool, || {
                 self.point.active.load(Ordering::SeqCst) == 0

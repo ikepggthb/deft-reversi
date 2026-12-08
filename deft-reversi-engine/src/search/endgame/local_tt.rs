@@ -2,7 +2,7 @@
 //!
 //! 終盤の残り 12 マス以下では探索速度が非常に速く、共有置換表への原子操作や競合コストが目立ちます。
 //! そのため各スレッド上の `Context` がこの軽量キャッシュを専有し、
-//! 空き 7〜12 マス向けの `deep` と空き 4〜6 マス向けの `shallow` の 2 層に分けて
+//! 空き 7〜12 マス向けの `deep` と空き 5〜6 マス向けの `shallow` の 2 層に分けて
 //! 厳密な完全読みの上下界のみを 18 バイトのパック構造体で高密度に保持します。
 //!
 //! ## 出典
@@ -15,14 +15,14 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// スレッド全体で分け合う Deep キャッシュ（空き 7〜12 マス）の基準容量（バイト）です。
-const TOTAL_DEEP_BYTES: usize = 4 * 1024 * 1024;
-/// スレッド全体で分け合う Shallow キャッシュ（空き 4〜6 マス）の基準容量（バイト）です。
-const TOTAL_SHALLOW_BYTES: usize = 256 * 1024;
+const TOTAL_DEEP_BYTES: usize = 8 * 1024 * 1024;
+/// スレッド全体で分け合う Shallow キャッシュ（空き 5〜6 マス）の基準容量（バイト）です。
+const TOTAL_SHALLOW_BYTES: usize = 128 * 1024;
 /// 1 スレッドあたりの Deep キャッシュ最小容量（バイト）です。
-const MIN_DEEP_BYTES: usize = 256 * 1024;
+const MIN_DEEP_BYTES: usize = 512 * 1024;
 /// 1 スレッドあたりの Shallow キャッシュ最小・最大容量（バイト）です。
-const MIN_SHALLOW_BYTES: usize = 128 * 1024;
-const MAX_SHALLOW_BYTES: usize = 128 * 1024;
+const MIN_SHALLOW_BYTES: usize = 64 * 1024;
+const MAX_SHALLOW_BYTES: usize = 64 * 1024;
 
 /// 盤面 `(player, opponent)` から高速に 64 ビットハッシュを計算します（単一 128 ビット乗算混合）。
 #[inline(always)]
@@ -262,7 +262,7 @@ impl DeepCache {
     }
 }
 
-/// Shallow（空き 4〜6 マス）向けの L2 常駐 1-way ハッシュキャッシュです。
+/// Shallow（空き 5〜6 マス）向けの L2 常駐 1-way ハッシュキャッシュです。
 #[derive(Default)]
 pub(super) struct ShallowCache {
     table: Box<[RawEntry]>,
@@ -417,7 +417,7 @@ impl EvalCache {
     }
 }
 
-/// Deep（空き 7〜12 マス）・Shallow（空き 4〜6 マス）・評価キャッシュを束ねたスレッド専有キャッシュです。
+/// Deep（空き 7〜12 マス）・Shallow（空き 5〜6 マス）・評価キャッシュを束ねたスレッド専有キャッシュです。
 #[derive(Default)]
 pub(in crate::search) struct EndgameCache {
     pub(super) deep: DeepCache,

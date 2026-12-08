@@ -29,7 +29,7 @@ pub(super) fn split_empties(threads: usize) -> u8 {
     if threads < 8 {
         SPLIT_EMPTIES
     } else {
-        13 + threads.min(16) as u8 / 4
+        12 + threads.min(16) as u8 / 4
     }
 }
 
