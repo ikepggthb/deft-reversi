@@ -37,8 +37,8 @@ pub fn default_resources() -> Resources {
     }
 }
 
-/// GitHub リリース `model-v4` で配布される評価モデルファイル名。
-pub const MODEL_FILE: &str = "deft-eval-v4.dpr2";
+/// GitHub リリース `model-v5` で配布される評価モデルファイル名。
+pub const MODEL_FILE: &str = "deft-eval-v5.dpr2";
 
 /// 評価モデルファイルを探索する。
 ///

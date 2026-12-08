@@ -66,7 +66,7 @@ enum Command {
 }
 
 /// 配布アーカイブで実行ファイルと同じフォルダに置く評価モデルのファイル名。
-const BUNDLED_MODEL: &str = "deft-eval-v4.dpr2";
+const BUNDLED_MODEL: &str = "deft-eval-v5.dpr2";
 
 /// `--model` も `DEFT_MODEL` もないときに読む、実行ファイルと同じフォルダの評価モデル。
 fn bundled_model() -> PathBuf {
@@ -79,7 +79,7 @@ fn bundled_model() -> PathBuf {
 /// 探索を行うコマンドで共通に使うモデルとエンジン設定。
 #[derive(Args, Debug, Clone)]
 struct EngineArgs {
-    /// DPR2 形式の評価モデルファイル（省略時は実行ファイルと同じフォルダの deft-eval-v4.dpr2）。
+    /// DPR2 形式の評価モデルファイル（省略時は実行ファイルと同じフォルダの deft-eval-v5.dpr2）。
     #[arg(short, long, env = "DEFT_MODEL", default_value_os_t = bundled_model())]
     model: PathBuf,
     /// 探索スレッド数（呼び出しスレッドを含む。省略時は利用可能な全コア）。

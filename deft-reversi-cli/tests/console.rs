@@ -435,7 +435,7 @@ fn bundled_model_and_no_arguments_start_play() {
     Model::from_pattern(PatternModel::zero())
         .with_calibration(legacy_main_rules(), ProbCutSigmas::NORMAL)
         .unwrap()
-        .write_to(fs::File::create(f.0.join("deft-eval-v4.dpr2")).unwrap())
+        .write_to(fs::File::create(f.0.join("deft-eval-v5.dpr2")).unwrap())
         .unwrap();
     let mut child = Command::new(&exe)
         .env_remove("DEFT_MODEL")
@@ -458,5 +458,5 @@ fn bundled_model_and_no_arguments_start_play() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(stdout.contains("deft-eval-v4.dpr2"), "{stdout}");
+    assert!(stdout.contains("deft-eval-v5.dpr2"), "{stdout}");
 }

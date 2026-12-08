@@ -93,7 +93,7 @@ tools/desktop/run.ps1         # ビルド後、テスト用ホーム（local/des
 
 | アプリ／ツール | モデルファイルの探し方 |
 | --- | --- |
-| `deft-reversi`（Desktop） | 環境変数 `DEFT_REVERSI_MODEL` → 実行ファイル横の `resources/deft-eval-v4.dpr2` → `data/eval/deft-eval-v4.dpr2` の順 |
+| `deft-reversi`（Desktop） | 環境変数 `DEFT_REVERSI_MODEL` → 実行ファイル横の `resources/deft-eval-v5.dpr2` → `data/eval/deft-eval-v5.dpr2` の順 |
 | `deft-reversi-cli`（CLI） | `-m` / `--model` オプション、または環境変数 `DEFT_MODEL` で指定 |
 
 ## CLI / 学習ツール
@@ -164,7 +164,7 @@ Deft Reversi の開発にあたり、先人の方々が公開されている優�
 
 ### 評価関数の学習データ
 
-評価モデル（`deft-eval-v4.dpr2`）の学習には、山名琢翔氏が公開している [Egaroucid 学習データ](https://www.egaroucid.nyanyan.dev/ja/technology/train-data/) を使用しています。
+評価モデル（`deft-eval-v5.dpr2`）の学習には、山名琢翔氏が公開している [Egaroucid 学習データ](https://www.egaroucid.nyanyan.dev/ja/technology/train-data/) を使用しています。
 
 - Egaroucid 7.8.0 レベル11 と Edax 4.5.5 レベル11 の対戦棋譜（v0002）
 - Egaroucid 7.4.0 / 7.5.1 レベル17 によるデータ（石数 4〜13 の局面）

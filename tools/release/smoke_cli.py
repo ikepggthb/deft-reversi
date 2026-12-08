@@ -4,7 +4,7 @@
 使い方:
   python3 tools/release/smoke_cli.py DIR
 
-DIR は展開したフォルダ（実行ファイルと deft-eval-v4.dpr2 がある場所）。--model も DEFT_MODEL も
+DIR は展開したフォルダ（実行ファイルと deft-eval-v5.dpr2 がある場所）。--model も DEFT_MODEL も
 渡さずに、perft 8 の末端数と、FFO 1〜19 の完全読みの石差を正解と照らし合わせる。
 """
 import csv
@@ -17,7 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PROBLEMS = REPO / "deft-reversi-cli/problem/fforum-1-19.obf"
-FILES = ("COPYING", "README.md", "THIRD-PARTY-NOTICES.txt", "deft-eval-v4.dpr2")
+FILES = ("COPYING", "README.md", "THIRD-PARTY-NOTICES.txt", "deft-eval-v5.dpr2")
 
 
 def main():

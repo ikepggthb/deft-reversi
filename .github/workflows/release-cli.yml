@@ -1,6 +1,6 @@
 name: Release CLI
 
-# On a pull request to main, build the CLI archives (with the model-v4 model)
+# On a pull request to main, build the CLI archives (with the model-v5 model)
 # and check the unpacked folders.
 # On a cli-v* tag, also attach them to a draft pre-release for review.
 on:
@@ -64,14 +64,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p model && cd model
-          gh release download model-v4 --repo "$GITHUB_REPOSITORY" -p deft-eval-v4.dpr2 -p SHA256SUMS
+          gh release download model-v5 --repo "$GITHUB_REPOSITORY" -p deft-eval-v5.dpr2 -p SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Package
         id: package
         run: |
           name=deft-reversi-cli-${{ steps.version.outputs.version }}-${{ matrix.target }}
           mkdir -p "dist/$name"
-          cp target/release/${{ matrix.exe }} COPYING model/deft-eval-v4.dpr2 "dist/$name/"
+          cp target/release/${{ matrix.exe }} COPYING model/deft-eval-v5.dpr2 "dist/$name/"
           cp deft-reversi-cli/README.md "dist/$name/README.md"
           python tools/release/third_party_notices.py --package deft-reversi-cli \
             --target ${{ matrix.target }} --out "dist/$name/THIRD-PARTY-NOTICES.txt"
