@@ -200,6 +200,14 @@ fn mirror_board(board: Board) -> Board {
 }
 
 #[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
 fn cosine_scale(progress: f64, min_ratio: f32) -> f32 {
     let t = progress.clamp(0., 1.);
     let min_r = f64::from(min_ratio);
@@ -1106,174 +1114,178 @@ pub fn run(args: TrainArgs) -> Result<()> {
     let l = state.network.architecture.layout();
     while state.epochs < args.epochs {
         let mut random = StdRng::seed_from_u64(args.seed.wrapping_add(u64::from(state.epochs)));
-        // Interleave phases globally; independently permute block order for each phase.
-        let mut blocks: Vec<Vec<u64>> = files
-            .iter()
-            .map(|(_, _, n, _)| {
-                let mut b: Vec<_> = (0..*n).step_by(args.block_records).collect();
-                b.shuffle(&mut random);
-                b
-            })
-            .collect();
+        // Schedule every phase's blocks proportionally across [0.0, 1.0) so all phases in
+        // every shared embedding bucket start and finish together throughout the LR schedule.
+        let mut schedule: Vec<(f64, usize, u64)> = Vec::with_capacity(blocks_per_epoch);
+        for (index, (_, _, n, _)) in files.iter().enumerate() {
+            let mut b: Vec<u64> = (0..*n).step_by(args.block_records).collect();
+            b.shuffle(&mut random);
+            let k = b.len() as f64;
+            for (j, start) in b.into_iter().enumerate() {
+                let pos = (j as f64 + random.r#gen::<f64>()) / k;
+                schedule.push((pos, index, start));
+            }
+        }
+        schedule.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut metrics = Accumulator::default();
         let mut output_sums = [0f64; PHASE_COUNT];
         let mut output_counts = [0u64; PHASE_COUNT];
-        let mut block_done = 0usize;
-        while blocks.iter().any(|b| !b.is_empty()) {
-            let mut order: Vec<_> = (0..files.len()).collect();
-            order.shuffle(&mut random);
-            for index in order {
-                let Some(start) = blocks[index].pop() else {
-                    continue;
+        for (block_done, (_, index, start)) in schedule.into_iter().enumerate() {
+            let progress = (f64::from(state.epochs) * (blocks_per_epoch as f64)
+                + (block_done as f64))
+                / total_schedule_blocks.max(1.);
+            let lr_scale = cosine_scale(progress, args.min_lr_ratio);
+            let block_settings = Settings {
+                lr: base_settings.lr * lr_scale,
+                ..base_settings
+            };
+            let emb_lr = args.embedding_lr * lr_scale;
+            let dense_lr = args.dense_lr * lr_scale;
+            let (s, path, count, _) = &files[index];
+            let p = *s as usize - 4;
+            let mut batch = rd::read_slice(
+                path,
+                *s,
+                start,
+                args.block_records.min((count - start) as usize),
+            )?;
+            let qat = progress >= args.qat_start;
+            let use_paired = args.paired_mirror && progress >= args.paired_mirror_start;
+            if !use_paired {
+                match args.mirror_mode {
+                    MirrorMode::Expand2x => {
+                        let orig_len = batch.len();
+                        batch.reserve(orig_len);
+                        for i in 0..orig_len {
+                            let mut mir = batch[i];
+                            mir.board = mirror_board(mir.board);
+                            batch.push(mir);
+                        }
+                    }
+                    MirrorMode::Alternate => {
+                        let odd_epoch = (state.epochs & 1) == 1;
+                        let phase_salt =
+                            u64::from(*s).wrapping_mul(0x517c_c1b7_2722_0a95) ^ args.seed;
+                        for (i, r) in batch.iter_mut().enumerate() {
+                            let base_flip = (splitmix64((start + i as u64) ^ phase_salt) & 1) != 0;
+                            if base_flip ^ odd_epoch {
+                                r.board = mirror_board(r.board);
+                            }
+                        }
+                    }
+                    MirrorMode::Random => {}
+                }
+            }
+            batch.shuffle(&mut random);
+            let raw_chunk = if use_paired {
+                (args.batch / 2).max(1)
+            } else {
+                args.batch
+            };
+            for samples in batch.chunks(raw_chunk) {
+                let len = if use_paired {
+                    for (i, r) in samples.iter().enumerate() {
+                        boards[i * 2] = r.board;
+                        boards[i * 2 + 1] = mirror_board(r.board);
+                        values[i * 2] = r.value;
+                        values[i * 2 + 1] = r.value;
+                    }
+                    samples.len() * 2
+                } else {
+                    match args.mirror_mode {
+                        MirrorMode::Expand2x | MirrorMode::Alternate => {
+                            for (i, r) in samples.iter().enumerate() {
+                                boards[i] = r.board;
+                                values[i] = r.value;
+                            }
+                        }
+                        MirrorMode::Random => {
+                            for (i, r) in samples.iter().enumerate() {
+                                boards[i] = if !args.no_mirror_aug && random.r#gen::<bool>() {
+                                    mirror_board(r.board)
+                                } else {
+                                    r.board
+                                };
+                                values[i] = r.value;
+                            }
+                        }
+                    }
+                    samples.len()
                 };
-                let progress = (f64::from(state.epochs) * (blocks_per_epoch as f64)
-                    + (block_done as f64))
-                    / total_schedule_blocks.max(1.);
-                let lr_scale = cosine_scale(progress, args.min_lr_ratio);
-                block_done += 1;
-                let block_settings = Settings {
-                    lr: base_settings.lr * lr_scale,
-                    ..base_settings
-                };
-                let emb_lr = args.embedding_lr * lr_scale;
-                let dense_lr = args.dense_lr * lr_scale;
-                let (s, path, count, _) = &files[index];
-                let p = *s as usize - 4;
-                let mut batch = rd::read_slice(
-                    path,
-                    *s,
-                    start,
-                    args.block_records.min((count - start) as usize),
-                )?;
-                let qat = progress >= args.qat_start;
-                let use_paired = args.paired_mirror && progress >= args.paired_mirror_start;
-                if !use_paired && args.mirror_mode == MirrorMode::Expand2x {
-                    let orig_len = batch.len();
-                    batch.reserve(orig_len);
-                    for i in 0..orig_len {
-                        let mut mir = batch[i];
-                        mir.board = mirror_board(mir.board);
-                        batch.push(mir);
+                let job = PoolJob::Forward(BatchJob {
+                    state: &state,
+                    boards: boards.as_ptr(),
+                    values: values.as_ptr(),
+                    results: results.as_mut_ptr(),
+                    thread_grads: thread_grads.as_mut_ptr(),
+                    len,
+                    phase: p,
+                    huber_delta: args.huber_delta,
+                    paired_mirror: use_paired,
+                    mirror_loss: if use_paired { args.mirror_loss } else { 0. },
+                    qat,
+                });
+                pool.dispatch(&job);
+                grads.fill(0.);
+                for tg in &thread_grads {
+                    for (sum, &x) in grads.iter_mut().zip(tg) {
+                        *sum += x;
                     }
                 }
-                batch.shuffle(&mut random);
-                let raw_chunk = if use_paired {
-                    (args.batch / 2).max(1)
+                for g in &mut grads {
+                    *g /= len as f32;
+                }
+                let update_linear = !args.no_linear && !args.freeze_linear;
+                let lin_pat_ptr = if update_linear {
+                    state.linear[p].as_mut().unwrap().patterns_mut_ptr()
                 } else {
-                    args.batch
+                    std::ptr::null_mut()
                 };
-                for samples in batch.chunks(raw_chunk) {
-                    let len = if use_paired {
-                        for (i, r) in samples.iter().enumerate() {
-                            boards[i * 2] = r.board;
-                            boards[i * 2 + 1] = mirror_board(r.board);
-                            values[i * 2] = r.value;
-                            values[i * 2 + 1] = r.value;
-                        }
-                        samples.len() * 2
-                    } else {
-                        match args.mirror_mode {
-                            MirrorMode::Expand2x => {
-                                for (i, r) in samples.iter().enumerate() {
-                                    boards[i] = r.board;
-                                    values[i] = r.value;
-                                }
-                            }
-                            MirrorMode::Alternate => {
-                                let flip = (state.epochs % 2) == 1;
-                                for (i, r) in samples.iter().enumerate() {
-                                    boards[i] = if flip { mirror_board(r.board) } else { r.board };
-                                    values[i] = r.value;
-                                }
-                            }
-                            MirrorMode::Random => {
-                                for (i, r) in samples.iter().enumerate() {
-                                    boards[i] = if !args.no_mirror_aug && random.r#gen::<bool>() {
-                                        mirror_board(r.board)
-                                    } else {
-                                        r.board
-                                    };
-                                    values[i] = r.value;
-                                }
-                            }
-                        }
-                        samples.len()
-                    };
-                    let job = PoolJob::Forward(BatchJob {
-                        state: &state,
-                        boards: boards.as_ptr(),
-                        values: values.as_ptr(),
-                        results: results.as_mut_ptr(),
-                        thread_grads: thread_grads.as_mut_ptr(),
-                        len,
-                        phase: p,
-                        huber_delta: args.huber_delta,
-                        paired_mirror: use_paired,
-                        mirror_loss: if use_paired { args.mirror_loss } else { 0. },
-                        qat,
-                    });
-                    pool.dispatch(&job);
-                    grads.fill(0.);
-                    for tg in &thread_grads {
-                        for (sum, &x) in grads.iter_mut().zip(tg) {
-                            *sum += x;
-                        }
+                let ujob = PoolJob::Update(UpdateJob {
+                    arch: state.network.architecture,
+                    phase: p,
+                    results: results.as_ptr(),
+                    len,
+                    emb_ptr: state.network.embeddings.as_mut_ptr(),
+                    sq_ptr: state.squares.as_mut_ptr(),
+                    mom_ptr: state.moments.as_mut_ptr(),
+                    step_ptr: state.emb_steps.as_mut_ptr(),
+                    seen_ptr: state.seen.as_mut_ptr(),
+                    emb_opt: args.emb_opt,
+                    emb_lr,
+                    emb_decay: args.emb_decay,
+                    lin_pat_ptr,
+                    linear_settings: block_settings,
+                });
+                pool.dispatch(&ujob);
+                for out in &results[..len] {
+                    output_sums[p] += f64::from(out.output);
+                    output_counts[p] += 1;
+                    metrics.add(out.error, args.huber_delta);
+                    if update_linear {
+                        state.linear[p].as_mut().unwrap().update_mobility_and_bias(
+                            &out.f_linear,
+                            out.grad,
+                            &block_settings,
+                        );
                     }
-                    for g in &mut grads {
-                        *g /= len as f32;
-                    }
-                    let update_linear = !args.no_linear && !args.freeze_linear;
-                    let lin_pat_ptr = if update_linear {
-                        state.linear[p].as_mut().unwrap().patterns_mut_ptr()
-                    } else {
-                        std::ptr::null_mut()
-                    };
-                    let ujob = PoolJob::Update(UpdateJob {
-                        arch: state.network.architecture,
-                        phase: p,
-                        results: results.as_ptr(),
-                        len,
-                        emb_ptr: state.network.embeddings.as_mut_ptr(),
-                        sq_ptr: state.squares.as_mut_ptr(),
-                        mom_ptr: state.moments.as_mut_ptr(),
-                        step_ptr: state.emb_steps.as_mut_ptr(),
-                        seen_ptr: state.seen.as_mut_ptr(),
-                        emb_opt: args.emb_opt,
-                        emb_lr,
-                        emb_decay: args.emb_decay,
-                        lin_pat_ptr,
-                        linear_settings: block_settings,
-                    });
-                    pool.dispatch(&ujob);
-                    for out in &results[..len] {
-                        output_sums[p] += f64::from(out.output);
-                        output_counts[p] += 1;
-                        metrics.add(out.error, args.huber_delta);
-                        if update_linear {
-                            state.linear[p].as_mut().unwrap().update_mobility_and_bias(
-                                &out.f_linear,
-                                out.grad,
-                                &block_settings,
-                            );
-                        }
-                    }
-                    state.steps[p] += 1;
-                    for i in (0..l.b1).chain(l.w2..l.b2).chain(l.output..l.bias) {
-                        state.network.heads[p][i] *= 1. - dense_lr * args.decay;
-                    }
-                    state.adam[p].step(
-                        &mut state.network.heads[p],
-                        &grads,
-                        dense_lr,
-                        state.steps[p],
-                    );
-                    // Preserve quantized weight ranges.
-                    for w in &mut state.network.heads[p][..l.b1] {
-                        *w = w.clamp(-127. / 64., 127. / 64.);
-                    }
-                    for w in &mut state.network.heads[p][l.w2..l.b2] {
-                        *w = w.clamp(-15.0, 15.0);
-                    }
+                }
+                state.steps[p] += 1;
+                for i in (0..l.b1).chain(l.w2..l.b2).chain(l.output..l.bias) {
+                    state.network.heads[p][i] *= 1. - dense_lr * args.decay;
+                }
+                state.adam[p].step(
+                    &mut state.network.heads[p],
+                    &grads,
+                    dense_lr,
+                    state.steps[p],
+                );
+                // Preserve quantized weight ranges.
+                for w in &mut state.network.heads[p][..l.b1] {
+                    *w = w.clamp(-127. / 64., 127. / 64.);
+                }
+                for w in &mut state.network.heads[p][l.w2..l.b2] {
+                    *w = w.clamp(-15.0, 15.0);
                 }
             }
         }
