@@ -30,12 +30,13 @@ const DEFAULT_COMMUNICATION_PER_TURN_MS: u64 = 450;
 /// 先読み探索に与える時間上限（次の手番到着時に `StopHandle` で即座に停止する）。
 const PONDER_LIMIT: Duration = Duration::from_secs(3_600);
 
-/// 残り空きマス数・残り時間・コネクタ上限・1 手あたり通信予約時間から、この手番の探索予算 [`Budget`] を算出する。
+/// 残り空きマス数・残り時間・コネクタ上限・1 手あたり通信予約時間・スレッド数から、この手番の探索予算 [`Budget`] を算出する。
 fn search_budget(
     empties: u8,
     remaining: Duration,
     cap: Duration,
     comm_per_turn: Duration,
+    threads: usize,
 ) -> Budget {
     let turns_before_final = u32::from(empties.div_ceil(2).saturating_sub(1));
     // 最終手番の時計と、それ以前の各手番の通信コストを差し引いて持ち時間を見積もる。
@@ -45,7 +46,7 @@ fn search_budget(
     } else {
         remaining.saturating_sub(FINAL_TURN_RESERVE + comm_per_turn * turns_before_final)
     };
-    Budget::new(empties, search_clock, cap)
+    Budget::for_threads(empties, search_clock, cap, threads)
 }
 
 /// `flipsight` サブコマンドの引数。
@@ -169,12 +170,14 @@ struct ReadyEngine {
     book: Option<BookPlayer>,
     ponder: Option<PonderState>,
     max_level: u8,
+    threads: usize,
 }
 
 impl ReadyEngine {
     /// モデルファイルと指定された Book を読み込む。
     fn load(args: FlipsightArgs) -> Result<Self> {
         let max_level = args.level;
+        let threads = args.engine.resolved_threads();
         let engine = args.engine.engine()?;
         let book = args
             .book
@@ -186,6 +189,7 @@ impl ReadyEngine {
             book,
             ponder: None,
             max_level,
+            threads,
         })
     }
 
@@ -448,6 +452,7 @@ fn choose(
         remaining,
         time_left(),
         comm_per_turn,
+        engine.threads,
     );
     if let Some(outcome) = ponder_outcome
         && outcome.hit
@@ -522,9 +527,9 @@ mod tests {
         for (empties, reserve_ms) in [(3, 1_575), (6, 2_025), (10, 2_925), (60, 14_175)] {
             let reserve = Duration::from_millis(reserve_ms);
             let cap = Duration::from_secs(60);
-            assert!(search_budget(empties, reserve, cap, comm).hard.is_zero());
+            assert!(search_budget(empties, reserve, cap, comm, 1).hard.is_zero());
             let remaining = reserve + Duration::from_secs(1);
-            let hard = search_budget(empties, remaining, cap, comm).hard;
+            let hard = search_budget(empties, remaining, cap, comm, 1).hard;
             assert!(hard > Duration::ZERO && remaining - hard >= reserve);
         }
     }
@@ -534,7 +539,7 @@ mod tests {
         let comm = Duration::from_millis(DEFAULT_COMMUNICATION_PER_TURN_MS);
         let cap = Duration::from_millis(350);
         for empties in [1, 2] {
-            let budget = search_budget(empties, FINAL_TURN_RESERVE, cap, comm);
+            let budget = search_budget(empties, FINAL_TURN_RESERVE, cap, comm, 1);
             assert_eq!(budget.hard, cap);
         }
     }
@@ -551,6 +556,7 @@ mod tests {
             book: None,
             ponder: None,
             max_level: 60,
+            threads: 1,
         };
         let pos = Position::initial()
             .play(Action::Place(Square::new(19).unwrap()))
@@ -610,6 +616,7 @@ mod tests {
             book: None,
             ponder: None,
             max_level: 60,
+            threads: 1,
         }))
         .unwrap();
         search_engine.on_model_ready().unwrap();

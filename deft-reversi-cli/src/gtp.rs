@@ -120,6 +120,7 @@ pub fn run(args: GtpArgs) -> Result<()> {
         Mode::Time { remaining } => remaining,
         Mode::Level(_) => [Duration::ZERO; 2],
     };
+    let threads = args.engine.resolved_threads();
     let mut engine = args.engine.engine()?;
     eprintln!("{}", crate::settings::versions());
     let mut pos = Position::initial();
@@ -233,7 +234,7 @@ pub fn run(args: GtpArgs) -> Result<()> {
                 },
                 "genmove" => match color(words[1]) {
                     None => Err("invalid color".into()),
-                    Some(side) => generate(&mut engine, &mut pos, &mut mode, side),
+                    Some(side) => generate(&mut engine, &mut pos, &mut mode, side, threads),
                 },
                 "quit" => Ok(String::new()),
                 _ => Err("unknown command".into()),
@@ -271,6 +272,7 @@ fn generate(
     pos: &mut Position,
     mode: &mut Mode,
     side: Color,
+    threads: usize,
 ) -> std::result::Result<String, String> {
     let mut next = *pos;
     if next.is_terminal() {
@@ -311,7 +313,7 @@ fn generate(
             let mut moves = next.legal_moves();
             // 10 ms は応答・時計処理の余裕として差し引く。
             let left = remaining[clock(side)].saturating_sub(Duration::from_millis(10));
-            let budget = Budget::new(next.empty_count(), left, left);
+            let budget = Budget::for_threads(next.empty_count(), left, left, threads);
             limit = budget.hard;
             if moves.len() == 1 {
                 Ok(Action::Place(moves.next().unwrap()))

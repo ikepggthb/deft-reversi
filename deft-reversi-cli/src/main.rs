@@ -98,13 +98,16 @@ impl EngineArgs {
         self.with_model(model)
     }
 
+    /// 実際に使用する探索スレッド数を解決して返す。
+    pub(crate) fn resolved_threads(&self) -> usize {
+        self.threads
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+
     /// 読み込み済みの [`Model`] を使って [`Engine`] を構築する。
     fn with_model(&self, model: Model) -> Result<Engine> {
-        let threads = self
-            .threads
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
         let options = EngineOptions::default()
-            .threads(threads)
+            .threads(self.resolved_threads())
             .tt_mib(self.tt_mib);
         Ok(Engine::new(model, options)?)
     }

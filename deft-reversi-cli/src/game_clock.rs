@@ -19,48 +19,61 @@ pub(crate) struct Budget {
     pub hard: Duration,
 }
 
-/// 空きマス数に応じた持ち時間配分の重み（非対称ガウス曲線）。
-/// 勝負を分けやすい中盤後半〜終盤移行期（34〜24 空き付近）に厚く配分し、
-/// 序盤の軽い局面では持ち時間を温存する。
-fn phase_weight(empties: i32) -> f64 {
-    const CENTER: f64 = 32.0;
+/// 空きマス数と中盤ピーク位置 `center` に応じた持ち時間配分の重み（非対称ガウス曲線）。
+/// 終盤完全読みが軽くなる空きマス帯（`horizon`）から約 12 手手前の中盤に厚く配分する。
+fn phase_weight(empties: i32, center: f64) -> f64 {
     const SIGMA_EARLY: f64 = 12.0;
-    const SIGMA_LATE: f64 = 9.0;
-    const BASE: f64 = 0.35;
-    const AMP: f64 = 1.65;
+    const SIGMA_LATE: f64 = 8.0;
+    const BASE: f64 = 0.25;
+    const AMP: f64 = 1.75;
     let x = f64::from(empties.max(1));
-    let sigma = if x >= CENTER { SIGMA_EARLY } else { SIGMA_LATE };
-    let d = x - CENTER;
+    let sigma = if x >= center { SIGMA_EARLY } else { SIGMA_LATE };
+    let d = x - center;
     BASE + AMP * (-d * d / (2.0 * sigma * sigma)).exp()
 }
 
 impl Budget {
-    /// 空きマス数 `empties`、残り持ち時間 `remaining`、1 手上限 `cap` から探索時間予算を決める。
+    /// 空きマス数 `empties`、残り持ち時間 `remaining`、1 手上限 `cap` から探索時間予算を決める（1 スレッド基準）。
+    #[cfg(test)]
     pub fn new(empties: u8, remaining: Duration, cap: Duration) -> Self {
-        // レベル表の計測では、完全読みは 17 空きで約 6 ms かかり、空きマスが 1 増えるごとに約 2 倍になる。
-        // ここでは将来の手番の必要時間だけをこの事前見積もりで確保する（現在の局面は平均よりずっと重い場合があるため）。
+        Self::for_threads(empties, remaining, cap, 1)
+    }
+
+    /// スレッド数 `threads` も考慮して探索時間予算を決める。
+    ///
+    /// マルチスレッドや長持ち時間ほど終盤完全読みが早く完了するため、
+    /// 安く読み切れる終盤ホライゾン（`horizon`）を自動推定して中盤ピークを前倒しする。
+    pub fn for_threads(empties: u8, remaining: Duration, cap: Duration, threads: usize) -> Self {
+        // 1 スレッド基準の完全読みは 17 空きで約 6 ms（安全率 3 倍）、空きマスが 1 増えるごとに約 2 倍。
+        // マルチスレッド時は並列高速化（threads^0.75）で終盤予約を見積もる。
+        let mt_speedup = (threads.max(1) as f64).powf(0.75);
         let turns = u32::from(empties.div_ceil(2)).max(1);
         let mut pool = remaining;
         let mut turns_left = turns;
+        let mut horizon = 0i32;
         for distance in (1..turns).rev() {
             let future = i32::from(empties) - 2 * distance as i32;
             // 低速な環境、冷えた置換表、局面の難易度のばらつきを見込む。
             // また、どれほど軽い終盤手番でも整数ミリ秒時計上で往復分の余裕が必要になる。
             let solve = Duration::from_millis(2).saturating_add(Duration::from_secs_f64(
-                3.0 * 0.006 * 2_f64.powi(future - 17),
+                (3.0 * 0.006 / mt_speedup) * 2_f64.powi(future - 17),
             ));
             if solve >= pool / turns_left {
                 break;
             }
             pool -= solve;
             turns_left -= 1;
+            horizon = future;
         }
+        // 安く完全読みできる空きマス数から約 12 空き手前を中盤の勝負所ピークとする。
+        // 短持ち時間 1T では従来と同じ 32 空き付近、60 秒 4T では 38 空き付近へ自動前倒しされる。
+        let center = f64::from(horizon + 12).clamp(32.0, 40.0);
         let share = if turns_left <= 1 {
             pool
         } else {
-            let current_w = phase_weight(i32::from(empties));
+            let current_w = phase_weight(i32::from(empties), center);
             let total_w: f64 = (0..turns_left)
-                .map(|d| phase_weight(i32::from(empties) - 2 * d as i32))
+                .map(|d| phase_weight(i32::from(empties) - 2 * d as i32, center))
                 .sum();
             Duration::from_secs_f64(
                 (pool.as_secs_f64() * (current_w / total_w)).min(pool.as_secs_f64()),
@@ -76,11 +89,11 @@ impl Budget {
         }
     }
 
-    /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` 目標を短縮し
-    /// 持ち時間を終盤へ温存する（`hard` 上限は維持し、最善手が揺らいだ際の延長余地は残す）。
+    /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` 目標を緩やかに短縮する
+    /// （`hard` 上限は維持し、過度な早期打ち切りを防ぐため下限を元の 75% とする）。
     pub fn with_ponder_hit(mut self, ponder_elapsed: Duration) -> Self {
-        let min_soft = self.soft / 2;
-        self.soft = self.soft.saturating_sub(ponder_elapsed / 2).max(min_soft);
+        let min_soft = self.soft.saturating_mul(3) / 4;
+        self.soft = self.soft.saturating_sub(ponder_elapsed / 4).max(min_soft);
         self
     }
 
@@ -201,9 +214,9 @@ impl Forecast {
         };
         let stability_scale = match self.stable_steps {
             0..=1 => 1.0,
-            2 => 0.88,
-            3 => 0.76,
-            _ => 0.65,
+            2 => 0.92,
+            3 => 0.84,
+            _ => 0.76,
         };
         let target = budget.soft.as_secs_f64() * (stability_scale + self.instability);
         let predicted = elapsed.as_secs_f64() + cost.as_secs_f64() * growth;
@@ -556,14 +569,25 @@ mod tests {
             ..Forecast::default()
         };
         assert!(!drop_f.stop(ms(20), depth(10), Some(depth(12)), mv, -2, budget));
-        // 4 consecutive stable iterations trim soft target to 60% (~19.2ms).
+        // 4 consecutive stable iterations trim soft target to 76% (~24.3ms).
         let mut stable_f = Forecast::default();
         assert!(!stable_f.stop(ms(1), depth(8), Some(depth(10)), mv, 0, budget));
         assert!(!stable_f.stop(ms(3), depth(10), Some(depth(12)), mv, 0, budget));
         assert!(!stable_f.stop(ms(6), depth(12), Some(depth(14)), mv, 0, budget));
-        assert!(!stable_f.stop(ms(10), depth(14), Some(depth(16)), mv, 0, budget));
-        // Next predicted: 15 + 5 * (5/4) = 21.25ms > 0.60 * 32 = 19.2ms -> early stop!
-        assert!(stable_f.stop(ms(15), depth(16), Some(depth(18)), mv, 0, budget));
+        assert!(!stable_f.stop(ms(11), depth(14), Some(depth(16)), mv, 0, budget));
+        // Next predicted: 17 + 6 * (6/5) = 24.2ms? Use 18ms (cost=7ms) -> 18 + 7*(7/5) = 27.8ms > 24.3ms -> early stop!
+        assert!(stable_f.stop(ms(18), depth(16), Some(depth(18)), mv, 0, budget));
+    }
+
+    #[test]
+    fn multi_thread_shifts_long_clock_budget_earlier_into_midgame() {
+        let clock = Duration::from_secs(60);
+        let single = Budget::for_threads(50, clock, clock, 1).soft;
+        let quad = Budget::for_threads(50, clock, clock, 4).soft;
+        assert!(
+            quad > single,
+            "expected 4T opening/midgame budget {quad:?} > 1T {single:?}"
+        );
     }
 
     #[test]
@@ -574,10 +598,10 @@ mod tests {
             hard: ms(4000),
         };
         let partial = base.with_ponder_hit(ms(1000));
-        assert_eq!(partial.soft, ms(1500));
+        assert_eq!(partial.soft, ms(1750));
         assert_eq!(partial.hard, ms(4000));
         let capped = base.with_ponder_hit(ms(10_000));
-        assert_eq!(capped.soft, ms(1000));
+        assert_eq!(capped.soft, ms(1500));
         assert_eq!(capped.hard, ms(4000));
     }
 }
