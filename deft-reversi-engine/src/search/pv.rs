@@ -80,6 +80,7 @@ impl Context {
                         depth: depth - 1,
                         exact,
                         probcut: true,
+                        strict_probcut: false,
                     },
                 )?;
                 // 全幅探索では親スコアが厳密に決まっているため片側テスト（`<= -score`）で十分です。

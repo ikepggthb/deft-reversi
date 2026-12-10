@@ -559,6 +559,7 @@ mod tests {
                     depth: 3,
                     exact: false,
                     probcut: true,
+                    strict_probcut: false,
                 },
                 30,
             )

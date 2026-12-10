@@ -85,6 +85,46 @@ impl Context {
         Ok(best)
     }
 
+    /// 既に計算済みの合法手 `moves` を受け取って空き 12 マス以下の Null-Window 終盤探索を実行し、
+    /// `(スコア, サブツリー訪問ノード数)` を返します。
+    #[cfg_attr(feature = "endgame-pattern-ordering", allow(unused_variables))]
+    pub(super) fn tail_score_entered_with_moves(
+        &mut self,
+        board: Board,
+        alpha: i32,
+        beta: i32,
+        moves: u64,
+    ) -> Result<(i32, u64), Aborted> {
+        debug_assert_eq!(beta, alpha + 1);
+        let before = self.stats.nodes;
+        #[cfg(not(feature = "endgame-pattern-ordering"))]
+        if !self.node_limited {
+            let empty = !(board.player_bits() | board.opponent_bits());
+            let count = empty.count_ones() as u8;
+            if count >= 7 {
+                self.end_cache.prepare(self.runtime.threads);
+                let empties = Empties::from_mask(empty);
+                let mut nodes = 0u64;
+                let score = ordered::ordered_fast(
+                    board,
+                    alpha,
+                    moves,
+                    empties,
+                    &mut self.end_cache,
+                    &mut nodes,
+                );
+                let prev_bucket = self.stats.nodes >> 8;
+                self.stats.nodes += nodes;
+                if (self.stats.nodes >> 8) != prev_bucket && self.aborted() {
+                    return Err(Aborted);
+                }
+                return Ok((score, nodes));
+            }
+        }
+        let score = self.tail_score_entered(board, alpha, beta)?;
+        Ok((score, self.stats.nodes.saturating_sub(before)))
+    }
+
     /// スコアだけを返す Null-Window 終盤探索のエントリポイントです（呼び出し元で既に `enter()` 済み）。
     ///
     /// 厳密完全読み（ProbCut なし）の局面でのみ呼び出す前提で、

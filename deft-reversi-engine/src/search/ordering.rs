@@ -5,8 +5,24 @@
 //!
 //! 着手順序の評価に使う探索の深さ・窓・重みは、[Egaroucid](https://github.com/Nyanyan/Egaroucid)（山名琢翔、GPL-3.0-or-later）の `move_ordering.hpp` の値を移植したものです。
 //! - Null-Window 終盤オーダリングの重み設計は [Neural Reversi](https://github.com/natsutteatsuiyone/neural-reversi)（GPL-3.0-or-later）の `move_list/ordering.rs` に基づいています。
+use super::endgame::endgame_ordering as fast_endgame_ordering;
 use super::*;
 use crate::board::CORNERS;
+use std::mem::MaybeUninit;
+
+/// 深さ 1 の浅い探索で有力なマス（隅→良辺→内周→C/X打ち）から順に調べるための静的ビットマスク列です。
+const SHALLOW_MOVE_ORDER_MASKS: [u64; 10] = [
+    0x8100_0000_0000_0081,
+    0x2400_8100_0081_0024,
+    0x0000_2400_0024_0000,
+    0x1800_0081_8100_0018,
+    0x0000_1824_2418_0000,
+    0x0018_0042_4200_1800,
+    0x0024_4200_0042_2400,
+    0x4281_0000_0000_8142,
+    0x0042_0000_0000_4200,
+    0x0000_0018_1800_0000,
+];
 
 impl Context {
     /// 終盤完全読み・終盤選択探索向けのムーブオーダリングスコアを計算します（広域窓・PV ノード向け）。
@@ -58,7 +74,8 @@ impl Context {
     ///
     /// 子局面の評価値（丸める前の値）から、相手の隅重み付きモビリティ（1 手あたり 2 石）と
     /// 潜在モビリティ（1 マスあたり 1 石）を引き、着手側の隅の確定石（1 個あたり 1 石）を足します。
-    /// 空き 14 マス以下では評価回数が多いため、補助ニューラルネット（PEN）を省いて評価コストを下げます。
+    /// 選択的終盤では 16〜26 空きで 1 手先・27 空き以上で 2 手先を用い、
+    /// 完全読みではビットボード探索の高 NPS を維持するため 22〜28 空きで 1 手先・14 空きは線形のみとします。
     pub(super) fn narrow_endgame_ordering(
         &mut self,
         parent_state: &EvalState,
@@ -71,8 +88,13 @@ impl Context {
         const MOBILITY: i32 = 256;
         const POTENTIAL: i32 = 128;
         const CORNER: i32 = 128;
-        let (value, moves) = if empties < 22 {
-            let use_pen = empties >= 15;
+        let selective = self.runtime.selective();
+        // 選択的終盤（MPC）では空き 16〜26 マスの各子ノードが ProbCut 浅探索（d=4〜8）を伴い重いため
+        // 1 手先／2 手先オーダリングを前倒しする投資対効果が非常に高く、完全読み（FFO 等）では
+        // 高速なビットボード探索の NPS を保つため従来のしきい値（22/28）を維持します。
+        let (d1_min, d1_max) = if selective { (16, 26) } else { (22, 28) };
+        let (value, moves) = if empties < d1_min {
+            let use_pen = selective || empties >= 15;
             self.stats.evaluations += 1;
             let (slot, cached) = self.end_cache.eval.probe(child, use_pen);
             if let Some(raw) = cached {
@@ -86,7 +108,7 @@ impl Context {
                 self.end_cache.eval.store(slot, child, raw, use_pen);
                 (raw, moves)
             }
-        } else if empties <= 28 {
+        } else if empties <= d1_max {
             let state = parent_state.played(bit, flips);
             let moves = child.get_moves();
             let beta_raw = (-alpha + 12).clamp(-64, 64) * 128;
@@ -132,7 +154,8 @@ impl Context {
         let opponent = board.opponent_bits();
         let flip_ctx = crate::board::flip::BoardFlipCtx::new(board.player_bits(), opponent);
         let mut best = -65 * 128;
-        for mut group in [moves & CORNERS, moves & !CORNERS] {
+        for &mask in &SHALLOW_MOVE_ORDER_MASKS {
+            let mut group = moves & mask;
             while group != 0 {
                 let sq = group.trailing_zeros() as usize;
                 let bit = 1u64 << sq;
@@ -189,13 +212,13 @@ impl Context {
             15..=23 => 2,
             _ => 3,
         };
-        let (value, legal) = if ordering_depth <= 1 {
+        let (raw_value, legal) = if ordering_depth <= 1 {
             if ordering_depth == 1 {
                 self.enter()?;
             }
             self.stats.evaluations += 1;
             let (slot, cached) = self.end_cache.eval.probe(child, true);
-            let (raw, legal) = if let Some(raw) = cached {
+            if let Some(raw) = cached {
                 (raw, child.get_moves())
             } else {
                 let indices = parent_state.played_current(bit, flips);
@@ -205,8 +228,7 @@ impl Context {
                     .evaluate_raw_indices_and_moves(&child, &indices, true);
                 self.end_cache.eval.store(slot, child, raw, true);
                 (raw, legal)
-            };
-            (((raw + raw.signum() * 64) / 128).clamp(-64, 64), legal)
+            }
         } else {
             let state = parent_state.played(bit, flips);
             let value = self.ordering_search(
@@ -216,9 +238,10 @@ impl Context {
                 (-alpha + 16).min(64),
                 ordering_depth - 1,
             )?;
-            (value, child.get_moves())
+            (value * 128, child.get_moves())
         };
-        Ok(-value - 2 * legal.count_ones() as i32 - (legal & CORNERS).count_ones() as i32)
+        Ok(-raw_value
+            - (2 * legal.count_ones() as i32 + (legal & CORNERS).count_ones() as i32) * 128)
     }
 
     /// オーダリング専用の軽量な Alpha-Beta 探索です（置換表への書き込みや ProbCut 枝刈りを行いません）。
@@ -228,7 +251,7 @@ impl Context {
         board: Board,
         state: &EvalState,
         mut alpha: i32,
-        beta: i32,
+        mut beta: i32,
         depth: u8,
     ) -> Result<i32, Aborted> {
         self.enter()?;
@@ -253,7 +276,8 @@ impl Context {
         let opponent = board.opponent_bits();
         let flip_ctx = crate::board::flip::BoardFlipCtx::new(board.player_bits(), opponent);
         if depth == 1 {
-            for mut group in [moves & CORNERS, moves & !CORNERS] {
+            for &mask in &SHALLOW_MOVE_ORDER_MASKS {
+                let mut group = moves & mask;
                 while group != 0 {
                     let sq = group.trailing_zeros() as usize;
                     let bit = 1u64 << sq;
@@ -292,27 +316,168 @@ impl Context {
             }
             return Ok(best);
         }
-        for mut group in [moves & CORNERS, moves & !CORNERS] {
-            while group != 0 {
-                let sq = group.trailing_zeros() as usize;
-                let bit = 1u64 << sq;
-                group &= group - 1;
-                let flips = flip_ctx.flip1(sq);
+        let orig_alpha = alpha;
+        let orig_beta = beta;
+        let mut known_lower = -64;
+        let (mid_slot, mid_bounds, mid_best) = self.end_cache.mid.probe(board, depth);
+        if let Some((lower, upper)) = mid_bounds {
+            if upper <= alpha {
+                return Ok(upper);
+            }
+            if lower >= beta || lower == upper {
+                return Ok(lower);
+            }
+            alpha = alpha.max(lower);
+            beta = beta.min(upper);
+            known_lower = lower;
+        }
+        if moves.is_power_of_two() {
+            let sq = moves.trailing_zeros() as usize;
+            let bit = moves;
+            let flips = flip_ctx.flip1(sq);
+            let score = if flips == opponent {
+                64
+            } else {
+                let child_board = board.after_known_move(bit, flips);
+                let child_state = state.played(bit, flips);
+                -self.ordering_search(child_board, &child_state, -beta, -alpha, depth - 1)?
+            };
+            let final_score = score.max(known_lower);
+            self.end_cache.mid.store(
+                mid_slot,
+                board,
+                depth,
+                final_score,
+                orig_alpha,
+                orig_beta,
+                sq as u8,
+            );
+            return Ok(final_score);
+        }
+        let mut best_sq = 64u8;
+        let mut rem_moves = moves;
+        if mid_best < 64 {
+            let bit = 1u64 << mid_best;
+            if (rem_moves & bit) != 0 {
+                rem_moves &= !bit;
+                let flips = flip_ctx.flip1(usize::from(mid_best));
                 if flips == opponent {
+                    self.end_cache
+                        .mid
+                        .store(mid_slot, board, depth, 64, orig_alpha, orig_beta, mid_best);
                     return Ok(64);
                 }
                 let child_board = board.after_known_move(bit, flips);
                 let child_state = state.played(bit, flips);
                 let score =
                     -self.ordering_search(child_board, &child_state, -beta, -alpha, depth - 1)?;
-                best = best.max(score);
+                best = score;
+                best_sq = mid_best;
                 if score >= beta {
-                    return Ok(best);
+                    let final_score = best.max(known_lower);
+                    self.end_cache.mid.store(
+                        mid_slot,
+                        board,
+                        depth,
+                        final_score,
+                        orig_alpha,
+                        orig_beta,
+                        best_sq,
+                    );
+                    return Ok(final_score);
                 }
                 alpha = alpha.max(score);
             }
         }
-        Ok(best)
+        #[derive(Clone, Copy)]
+        struct ShallowCand {
+            sq: u8,
+            bit: u64,
+            flips: u64,
+            child: Board,
+            ordering: i32,
+        }
+        let mut cands = [const { MaybeUninit::<ShallowCand>::uninit() }; 64];
+        let mut count = 0usize;
+        while rem_moves != 0 {
+            let sq = rem_moves.trailing_zeros() as usize;
+            let bit = 1u64 << sq;
+            rem_moves &= rem_moves - 1;
+            let flips = flip_ctx.flip1(sq);
+            if flips == opponent {
+                self.end_cache
+                    .mid
+                    .store(mid_slot, board, depth, 64, orig_alpha, orig_beta, sq as u8);
+                return Ok(64);
+            }
+            let child = board.after_known_move(bit, flips);
+            let ordering = fast_endgame_ordering(child, child.get_moves(), bit, 0);
+            // SAFETY: 合法手数は最大 64 です。
+            unsafe {
+                cands.get_unchecked_mut(count).write(ShallowCand {
+                    sq: sq as u8,
+                    bit,
+                    flips,
+                    child,
+                    ordering,
+                });
+            }
+            count += 1;
+        }
+        // SAFETY: `0..count` はすべて初期化済みです。
+        let cands = unsafe {
+            std::slice::from_raw_parts_mut(cands.as_mut_ptr() as *mut ShallowCand, count)
+        };
+        for i in 0..count {
+            if count - i > 1 {
+                let mut best_idx = i;
+                let mut best_ord = cands[i].ordering;
+                for (j, cand) in cands.iter().enumerate().skip(i + 1) {
+                    if cand.ordering > best_ord {
+                        best_ord = cand.ordering;
+                        best_idx = j;
+                    }
+                }
+                cands.swap(i, best_idx);
+            }
+            let m = cands[i];
+            let child_state = state.played(m.bit, m.flips);
+            let score = -self.ordering_search(m.child, &child_state, -beta, -alpha, depth - 1)?;
+            if score > best {
+                best = score;
+                best_sq = m.sq;
+                if score >= beta {
+                    let final_score = best.max(known_lower);
+                    self.end_cache.mid.store(
+                        mid_slot,
+                        board,
+                        depth,
+                        final_score,
+                        orig_alpha,
+                        orig_beta,
+                        best_sq,
+                    );
+                    return Ok(final_score);
+                }
+                alpha = alpha.max(score);
+            }
+        }
+        let final_score = best.max(known_lower);
+        let store_sq = if final_score > orig_alpha {
+            best_sq
+        } else {
+            64
+        };
+        self.end_cache.mid.store(
+            mid_slot,
+            board,
+            depth,
+            final_score,
+            orig_alpha,
+            orig_beta,
+            store_sq,
+        );
+        Ok(final_score)
     }
 }
 

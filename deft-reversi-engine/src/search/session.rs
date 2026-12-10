@@ -73,6 +73,8 @@ pub(super) struct Runtime {
     pub(super) sigmas: ProbCutSigmas,
     /// ローカル終盤ソルバが ProbCut を試みる最小空きマス数です。
     pub(super) endgame_probcut_min: u8,
+    /// 較正データに中盤 ProbCut ルールが存在する最小深さです（存在しない場合は `u8::MAX`）。
+    pub(super) midgame_probcut_min: u8,
     /// 完全読み（`Selectivity::Full`）直前の準備ステージとして選択探索を実行しているかを表します。
     pub(super) exact_preparation: bool,
     /// スレッドローカル終盤キャッシュを再利用できるエポック番号です。
@@ -198,6 +200,8 @@ pub(super) struct SearchSpec {
     pub(super) depth: u8,
     pub(super) exact: bool,
     pub(super) probcut: bool,
+    /// `probcut_shallow` 内部からの再帰中盤 ProbCut（常に 99% 品質で検証・TT 共有）かどうかを表します。
+    pub(super) strict_probcut: bool,
 }
 
 #[cfg(test)]
@@ -227,6 +231,7 @@ pub(super) fn test_context() -> Context {
         rules: Arc::from([]),
         sigmas: ProbCutSigmas::NORMAL,
         endgame_probcut_min: super::endgame::PROBCUT_MIN_EMPTIES,
+        midgame_probcut_min: u8::MAX,
         exact_preparation: false,
         cache_epoch: 0,
     });

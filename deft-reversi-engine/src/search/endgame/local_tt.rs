@@ -417,12 +417,186 @@ impl EvalCache {
     }
 }
 
-/// Deep（空き 7〜12 マス）・Shallow（空き 5〜6 マス）・評価キャッシュを束ねたスレッド専有キャッシュです。
+/// 全幅中盤探索（ProbCut なしの純粋ミニマックス、`probcut_shallow` など）専用のスレッドローカル置換表エントリです。
+/// 128 ビット完全盤面一致で衝突ゼロを保証し、共有置換表の終盤エントリと競合せず高速に再利用できます。
+#[derive(Clone, Copy)]
+#[repr(C, packed)]
+struct MidEntry {
+    player: u64,
+    opponent: u64,
+    lower: i8,
+    upper: i8,
+    depth: u8,
+    best: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<MidEntry>() == 20);
+
+impl MidEntry {
+    const EMPTY: Self = Self {
+        player: 0,
+        opponent: 0,
+        lower: LOWER_UNSET,
+        upper: UPPER_UNSET,
+        depth: 0,
+        best: 64,
+    };
+}
+
+/// 全幅中盤探索（`exact = false, probcut = false`）専用の L2 収容 2 層スレッドローカル置換表です。
+/// 上位層（`depth >= 4`）と下位層（`depth = 2..=3`）に分離し、浅いノードが深い検証結果を追い出すのを防ぎます。
+#[derive(Default)]
+pub(in crate::search) struct MidCache {
+    table: Box<[MidEntry]>,
+    hi_mask: usize,
+    lo_offset: usize,
+    lo_mask: usize,
+}
+
+impl MidCache {
+    const HI_SLOTS: usize = 4_096;
+    const LO_SLOTS: usize = 8_192;
+
+    #[inline(always)]
+    fn ensure(&mut self) {
+        if self.table.is_empty() {
+            self.allocate();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn allocate(&mut self) {
+        self.table = vec![MidEntry::EMPTY; Self::HI_SLOTS + Self::LO_SLOTS].into_boxed_slice();
+        self.hi_mask = Self::HI_SLOTS - 1;
+        self.lo_offset = Self::HI_SLOTS;
+        self.lo_mask = Self::LO_SLOTS - 1;
+    }
+
+    #[inline(always)]
+    fn slot_index(&self, board: Board, depth: u8) -> usize {
+        let h = board_hash(board) as usize;
+        if depth >= 4 {
+            h & self.hi_mask
+        } else {
+            self.lo_offset + (h & self.lo_mask)
+        }
+    }
+
+    /// 盤面・深さ一致時の `(slot, Some((lower, upper)), best)` を返します。
+    /// 深さが違っても盤面一致なら最善手ヒント `best` だけを返します。
+    #[inline(always)]
+    pub(in crate::search) fn probe(
+        &mut self,
+        board: Board,
+        depth: u8,
+    ) -> (usize, Option<(i32, i32)>, u8) {
+        self.ensure();
+        let slot = self.slot_index(board, depth);
+        // SAFETY: `self.ensure()` により `slot < self.table.len()` です。
+        let e = unsafe { *self.table.get_unchecked(slot) };
+        if e.depth != 0 && e.player == board.player_bits() && e.opponent == board.opponent_bits() {
+            if e.depth == depth {
+                (slot, Some((i32::from(e.lower), i32::from(e.upper))), e.best)
+            } else {
+                (slot, None, e.best)
+            }
+        } else {
+            (slot, None, 64)
+        }
+    }
+
+    /// 子ノード（ETC）用に読み取り専用で `(lower, upper)` を照会します。
+    #[inline(always)]
+    pub(in crate::search) fn probe_child(&self, board: Board, depth: u8) -> Option<(i32, i32)> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let slot = self.slot_index(board, depth);
+        // SAFETY: `!self.table.is_empty()` より `slot < self.table.len()` です。
+        let e = unsafe { *self.table.get_unchecked(slot) };
+        if e.depth == depth
+            && e.player == board.player_bits()
+            && e.opponent == board.opponent_bits()
+        {
+            Some((i32::from(e.lower), i32::from(e.upper)))
+        } else {
+            None
+        }
+    }
+
+    /// 探索結果の厳密な上下界と最善手を格納します（同一盤面・同一深さなら上下界をマージします）。
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::search) fn store(
+        &mut self,
+        slot: usize,
+        board: Board,
+        depth: u8,
+        score: i32,
+        alpha: i32,
+        beta: i32,
+        best: u8,
+    ) {
+        debug_assert!(slot < self.table.len());
+        let new_lower = if score > alpha {
+            score.clamp(-64, 64) as i8
+        } else {
+            -64
+        };
+        let new_upper = if score < beta {
+            score.clamp(-64, 64) as i8
+        } else {
+            64
+        };
+        // SAFETY: `slot` は `probe` により `0..self.table.len()` に収まっています。
+        let ptr = unsafe { self.table.as_mut_ptr().add(slot) };
+        let old = unsafe { *ptr };
+        let same_board = old.depth != 0
+            && old.player == board.player_bits()
+            && old.opponent == board.opponent_bits();
+        if same_board && old.depth > depth {
+            return;
+        }
+        let (lower, upper, best_sq) = if same_board && old.depth == depth {
+            let l = old.lower.max(new_lower);
+            let u = old.upper.min(new_upper);
+            let b = if best < 64 { best } else { old.best };
+            if l <= u {
+                (l, u, b)
+            } else {
+                (new_lower, new_upper, b)
+            }
+        } else {
+            let b = if best < 64 {
+                best
+            } else if same_board {
+                old.best
+            } else {
+                64
+            };
+            (new_lower, new_upper, b)
+        };
+        unsafe {
+            *ptr = MidEntry {
+                player: board.player_bits(),
+                opponent: board.opponent_bits(),
+                lower,
+                upper,
+                depth,
+                best: best_sq,
+            };
+        }
+    }
+}
+
+/// Deep（空き 7〜12 マス）・Shallow（空き 5〜6 マス）・評価キャッシュ・全幅中盤キャッシュを束ねたスレッド専有キャッシュです。
 #[derive(Default)]
 pub(in crate::search) struct EndgameCache {
     pub(super) deep: DeepCache,
     pub(super) shallow: ShallowCache,
     pub(in crate::search) eval: EvalCache,
+    pub(in crate::search) mid: MidCache,
 }
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -480,6 +654,16 @@ impl EndgameCache {
         self.deep.probe(slot, board, alpha).filter(|&s| s <= alpha)
     }
 
+    /// Deep キャッシュ上位層（空き 10〜12 マス）から厳密上下界を引きます。
+    #[inline(always)]
+    pub(in crate::search) fn deep_probe_hi(&self, board: Board, alpha: i32) -> Option<i32> {
+        if !self.deep.is_ready() {
+            return None;
+        }
+        let slot = self.deep.slot_hi(board_hash(board));
+        self.deep.probe(slot, board, alpha)
+    }
+
     /// このスレッドに退避されているキャッシュが `epoch` 一致であれば取り出し、不一致なら空を返します。
     pub(in crate::search) fn take_thread(epoch: u64) -> Self {
         THREAD_CACHE.with(|slot| {
@@ -526,5 +710,29 @@ mod tests {
         assert!(!EndgameCache::take_thread(epoch).deep.is_ready());
         cache.put_thread(epoch);
         assert!(!EndgameCache::take_thread(stale).deep.is_ready());
+    }
+
+    #[test]
+    fn mid_cache_merges_bounds_and_separates_depth_tiers() {
+        let board = Board::new();
+        let mut mid = MidCache::default();
+        let (slot_hi, bounds, best) = mid.probe(board, 4);
+        assert_eq!(bounds, None);
+        assert_eq!(best, 64);
+        mid.store(slot_hi, board, 4, 2, 1, 2, 19);
+        let (_, bounds, best) = mid.probe(board, 4);
+        assert_eq!(bounds, Some((2, 64)));
+        assert_eq!(best, 19);
+        assert_eq!(mid.probe_child(board, 4), Some((2, 64)));
+        // 下位層（depth=2..=3）への格納が上位層（depth>=4）を追い出さないことを確認します。
+        let (slot_lo, _, _) = mid.probe(board, 2);
+        mid.store(slot_lo, board, 2, -3, -3, -2, 64);
+        assert_eq!(mid.probe_child(board, 2), Some((-64, -3)));
+        assert_eq!(mid.probe_child(board, 4), Some((2, 64)));
+        // 同一盤面・同一深さへの相補的な上界格納で [2, 2] にマージされ、最善手 19 も保持されます。
+        mid.store(slot_hi, board, 4, 2, 2, 3, 64);
+        let (_, bounds, best) = mid.probe(board, 4);
+        assert_eq!(bounds, Some((2, 2)));
+        assert_eq!(best, 19);
     }
 }

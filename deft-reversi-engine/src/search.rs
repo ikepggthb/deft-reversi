@@ -615,6 +615,7 @@ impl Engine {
             } else {
                 endgame::PROBCUT_MIN_EMPTIES
             },
+            midgame_probcut_min: midgame_probcut_min(&self.calibration),
         })
     }
     /// 反復深化スケジュール（評価探索のイテレーション群、および終盤要求時は選択ステージ＋最終完全読み）を構築します。
@@ -641,8 +642,19 @@ impl Engine {
         let exact = matches!(job.mode, SearchMode::Exact | SearchMode::SelectiveEndgame);
         let prepare = exact && !self.calibration.is_empty();
         let depths = if prepare {
-            // 較正済み MPC がある終盤探索では、軽量な深さ 2 で予測値と初期手順だけを得て即座に終盤選択ステージへ入ります。
-            vec![2u8.min(target)]
+            // 深い終盤（28 空き以上）では Edax/Egaroucid と同様に目標空きマス数と同パリティの中盤反復深化で
+            // TT 最善手と予測値をウォームスタートしてから終盤選択ステージへ入ります（浅い終盤は深さ 2 のみ）。
+            // `Goal::Plan` の未使用な中盤深さ（例: CLI `--endgame` の既定値 10）で準備探索が切られないよう、
+            // 較正済み終盤ステージでは目標空きマス数から直接ウォームアップ深さを決定します。
+            if target >= 28 {
+                let mut warmup = target.saturating_sub(12).clamp(5, 24);
+                if (warmup & 1) != (target & 1) {
+                    warmup -= 1;
+                }
+                iterative_depths(warmup)
+            } else {
+                vec![2u8.min(target)]
+            }
         } else if exact {
             let warmup = target
                 .saturating_sub(8)
@@ -752,6 +764,7 @@ impl Iteration {
             depth: self.depth,
             exact: self.exact,
             probcut: true,
+            strict_probcut: false,
         }
     }
     fn kind(self) -> ResultKind {
@@ -864,6 +877,20 @@ pub(crate) fn validate_calibration(
 
 fn rule_index(exact: bool, depth: u8, empties: u8) -> usize {
     (usize::from(exact) * 61 + usize::from(depth)) * 61 + usize::from(empties)
+}
+
+fn midgame_probcut_min(rules: &[Option<ProbCutRule>]) -> u8 {
+    if rules.is_empty() {
+        return u8::MAX;
+    }
+    for depth in 1u8..=60 {
+        let start = rule_index(false, depth, 0);
+        let end = start + 61;
+        if rules[start..end].iter().any(Option::is_some) {
+            return depth;
+        }
+    }
+    u8::MAX
 }
 
 fn aspiration_window(pivot: i32, left: i32, right: i32, exact: bool) -> (i32, i32) {
@@ -1087,5 +1114,46 @@ mod warm_start_tests {
             .search(board, &SearchRequest::new(Goal::Depth(2)))
             .unwrap();
         assert_eq!(engine.generation, gen_after_first.wrapping_add(1));
+    }
+
+    #[test]
+    fn calibrated_endgame_warmup_uses_same_parity_depth_for_deep_endgames() {
+        let mut engine = Engine::new(
+            crate::Model::from_pattern(crate::PatternModel::zero()),
+            EngineOptions::default().tt_mib(1),
+        )
+        .unwrap();
+        engine.calibration = indexed_rules(vec![ProbCutRule {
+            exact: true,
+            depth: 35,
+            empties: 35,
+            shallow_depth: 4,
+            slope: 1.0,
+            intercept: 0.0,
+            deviation: 3.0,
+        }]);
+        let deep = crate::test_util::random_board(7, 35);
+        assert_eq!(deep.empty_count(), 35);
+        let plan = SearchPlan::midgame(10, Selectivity::Full).endgame(Selectivity::Percent95, 35);
+        let job = engine
+            .resolve(deep, &SearchRequest::new(Goal::Plan(plan)))
+            .unwrap();
+        let steps = engine.plan(&job);
+        let mid_depths: Vec<u8> = steps.iter().filter(|s| !s.exact).map(|s| s.depth).collect();
+        assert_eq!(mid_depths.last().copied(), Some(23));
+        assert!(mid_depths.iter().all(|&d| (d & 1) == 1));
+
+        let shallow = crate::test_util::random_board(7, 24);
+        assert_eq!(shallow.empty_count(), 24);
+        let job_shallow = engine
+            .resolve(shallow, &SearchRequest::new(Goal::Endgame))
+            .unwrap();
+        let steps_shallow = engine.plan(&job_shallow);
+        let mid_shallow: Vec<u8> = steps_shallow
+            .iter()
+            .filter(|s| !s.exact)
+            .map(|s| s.depth)
+            .collect();
+        assert_eq!(mid_shallow, vec![2]);
     }
 }

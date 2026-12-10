@@ -270,9 +270,11 @@ impl Pool {
         }
         self.work_epoch.fetch_add(1, Ordering::SeqCst);
         for ancestor in ancestors.iter().rev() {
-            ancestor.descendant_epoch.fetch_add(1, Ordering::SeqCst);
-            if ancestor.available.load(Ordering::Acquire) {
-                ancestor.wake();
+            if ancestor.waiting.load(Ordering::SeqCst) {
+                ancestor.descendant_epoch.fetch_add(1, Ordering::SeqCst);
+                if ancestor.available.load(Ordering::Acquire) {
+                    ancestor.wake();
+                }
             }
         }
         let sleeping = self.sleeping_workers.load(Ordering::SeqCst);
@@ -383,6 +385,7 @@ struct HelpState;
 pub(crate) struct Helper {
     id: u64,
     descendant_epoch: AtomicU64,
+    waiting: AtomicBool,
     available: AtomicBool,
     sleeping: AtomicBool,
     state: Mutex<HelpState>,
@@ -395,6 +398,7 @@ impl Helper {
         Self {
             id,
             descendant_epoch: AtomicU64::new(0),
+            waiting: AtomicBool::new(false),
             available: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             state: Mutex::new(HelpState),
@@ -421,12 +425,14 @@ impl Helper {
     pub(crate) fn wait(&self, pool: &Pool, complete: impl Fn() -> bool) {
         const SPIN_ITERS: u32 = 2000;
         const MAX_WAIT_YIELDS: u32 = 256;
+        self.waiting.store(true, Ordering::SeqCst);
         let mut yields = 0u32;
         let mut need_steal = true;
         let mut depoch = self.descendant_epoch.load(Ordering::SeqCst);
         loop {
             if complete() {
                 self.available.store(false, Ordering::Release);
+                self.waiting.store(false, Ordering::Release);
                 return;
             }
             if need_steal {
@@ -443,6 +449,7 @@ impl Helper {
             for _ in 0..SPIN_ITERS {
                 if complete() {
                     self.available.store(false, Ordering::Release);
+                    self.waiting.store(false, Ordering::Release);
                     return;
                 }
                 if self.descendant_epoch.load(Ordering::Acquire) != depoch {

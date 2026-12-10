@@ -88,15 +88,50 @@ pub(in crate::search) fn ordered_fast(
     }
 
     // 空き 11〜12 マスでは子局面（10〜11 マス）を専用の上位 Deep キャッシュで事前照会（ETC）します。
+    // fail-high なら即座に親へも格納して返し、fail-low が確定した子手は候補リストから除外して
+    // 合法手生成・オーダリング・再帰の無駄を省きます。
+    let mut skipped_upper = -65;
     if n_empties >= 11 {
-        for mv in list.as_slice() {
+        let mut write = 0usize;
+        let len = list.len;
+        for i in 0..len {
+            // SAFETY: `0..len` は `generate` により初期化済みです。
+            let mv = unsafe { list.items.get_unchecked(i).assume_init() };
             let child_slot = cache.deep.slot_hi(board_hash(mv.child));
-            if let Some(child_score) = cache.deep.probe(child_slot, mv.child, -beta)
-                && child_score <= -beta
-            {
-                return -child_score;
+            if let Some(child_score) = cache.deep.probe(child_slot, mv.child, -beta) {
+                let score = -child_score;
+                if score >= beta {
+                    cache.deep.store(slot, board, n_empties, alpha, score);
+                    return score;
+                }
+                skipped_upper = skipped_upper.max(score);
+                continue;
             }
+            if write != i {
+                // SAFETY: `write < i < len` は有効範囲内です。
+                unsafe {
+                    list.items.get_unchecked_mut(write).write(mv);
+                }
+            }
+            write += 1;
         }
+        list.len = write;
+        if write == 0 {
+            cache
+                .deep
+                .store(slot, board, n_empties, alpha, skipped_upper);
+            return skipped_upper;
+        }
+    }
+
+    if list.len == 1 {
+        // SAFETY: `list.len == 1` のため先頭は初期化済みです。
+        let mut action = unsafe { list.items.get_unchecked(0).assume_init() };
+        action.next_moves = action.child.get_moves();
+        let score = search_ordered_child(action, n_empties, beta, empties, cache, nodes);
+        let final_score = score.max(skipped_upper);
+        cache.deep.store(slot, board, n_empties, alpha, final_score);
+        return final_score;
     }
 
     for mv in list.as_mut_slice() {
@@ -105,7 +140,7 @@ pub(in crate::search) fn ordered_fast(
         mv.ordering = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
     }
 
-    let mut best = -65;
+    let mut best = skipped_upper;
     if list.len == 2 {
         let s = list.as_slice();
         let (first, second) = if s[0].ordering >= s[1].ordering {

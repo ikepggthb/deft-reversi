@@ -16,14 +16,18 @@ impl PatternModel {
     ) -> i32 {
         let indices = parent.ordering_child_indices(bit, flips);
         let phase = usize::from(60u8.saturating_sub(board.empty_count())).min(59);
-        let weights = self.phase_weights(phase);
         let mut raw = i32::from(self.phase_bias(phase));
-        let mut offset = 0;
-        for (p, size) in PATTERN_TABLE_SIZES.iter().enumerate() {
-            for r in 0..4 {
-                raw += i32::from(weights[offset + indices[p * 4 + r] as usize]);
+        if let (Some(slab), Some(network)) = (self.fused_slab(), &self.oriented) {
+            raw += network.sum_linear_from_slab(phase, slab, &indices[..FEATURE_COUNT]);
+        } else {
+            let weights = self.phase_weights(phase);
+            let mut offset = 0;
+            for (p, size) in PATTERN_TABLE_SIZES.iter().enumerate() {
+                for r in 0..4 {
+                    raw += i32::from(weights[offset + indices[p * 4 + r] as usize]);
+                }
+                offset += size;
             }
-            offset += size;
         }
         ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
     }

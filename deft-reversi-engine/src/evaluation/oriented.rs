@@ -133,23 +133,41 @@ pub struct Layout {
 }
 
 #[derive(Clone)]
+#[repr(align(64))]
 struct PackedHead {
-    /// Global input weights `[3][32]` (`i16` at `ORIENTED_Q_SCALE`).
-    w1_glob: [i16; 3 * M3_BLOCK],
-    /// Layer 1 bias (`i32` at `ORIENTED_Q_SCALE`).
-    b1: [i32; M3_BLOCK],
     /// Input-quad-major `W2` quantized to `i8` (`vpdpbusd`): `[16 quads][16 outputs][4]`.
     w2_i8: [i8; M3_SOURCE_BLOCK * M3_DIRECTIONS * M3_SECOND],
-    /// Per-phase `i8` quantization scale for `w2_i8` (`w_i16 ≈ w_i8 * w2_i8_scale`).
-    w2_i8_scale: i32,
+    /// Global input weights `[3][32]` (`i16` at `ORIENTED_Q_SCALE`).
+    w1_glob: [i16; 3 * M3_BLOCK],
+    /// Interleaved `(w0[j], w1[j])` pairs for `_mm256_madd_epi16` (`g0*w0 + g1*w1`).
+    w1_glob_01: [i16; 2 * M3_BLOCK],
+    /// Interleaved `(w2[j], 0)` pairs for `_mm256_madd_epi16` (`g2*w2`).
+    w1_glob_20: [i16; 2 * M3_BLOCK],
+    /// Layer 1 bias (`i32` at `ORIENTED_Q_SCALE`).
+    b1: [i32; M3_BLOCK],
     /// Layer 2 bias (`i32` at `ORIENTED_Q_SCALE`).
     b2: [i32; M3_SECOND],
-    /// Output weights as `i16` for scalar fallback.
-    output_i16: [i16; M3_SECOND],
     /// Output weights permuted into `_mm256_packs_epi32(lo, hi)` lane order `[0..4, 8..12, 4..8, 12..16]`.
     output_i16_pack16: [i16; M3_SECOND],
+    /// Output weights as `i16` for scalar fallback.
+    output_i16: [i16; M3_SECOND],
+    /// Per-phase `i8` quantization scale for `w2_i8` (`w_i16 ≈ w_i8 * w2_i8_scale`).
+    w2_i8_scale: i32,
     /// Output bias (`i32` at `ORIENTED_OUT_SCALE`).
     bias: i32,
+}
+
+#[derive(Clone)]
+enum EmbeddingStorage {
+    /// Standalone 32-dim `i8` embeddings (`2 × [i8; 16]` per state, 2 MiB HugePage, 107.3 MiB).
+    Standalone(Arc<super::HugeSlice<[i8; 16]>>),
+    /// Fused 64B cache-line slab combining `i8` embeddings and 60-phase linear weights (214.6 MiB).
+    Fused(Arc<super::HugeSlice<FusedM3State>>),
+}
+
+pub(super) enum LinearWeightSource<'a> {
+    Flat(&'a [i16]),
+    Slab(&'a [FusedM3State]),
 }
 
 #[derive(Clone)]
@@ -160,8 +178,8 @@ pub struct OrientedNetwork {
     pub heads: Vec<Vec<i16>>,
     /// Pre-packed SIMD layout derived from `heads` at load/construction time.
     packed: Vec<PackedHead>,
-    /// `i8`-quantized 32-dim direct embeddings (`2 × [i8; 16]` per state, 2 MiB HugePage-backed).
-    embeddings_i8: Arc<super::HugeSlice<[i8; 16]>>,
+    /// `i8`-quantized 32-dim direct embeddings (either standalone or fused into 64B cache lines with linear weights).
+    storage: EmbeddingStorage,
 }
 
 impl OrientedNetwork {
@@ -212,7 +230,7 @@ impl OrientedNetwork {
             architecture,
             heads: q_heads,
             packed,
-            embeddings_i8: Arc::new(emb8),
+            storage: EmbeddingStorage::Standalone(Arc::new(emb8)),
         };
         net.validate()?;
         Ok(net)
@@ -226,6 +244,13 @@ impl OrientedNetwork {
             .map(|h| {
                 let mut w1_glob = [0i16; 3 * M3_BLOCK];
                 w1_glob.copy_from_slice(&h[..l.b1]);
+                let mut w1_glob_01 = [0i16; 2 * M3_BLOCK];
+                let mut w1_glob_20 = [0i16; 2 * M3_BLOCK];
+                for j in 0..M3_BLOCK {
+                    w1_glob_01[2 * j] = w1_glob[j];
+                    w1_glob_01[2 * j + 1] = w1_glob[M3_BLOCK + j];
+                    w1_glob_20[2 * j] = w1_glob[2 * M3_BLOCK + j];
+                }
                 let mut b1 = [0i32; M3_BLOCK];
                 for (dst, &v) in b1.iter_mut().zip(&h[l.b1..l.w2]) {
                     *dst = i32::from(v);
@@ -274,13 +299,15 @@ impl OrientedNetwork {
                 output_i16_pack16[8..12].copy_from_slice(&output_i16[4..8]);
                 output_i16_pack16[12..16].copy_from_slice(&output_i16[12..16]);
                 PackedHead {
-                    w1_glob,
-                    b1,
                     w2_i8,
-                    w2_i8_scale,
+                    w1_glob,
+                    w1_glob_01,
+                    w1_glob_20,
+                    b1,
                     b2,
-                    output_i16,
                     output_i16_pack16,
+                    output_i16,
+                    w2_i8_scale,
                     bias: i32::from(h[l.bias]),
                 }
             })
@@ -294,13 +321,25 @@ impl OrientedNetwork {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.embeddings_i8.len() != M3_EMB_I8_ROWS
+        let valid_storage = match &self.storage {
+            EmbeddingStorage::Standalone(emb) => emb.len() == M3_EMB_I8_ROWS,
+            EmbeddingStorage::Fused(slab) => slab.len() == M3_EMB_BUCKETS * NN_WEIGHT_COUNT,
+        };
+        if !valid_storage
             || self.heads.len() != PHASE_COUNT
             || self.heads.iter().any(|h| h.len() != M3_HEAD_LEN)
         {
             return Err("invalid oriented PEN dimensions or weights");
         }
         Ok(())
+    }
+
+    #[inline(always)]
+    pub(super) fn fused_slab(&self) -> Option<&[FusedM3State]> {
+        match &self.storage {
+            EmbeddingStorage::Fused(slab) => Some(slab.as_slice()),
+            EmbeddingStorage::Standalone(_) => None,
+        }
     }
 
     /// Single-pass fused Linear + M3 (`Direct128PwB6W2_16`) `both-i8` evaluation:
@@ -313,20 +352,70 @@ impl OrientedNetwork {
         current: &[u16],
         globals: [u8; 3],
     ) -> i32 {
+        match &self.storage {
+            EmbeddingStorage::Fused(slab) => {
+                self.evaluate_m3_fused_slab(phase, slab.as_slice(), current, globals)
+            }
+            EmbeddingStorage::Standalone(emb) => {
+                let head = &self.packed[phase];
+                let g0 = GLOBAL_Q[usize::from(globals[0].min(127))];
+                let g1 = GLOBAL_Q[usize::from(globals[1].min(127))];
+                let g2 = GLOBAL_Q[usize::from(globals[2].min(127))];
+                let bucket = self.architecture.emb_bucket(phase);
+                let stride = NN_WEIGHT_COUNT * 2;
+                let emb8 = &emb[bucket * stride..][..stride];
+                let mut src_u8 = [0u8; 16 * 7];
+                let lin_sum = direct_l1_u8_32_pw_fused_linear(
+                    linear_table,
+                    emb8,
+                    current,
+                    &head.b1,
+                    &head.w1_glob,
+                    g0,
+                    g1,
+                    g2,
+                    &mut src_u8,
+                );
+                lin_sum
+                    + layer2_and_out_16_u8(
+                        &src_u8,
+                        &head.w2_i8,
+                        head.w2_i8_scale,
+                        &head.b2,
+                        &head.output_i16_pack16,
+                        &head.output_i16,
+                        head.bias,
+                    )
+            }
+        }
+    }
+
+    /// 64 バイト単一キャッシュラインへ統合済みのスラブを用いて Linear + M3 融合評価を実行します。
+    /// ランダム参照するキャッシュライン数を 112 本から 56 本へ半減しつつ、ビット完全一致の整数値を返します。
+    #[inline]
+    pub(super) fn evaluate_m3_fused_slab(
+        &self,
+        phase: usize,
+        slab: &[FusedM3State],
+        current: &[u16],
+        globals: [u8; 3],
+    ) -> i32 {
         let head = &self.packed[phase];
         let g0 = GLOBAL_Q[usize::from(globals[0].min(127))];
         let g1 = GLOBAL_Q[usize::from(globals[1].min(127))];
         let g2 = GLOBAL_Q[usize::from(globals[2].min(127))];
         let bucket = self.architecture.emb_bucket(phase);
-        let stride = NN_WEIGHT_COUNT * 2;
-        let emb8 = &self.embeddings_i8[bucket * stride..][..stride];
+        let sub_phase = phase - bucket * 10;
+        let bucket_slab = &slab[bucket * NN_WEIGHT_COUNT..][..NN_WEIGHT_COUNT];
         let mut src_u8 = [0u8; 16 * 7];
-        let lin_sum = direct_l1_u8_32_pw_fused_linear(
-            linear_table,
-            emb8,
+        let lin_sum = direct_l1_u8_32_pw_fused_slab(
+            bucket_slab,
+            sub_phase,
             current,
             &head.b1,
             &head.w1_glob,
+            &head.w1_glob_01,
+            &head.w1_glob_20,
             g0,
             g1,
             g2,
@@ -344,6 +433,94 @@ impl OrientedNetwork {
             )
     }
 
+    /// 融合スラブから `phase` 向けの線形パターン重み和だけを算出します（`use_pen == false` 経路用）。
+    #[inline]
+    pub(super) fn sum_linear_from_slab(
+        &self,
+        phase: usize,
+        slab: &[FusedM3State],
+        current: &[u16],
+    ) -> i32 {
+        let bucket = self.architecture.emb_bucket(phase);
+        let sub_phase = phase - bucket * 10;
+        let bucket_slab = &slab[bucket * NN_WEIGHT_COUNT..][..NN_WEIGHT_COUNT];
+        let mut sum = 0i32;
+        for (p, &off) in NN_OFFSETS.iter().enumerate() {
+            for r in 0..4 {
+                sum +=
+                    i32::from(bucket_slab[off + usize::from(current[p * 4 + r])].linear[sub_phase]);
+            }
+        }
+        sum
+    }
+
+    /// 60 フェーズ分の線形重み（`flat_weights` または既存の融合スラブ）と自身の埋め込みを
+    /// 64 バイト単一キャッシュライン（[`FusedM3State`]）スラブへ統合し、元の単独埋め込み配列を解放します。
+    pub(super) fn fuse_with_linear(&mut self, linear_source: LinearWeightSource<'_>) {
+        let total = M3_EMB_BUCKETS * NN_WEIGHT_COUNT;
+        let mut slab = super::HugeSlice::new_filled(total, FusedM3State::ZERO);
+        let dst = slab.as_mut_slice();
+        for bucket in 0..M3_EMB_BUCKETS {
+            let bucket_base = bucket * NN_WEIGHT_COUNT;
+            let dst_bucket = &mut dst[bucket_base..bucket_base + NN_WEIGHT_COUNT];
+            match &self.storage {
+                EmbeddingStorage::Standalone(emb) => {
+                    let emb_slice = emb.as_slice();
+                    let emb_base = bucket * NN_WEIGHT_COUNT * 2;
+                    for (i, slot) in dst_bucket.iter_mut().enumerate() {
+                        slot.emb_lo = emb_slice[emb_base + i * 2];
+                        slot.emb_hi = emb_slice[emb_base + i * 2 + 1];
+                    }
+                }
+                EmbeddingStorage::Fused(src_slab) => {
+                    let src_bucket = &src_slab[bucket_base..bucket_base + NN_WEIGHT_COUNT];
+                    for (slot, src) in dst_bucket.iter_mut().zip(src_bucket.iter()) {
+                        slot.emb_lo = src.emb_lo;
+                        slot.emb_hi = src.emb_hi;
+                    }
+                }
+            }
+            match linear_source {
+                LinearWeightSource::Flat(flat_weights) => {
+                    let p_base = bucket * 10;
+                    for sub in 0..10 {
+                        let phase = p_base + sub;
+                        let lin =
+                            &flat_weights[phase * NN_WEIGHT_COUNT..(phase + 1) * NN_WEIGHT_COUNT];
+                        for (slot, &w) in dst_bucket.iter_mut().zip(lin.iter()) {
+                            slot.linear[sub] = w;
+                        }
+                    }
+                }
+                LinearWeightSource::Slab(src_slab) => {
+                    let src_bucket = &src_slab[bucket_base..bucket_base + NN_WEIGHT_COUNT];
+                    for (slot, src) in dst_bucket.iter_mut().zip(src_bucket.iter()) {
+                        slot.linear = src.linear;
+                    }
+                }
+            }
+        }
+        self.storage = EmbeddingStorage::Fused(Arc::new(slab));
+    }
+
+    /// 融合スラブから 60 フェーズ分の線形重みテーブル（`PHASE_COUNT * NN_WEIGHT_COUNT`）を復元します。
+    pub(super) fn extract_linear_weights(&self) -> Option<super::HugeSlice<i16>> {
+        let slab = self.fused_slab()?;
+        let mut flat = super::HugeSlice::new_filled(PHASE_COUNT * NN_WEIGHT_COUNT, 0i16);
+        let dst = flat.as_mut_slice();
+        for bucket in 0..M3_EMB_BUCKETS {
+            let src_bucket = &slab[bucket * NN_WEIGHT_COUNT..(bucket + 1) * NN_WEIGHT_COUNT];
+            for sub in 0..10 {
+                let phase = bucket * 10 + sub;
+                let dst_phase = &mut dst[phase * NN_WEIGHT_COUNT..(phase + 1) * NN_WEIGHT_COUNT];
+                for (d, s) in dst_phase.iter_mut().zip(src_bucket.iter()) {
+                    *d = s.linear[sub];
+                }
+            }
+        }
+        Some(flat)
+    }
+
     /// Standalone M3 evaluation without linear table summation (used when `has_linear == false`).
     #[inline]
     pub(super) fn evaluate_m3(&self, phase: usize, current: &[u16], globals: [u8; 3]) -> i32 {
@@ -352,17 +529,37 @@ impl OrientedNetwork {
         let g1 = GLOBAL_Q[usize::from(globals[1].min(127))];
         let g2 = GLOBAL_Q[usize::from(globals[2].min(127))];
         let bucket = self.architecture.emb_bucket(phase);
-        let stride = NN_WEIGHT_COUNT * 2;
-        let emb8 = &self.embeddings_i8[bucket * stride..][..stride];
-        let mut base = [0i32; M3_BLOCK];
-        for (j, dst) in base.iter_mut().enumerate() {
-            let gsum = g0 * i32::from(head.w1_glob[j])
-                + g1 * i32::from(head.w1_glob[M3_BLOCK + j])
-                + g2 * i32::from(head.w1_glob[2 * M3_BLOCK + j]);
-            *dst = head.b1[j] + ((gsum + Q_HALF) >> ORIENTED_Q_SHIFT);
-        }
         let mut src_u8 = [0u8; 16 * 7];
-        direct_l1_u8_32_pw(emb8, current, &base, &mut src_u8);
+        match &self.storage {
+            EmbeddingStorage::Standalone(emb) => {
+                let stride = NN_WEIGHT_COUNT * 2;
+                let emb8 = &emb[bucket * stride..][..stride];
+                let mut base = [0i32; M3_BLOCK];
+                for (j, dst) in base.iter_mut().enumerate() {
+                    let gsum = g0 * i32::from(head.w1_glob[j])
+                        + g1 * i32::from(head.w1_glob[M3_BLOCK + j])
+                        + g2 * i32::from(head.w1_glob[2 * M3_BLOCK + j]);
+                    *dst = head.b1[j] + ((gsum + Q_HALF) >> ORIENTED_Q_SHIFT);
+                }
+                direct_l1_u8_32_pw(emb8, current, &base, &mut src_u8);
+            }
+            EmbeddingStorage::Fused(slab) => {
+                let bucket_slab = &slab[bucket * NN_WEIGHT_COUNT..][..NN_WEIGHT_COUNT];
+                let _ = direct_l1_u8_32_pw_fused_slab(
+                    bucket_slab,
+                    0,
+                    current,
+                    &head.b1,
+                    &head.w1_glob,
+                    &head.w1_glob_01,
+                    &head.w1_glob_20,
+                    g0,
+                    g1,
+                    g2,
+                    &mut src_u8,
+                );
+            }
+        }
         layer2_and_out_16_u8(
             &src_u8,
             &head.w2_i8,
@@ -379,14 +576,29 @@ impl OrientedNetwork {
         out.write_all(b"OPN3")?;
         out.write_all(&[self.architecture as u8])?;
         let mut buf = Vec::with_capacity(65536);
-        for chunk in self.embeddings_i8.as_slice().chunks(4096) {
-            buf.clear();
-            for row in chunk {
-                for &v in row {
-                    buf.push(v as u8);
+        match &self.storage {
+            EmbeddingStorage::Standalone(emb) => {
+                for chunk in emb.as_slice().chunks(4096) {
+                    buf.clear();
+                    for row in chunk {
+                        for &v in row {
+                            buf.push(v as u8);
+                        }
+                    }
+                    out.write_all(&buf)?;
                 }
             }
-            out.write_all(&buf)?;
+            EmbeddingStorage::Fused(slab) => {
+                for chunk in slab.as_slice().chunks(2048) {
+                    buf.clear();
+                    for s in chunk {
+                        for &v in s.emb_lo.iter().chain(s.emb_hi.iter()) {
+                            buf.push(v as u8);
+                        }
+                    }
+                    out.write_all(&buf)?;
+                }
+            }
         }
         buf.clear();
         for &x in self.heads.iter().flatten() {
@@ -455,15 +667,209 @@ impl OrientedNetwork {
             architecture,
             heads,
             packed,
-            embeddings_i8: Arc::new(emb8),
+            storage: EmbeddingStorage::Standalone(Arc::new(emb8)),
         };
         network.validate().map_err(io::Error::other)?;
         Ok(network)
     }
 }
 
-/// Computes `acc + dpbusd(u8_vec, i8_vec)` using AVX2 emulation (`vpmaddubsw` + `vpmaddwd` + `vpaddd`).
+/// M3 の 32 バイト埋め込みと同一バケット内 10 フェーズ分の線形重み（20 バイト）を
+/// 1 キャッシュライン（64 バイト）へ統合したスラブ要素です。
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub(super) struct FusedM3State {
+    pub(super) emb_lo: [i8; 16],
+    pub(super) emb_hi: [i8; 16],
+    pub(super) linear: [i16; 10],
+    _pad: [u8; 12],
+}
+
+const _: () = assert!(std::mem::size_of::<FusedM3State>() == 64);
+
+impl FusedM3State {
+    const ZERO: Self = Self {
+        emb_lo: [0; 16],
+        emb_hi: [0; 16],
+        linear: [0; 10],
+        _pad: [0; 12],
+    };
+}
+
 #[cfg(target_feature = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn direct_l1_u8_32_pw_fused_slab(
+    slab: &[FusedM3State],
+    sub_phase: usize,
+    current: &[u16],
+    b1: &[i32; M3_BLOCK],
+    _w1_glob: &[i16; 3 * M3_BLOCK],
+    w1_glob_01: &[i16; 2 * M3_BLOCK],
+    w1_glob_20: &[i16; 2 * M3_BLOCK],
+    g0: i32,
+    g1: i32,
+    g2: i32,
+    src_u8: &mut [u8; 16 * 7],
+) -> i32 {
+    use std::arch::x86_64::*;
+    assert!(slab.len() >= NN_WEIGHT_COUNT && sub_phase < 10 && current.len() >= NN_FEATURE_COUNT);
+    // SAFETY: AVX2 有効、全 `NN_OFFSETS[p] + current[p * 4 + r] < NN_WEIGHT_COUNT`、`sub_phase < 10` です。
+    unsafe {
+        let ptr = slab.as_ptr();
+        let cur = current.as_ptr();
+        let (mut a0_lo, mut a0_hi) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        let (mut a1_lo, mut a1_hi) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        let (mut a2_lo, mut a2_hi) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        let (mut a3_lo, mut a3_hi) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        let mut lin_sum = 0i32;
+        for (p, &off) in NN_OFFSETS.iter().enumerate() {
+            let s0 = ptr.add(off + usize::from(*cur.add(p * 4)));
+            let s1 = ptr.add(off + usize::from(*cur.add(p * 4 + 1)));
+            let s2 = ptr.add(off + usize::from(*cur.add(p * 4 + 2)));
+            let s3 = ptr.add(off + usize::from(*cur.add(p * 4 + 3)));
+            lin_sum += i32::from(*(*s0).linear.get_unchecked(sub_phase))
+                + i32::from(*(*s1).linear.get_unchecked(sub_phase))
+                + i32::from(*(*s2).linear.get_unchecked(sub_phase))
+                + i32::from(*(*s3).linear.get_unchecked(sub_phase));
+            a0_lo = _mm256_add_epi16(
+                a0_lo,
+                _mm256_cvtepi8_epi16(_mm_load_si128((*s0).emb_lo.as_ptr().cast())),
+            );
+            a0_hi = _mm256_add_epi16(
+                a0_hi,
+                _mm256_cvtepi8_epi16(_mm_load_si128((*s0).emb_hi.as_ptr().cast())),
+            );
+            a1_lo = _mm256_add_epi16(
+                a1_lo,
+                _mm256_cvtepi8_epi16(_mm_load_si128((*s1).emb_lo.as_ptr().cast())),
+            );
+            a1_hi = _mm256_add_epi16(
+                a1_hi,
+                _mm256_cvtepi8_epi16(_mm_load_si128((*s1).emb_hi.as_ptr().cast())),
+            );
+            a2_lo = _mm256_add_epi16(
+                a2_lo,
+                _mm256_cvtepi8_epi16(_mm_load_si128((*s2).emb_lo.as_ptr().cast())),
+            );
+            a2_hi = _mm256_add_epi16(
+                a2_hi,
+                _mm256_cvtepi8_epi16(_mm_load_si128((*s2).emb_hi.as_ptr().cast())),
+            );
+            a3_lo = _mm256_add_epi16(
+                a3_lo,
+                _mm256_cvtepi8_epi16(_mm_load_si128((*s3).emb_lo.as_ptr().cast())),
+            );
+            a3_hi = _mm256_add_epi16(
+                a3_hi,
+                _mm256_cvtepi8_epi16(_mm_load_si128((*s3).emb_hi.as_ptr().cast())),
+            );
+        }
+        let g01 = _mm256_set1_epi32((g1 << 16) | (g0 & 0xFFFF));
+        let g20 = _mm256_set1_epi32(g2 & 0xFFFF);
+        let q_half = _mm256_set1_epi32(Q_HALF);
+        let wp01 = w1_glob_01.as_ptr();
+        let wp20 = w1_glob_20.as_ptr();
+        let bp = b1.as_ptr();
+        let calc_base = |off: usize| -> __m256i {
+            let w01 = _mm256_loadu_si256(wp01.add(off * 2).cast());
+            let w20 = _mm256_loadu_si256(wp20.add(off * 2).cast());
+            let gs = _mm256_add_epi32(_mm256_madd_epi16(g01, w01), _mm256_madd_epi16(g20, w20));
+            let shifted = _mm256_srai_epi32(_mm256_add_epi32(gs, q_half), ORIENTED_Q_SHIFT);
+            _mm256_add_epi32(_mm256_loadu_si256(bp.add(off).cast()), shifted)
+        };
+        let b0 = calc_base(0);
+        let b1v = calc_base(8);
+        let b2 = calc_base(16);
+        let b3 = calc_base(24);
+        let zero = _mm256_setzero_si256();
+        let q_scale_16 = _mm256_set1_epi16(ORIENTED_Q_SCALE as i16);
+        let four = _mm256_set1_epi16(4);
+        let max127 = _mm256_set1_epi16(127);
+        let dst = src_u8.as_mut_ptr();
+        let crelu = |a_raw: __m256i, bl: __m256i, bh: __m256i| -> __m256i {
+            let a = _mm256_slli_epi16(a_raw, 3);
+            let pl = _mm256_add_epi32(bl, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(a)));
+            let ph = _mm256_add_epi32(bh, _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(a)));
+            let p = _mm256_permute4x64_epi64(_mm256_packs_epi32(pl, ph), 0b11_01_10_00);
+            _mm256_min_epi16(_mm256_max_epi16(p, zero), q_scale_16)
+        };
+        for (r, (lo, hi)) in [
+            (a0_lo, a0_hi),
+            (a1_lo, a1_hi),
+            (a2_lo, a2_hi),
+            (a3_lo, a3_hi),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c_lo = crelu(lo, b0, b1v);
+            let c_hi = crelu(hi, b2, b3);
+            let prod = _mm256_mulhrs_epi16(_mm256_slli_epi16(c_lo, 3), _mm256_slli_epi16(c_hi, 2));
+            let q = _mm256_min_epi16(_mm256_srli_epi16(_mm256_add_epi16(prod, four), 3), max127);
+            let pk = _mm256_permute4x64_epi64(_mm256_packus_epi16(q, q), 0b11_01_10_00);
+            let v128 = _mm256_castsi256_si128(pk);
+            _mm_storeu_si128(dst.add(r * 16).cast(), v128);
+            if r < 3 {
+                _mm_storeu_si128(dst.add((r + 4) * 16).cast(), v128);
+            }
+        }
+        lin_sum
+    }
+}
+
+#[cfg(not(target_feature = "avx2"))]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn direct_l1_u8_32_pw_fused_slab(
+    slab: &[FusedM3State],
+    sub_phase: usize,
+    current: &[u16],
+    b1: &[i32; M3_BLOCK],
+    w1_glob: &[i16; 3 * M3_BLOCK],
+    _w1_glob_01: &[i16; 2 * M3_BLOCK],
+    _w1_glob_20: &[i16; 2 * M3_BLOCK],
+    g0: i32,
+    g1: i32,
+    g2: i32,
+    src_u8: &mut [u8; 16 * 7],
+) -> i32 {
+    let mut lin_sum = 0i32;
+    let mut acc = [[0i16; M3_BLOCK]; 4];
+    for (p, &off) in NN_OFFSETS.iter().enumerate() {
+        for r in 0..4 {
+            let s = &slab[off + usize::from(current[p * 4 + r])];
+            lin_sum += i32::from(s.linear[sub_phase]);
+            for k in 0..16 {
+                acc[r][k] = acc[r][k].wrapping_add(i16::from(s.emb_lo[k]));
+                acc[r][16 + k] = acc[r][16 + k].wrapping_add(i16::from(s.emb_hi[k]));
+            }
+        }
+    }
+    let mut base = [0i32; M3_BLOCK];
+    for (j, dst) in base.iter_mut().enumerate() {
+        let gsum = g0 * i32::from(w1_glob[j])
+            + g1 * i32::from(w1_glob[32 + j])
+            + g2 * i32::from(w1_glob[64 + j]);
+        *dst = b1[j] + ((gsum + Q_HALF) >> ORIENTED_Q_SHIFT);
+    }
+    for r in 0..4 {
+        for j in 0..16 {
+            let c0 = (base[j] + (i32::from(acc[r][j]) << 3)).clamp(0, ORIENTED_Q_SCALE);
+            let c1 = (base[16 + j] + (i32::from(acc[r][16 + j]) << 3)).clamp(0, ORIENTED_Q_SCALE);
+            let prod = (c0 * c1 + Q_HALF) >> ORIENTED_Q_SHIFT;
+            let v = ((prod + 4) >> 3).clamp(0, 127) as u8;
+            src_u8[r * 16 + j] = v;
+            if r < 3 {
+                src_u8[(r + 4) * 16 + j] = v;
+            }
+        }
+    }
+    lin_sum
+}
+
+/// Computes `acc + dpbusd(u8_vec, i8_vec)` using AVX2 emulation (`vpmaddubsw` + `vpmaddwd` + `vpaddd`).
+#[cfg(all(target_feature = "avx2", not(target_feature = "avxvnni")))]
 #[inline(always)]
 unsafe fn dpbusd_acc_u8_i8_avx2(
     acc: std::arch::x86_64::__m256i,
@@ -490,7 +896,7 @@ unsafe fn dpbusd_acc_u8_i8_vnni(
     std::arch::x86_64::_mm256_dpbusd_avx_epi32(acc, u, i)
 }
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_feature = "avx2", not(target_feature = "avxvnni")))]
 #[inline(always)]
 fn has_avxvnni() -> bool {
     static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -779,7 +1185,7 @@ fn direct_l1_u8_32_pw_fused_linear(
 /// Computes Layer 2 (`64 -> 16` per direction) directly from pre-quantized `src_u8` (`0..=127`)
 /// using hardware AVX-VNNI `vpdpbusd` when detected at runtime, or AVX2 fallback + SCReLU + Output layer.
 #[cfg(target_feature = "avx2")]
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn layer2_and_out_16_u8(
     src_u8: &[u8; 16 * 7],
@@ -790,23 +1196,73 @@ fn layer2_and_out_16_u8(
     _output_i16: &[i16; M3_SECOND],
     bias: i32,
 ) -> i32 {
-    if has_avxvnni() {
-        // SAFETY: `has_avxvnni()` confirmed AVX-VNNI support on this CPU.
+    #[cfg(target_feature = "avxvnni")]
+    {
+        // SAFETY: AVX-VNNI is enabled at compile time.
         unsafe {
-            layer2_and_out_16_u8_vnni(src_u8, w2_i8, w2_scale, b2_base, output_i16_pack16, bias)
+            layer2_and_out_16_u8_vnni_inline(
+                src_u8,
+                w2_i8,
+                w2_scale,
+                b2_base,
+                output_i16_pack16,
+                bias,
+            )
         }
-    } else {
-        // SAFETY: AVX2 is enabled at compile time.
-        unsafe {
-            layer2_and_out_16_u8_avx2(src_u8, w2_i8, w2_scale, b2_base, output_i16_pack16, bias)
+    }
+    #[cfg(not(target_feature = "avxvnni"))]
+    {
+        if has_avxvnni() {
+            // SAFETY: `has_avxvnni()` confirmed AVX-VNNI support on this CPU.
+            unsafe {
+                layer2_and_out_16_u8_vnni(src_u8, w2_i8, w2_scale, b2_base, output_i16_pack16, bias)
+            }
+        } else {
+            // SAFETY: AVX2 is enabled at compile time.
+            unsafe {
+                layer2_and_out_16_u8_avx2(src_u8, w2_i8, w2_scale, b2_base, output_i16_pack16, bias)
+            }
         }
+    }
+}
+
+#[cfg(all(target_feature = "avx2", target_feature = "avxvnni"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn layer2_and_out_16_u8_vnni_inline(
+    src_u8: &[u8; 16 * 7],
+    w2_i8: &[i8; M3_SOURCE_BLOCK * M3_DIRECTIONS * M3_SECOND],
+    w2_scale: i32,
+    b2_base: &[i32; M3_SECOND],
+    output_i16_pack16: &[i16; M3_SECOND],
+    bias: i32,
+) -> i32 {
+    unsafe {
+        layer2_and_out_16_u8_vnni_body(src_u8, w2_i8, w2_scale, b2_base, output_i16_pack16, bias)
+    }
+}
+
+#[cfg(all(target_feature = "avx2", not(target_feature = "avxvnni")))]
+#[target_feature(enable = "avx2,avxvnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn layer2_and_out_16_u8_vnni(
+    src_u8: &[u8; 16 * 7],
+    w2_i8: &[i8; M3_SOURCE_BLOCK * M3_DIRECTIONS * M3_SECOND],
+    w2_scale: i32,
+    b2_base: &[i32; M3_SECOND],
+    output_i16_pack16: &[i16; M3_SECOND],
+    bias: i32,
+) -> i32 {
+    unsafe {
+        layer2_and_out_16_u8_vnni_body(src_u8, w2_i8, w2_scale, b2_base, output_i16_pack16, bias)
     }
 }
 
 #[cfg(target_feature = "avx2")]
 #[target_feature(enable = "avx2,avxvnni")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn layer2_and_out_16_u8_vnni(
+unsafe fn layer2_and_out_16_u8_vnni_body(
     src_u8: &[u8; 16 * 7],
     w2_i8: &[i8; M3_SOURCE_BLOCK * M3_DIRECTIONS * M3_SECOND],
     w2_scale: i32,
@@ -860,7 +1316,7 @@ unsafe fn layer2_and_out_16_u8_vnni(
     }
 }
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_feature = "avx2", not(target_feature = "avxvnni")))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn layer2_and_out_16_u8_avx2(
@@ -1030,23 +1486,24 @@ mod tests {
     use super::*;
     use crate::{
         Board,
-        evaluation::{EvalState, pen::global_inputs_with_moves, phase_of},
+        evaluation::{EvalState, PatternModel, pen::global_inputs_with_moves, phase_of},
     };
     use std::io::Cursor;
 
-    fn sample_network() -> OrientedNetwork {
+    fn sample_network_with_seed(seed: usize) -> OrientedNetwork {
         let a = OrientedArchitecture::Direct128PwB6W2_16;
         let l = a.layout();
         let mut emb8 = super::super::HugeSlice::new_filled(M3_EMB_I8_ROWS, [0i8; 16]);
         for (i, row) in emb8.as_mut_slice().iter_mut().enumerate() {
             for (k, v) in row.iter_mut().enumerate() {
-                *v = (((i.wrapping_mul(31) ^ k.wrapping_mul(17)) % 127) as i8).wrapping_sub(63);
+                *v = ((((i + seed).wrapping_mul(31) ^ k.wrapping_mul(17)) % 127) as i8)
+                    .wrapping_sub(63);
             }
         }
         let heads: Vec<Vec<i16>> = (0..PHASE_COUNT)
             .map(|p| {
                 (0..l.len)
-                    .map(|i| (((i * 37 + p * 19) % 513) as i16) - 256)
+                    .map(|i| (((i * 37 + p * 19 + seed * 13) % 513) as i16) - 256)
                     .collect()
             })
             .collect();
@@ -1055,7 +1512,18 @@ mod tests {
             architecture: a,
             heads,
             packed,
-            embeddings_i8: Arc::new(emb8),
+            storage: EmbeddingStorage::Standalone(Arc::new(emb8)),
+        }
+    }
+
+    fn sample_network() -> OrientedNetwork {
+        sample_network_with_seed(0)
+    }
+
+    fn standalone_emb(net: &OrientedNetwork) -> &[[i8; 16]] {
+        match &net.storage {
+            EmbeddingStorage::Standalone(emb) => emb.as_slice(),
+            EmbeddingStorage::Fused(_) => panic!("expected standalone storage"),
         }
     }
 
@@ -1065,6 +1533,13 @@ mod tests {
         let linear: Vec<i16> = (0..NN_WEIGHT_COUNT)
             .map(|i| ((i * 29) % 257) as i16 - 128)
             .collect();
+        let mut flat_all = vec![0i16; PHASE_COUNT * NN_WEIGHT_COUNT];
+        for p in 0..PHASE_COUNT {
+            flat_all[p * NN_WEIGHT_COUNT..(p + 1) * NN_WEIGHT_COUNT].copy_from_slice(&linear);
+        }
+        let mut fused_net = net.clone();
+        fused_net.fuse_with_linear(LinearWeightSource::Flat(&flat_all));
+        let fused_slab = fused_net.fused_slab().unwrap();
         let mut board = Board::new();
         for step in 0..24 {
             let state = EvalState::from_board(board);
@@ -1073,7 +1548,15 @@ mod tests {
             let opp_m = board.get_opponent_moves().count_ones();
             let globals = global_inputs_with_moves(&board, my_m, opp_m);
             let fast_fused = net.evaluate_m3_fused_linear(phase, &linear, &state.current, globals);
+            let fast_slab =
+                fused_net.evaluate_m3_fused_slab(phase, fused_slab, &state.current, globals);
+            assert_eq!(fast_slab, fast_fused, "step {step} fused slab mismatch");
             let fast_only = net.evaluate_m3(phase, &state.current, globals);
+            let fused_only = fused_net.evaluate_m3(phase, &state.current, globals);
+            assert_eq!(
+                fused_only, fast_only,
+                "step {step} fused standalone mismatch"
+            );
 
             // Scalar reference
             let head = &net.packed[phase];
@@ -1082,7 +1565,7 @@ mod tests {
             let g2 = GLOBAL_Q[usize::from(globals[2].min(127))];
             let bucket = net.architecture.emb_bucket(phase);
             let stride = NN_WEIGHT_COUNT * 2;
-            let emb8 = &net.embeddings_i8[bucket * stride..][..stride];
+            let emb8 = &standalone_emb(&net)[bucket * stride..][..stride];
             let mut lin_sum = 0i32;
             for (p, &off) in NN_OFFSETS.iter().enumerate() {
                 for r in 0..4 {
@@ -1127,10 +1610,7 @@ mod tests {
         net.write(&mut opn3_bytes).unwrap();
         assert_eq!(&opn3_bytes[..4], b"OPN3");
         let loaded_opn3 = OrientedNetwork::read(Cursor::new(&opn3_bytes)).unwrap();
-        assert_eq!(
-            net.embeddings_i8.as_slice(),
-            loaded_opn3.embeddings_i8.as_slice()
-        );
+        assert_eq!(standalone_emb(&net), standalone_emb(&loaded_opn3));
         assert_eq!(net.heads, loaded_opn3.heads);
 
         // Synthesize equivalent OPN2 (i16 = i8 * 8) and verify streaming OPN2 -> i8 load matches bit-for-bit.
@@ -1138,7 +1618,7 @@ mod tests {
             Vec::with_capacity(5 + M3_EMB_I8_ROWS * 32 + PHASE_COUNT * M3_HEAD_LEN * 2);
         opn2_bytes.extend_from_slice(b"OPN2");
         opn2_bytes.push(OrientedArchitecture::Direct128PwB6W2_16 as u8);
-        for row in net.embeddings_i8.as_slice() {
+        for row in standalone_emb(&net) {
             for &v in row {
                 let w = i16::from(v) * 8;
                 opn2_bytes.extend_from_slice(&w.to_le_bytes());
@@ -1148,10 +1628,70 @@ mod tests {
             opn2_bytes.extend_from_slice(&x.to_le_bytes());
         }
         let loaded_opn2 = OrientedNetwork::read(Cursor::new(&opn2_bytes)).unwrap();
-        assert_eq!(
-            net.embeddings_i8.as_slice(),
-            loaded_opn2.embeddings_i8.as_slice()
-        );
+        assert_eq!(standalone_emb(&net), standalone_emb(&loaded_opn2));
         assert_eq!(net.heads, loaded_opn2.heads);
+    }
+
+    #[test]
+    fn fused_oriented_network_is_valid_replaceable_and_reusable() {
+        let base_linear = PatternModel::nonzero_for_tests();
+        let net1 = sample_network_with_seed(1);
+        let net2 = sample_network_with_seed(2);
+
+        let model1 = base_linear.clone().with_oriented(net1.clone()).unwrap();
+        // Fused OrientedNetwork remains valid and serializable via model.oriented().
+        let fused_net1 = model1.oriented().unwrap().clone();
+        assert!(fused_net1.validate().is_ok());
+
+        // Replacing the oriented network a second time preserves all linear weights.
+        let replaced = model1.clone().with_oriented(net2.clone()).unwrap();
+        let direct2 = base_linear.clone().with_oriented(net2).unwrap();
+
+        // Reattaching a cloned fused network onto a zero-linear model evaluates pure M3 only.
+        let zero_from_fused = PatternModel::zero()
+            .with_oriented(fused_net1.clone())
+            .unwrap();
+        let zero_from_standalone = PatternModel::zero().with_oriented(net1).unwrap();
+
+        let mut board = Board::new();
+        for _ in 0..16 {
+            let state = EvalState::from_board(board);
+            assert_eq!(
+                replaced.evaluate_raw_indices_and_moves(&board, &state.current, true),
+                direct2.evaluate_raw_indices_and_moves(&board, &state.current, true)
+            );
+            assert_eq!(
+                replaced.evaluate_raw_indices_and_moves(&board, &state.current, false),
+                base_linear.evaluate_raw_indices_and_moves(&board, &state.current, false)
+            );
+            assert_eq!(
+                zero_from_fused.evaluate_raw_indices_and_moves(&board, &state.current, true),
+                zero_from_standalone.evaluate_raw_indices_and_moves(&board, &state.current, true)
+            );
+            let moves = board.get_moves();
+            if moves == 0 {
+                break;
+            }
+            let sq = moves.trailing_zeros() as u8;
+            board = board
+                .play(crate::Action::Place(crate::Square::new(sq).unwrap()))
+                .unwrap();
+        }
+
+        // DPR2 serialization from a replaced fused model matches direct serialization byte-for-byte,
+        // and zero-linear model with a cloned fused network writes zero linear weights.
+        let mut bytes_replaced = Vec::new();
+        let mut bytes_direct2 = Vec::new();
+        replaced.write_to(&mut bytes_replaced).unwrap();
+        direct2.write_to(&mut bytes_direct2).unwrap();
+        assert_eq!(bytes_replaced, bytes_direct2);
+
+        let mut bytes_zero_fused = Vec::new();
+        let mut bytes_zero_standalone = Vec::new();
+        zero_from_fused.write_to(&mut bytes_zero_fused).unwrap();
+        zero_from_standalone
+            .write_to(&mut bytes_zero_standalone)
+            .unwrap();
+        assert_eq!(bytes_zero_fused, bytes_zero_standalone);
     }
 }

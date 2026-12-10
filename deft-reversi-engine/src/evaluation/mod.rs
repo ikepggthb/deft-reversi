@@ -336,6 +336,17 @@ impl PatternModel {
         self.phase_meta[phase].bias
     }
 
+    #[inline(always)]
+    fn fused_slab(&self) -> Option<&[oriented::FusedM3State]> {
+        if self.has_linear && self.flat_weights.is_empty() {
+            self.oriented
+                .as_deref()
+                .and_then(oriented::OrientedNetwork::fused_slab)
+        } else {
+            None
+        }
+    }
+
     /// 60 フェーズ分の [`PatternPhase`] から [`PatternModel`] を構築します。
     pub fn new(phases: Vec<PatternPhase>) -> Result<Self, &'static str> {
         if phases.len() != PHASE_COUNT {
@@ -367,6 +378,14 @@ impl PatternModel {
     pub fn with_pen(mut self, pen: Vec<PenPhase>) -> Result<Self, &'static str> {
         if pen.len() != PHASE_COUNT {
             return Err("PEN requires 60 phases");
+        }
+        if self.has_linear && self.flat_weights.is_empty() {
+            let restored = self
+                .oriented
+                .as_deref()
+                .and_then(oriented::OrientedNetwork::extract_linear_weights)
+                .ok_or("missing linear weights for PEN")?;
+            self.flat_weights = Arc::new(restored);
         }
         let mut tables = HugeSlice::new_filled(
             PHASE_COUNT * TOTAL_PATTERN_WEIGHTS,
@@ -400,9 +419,25 @@ impl PatternModel {
     ) -> Result<Self, &'static str> {
         network.validate()?;
         network.ensure_packed();
-        self.oriented = Some(Arc::new(network));
+        self.install_oriented(network);
         self.pen = None;
         Ok(self)
+    }
+    /// 線形重みありモデルでは 64B 融合スラブを構築し、元の重複テーブル（`flat_weights`・単独 `embeddings_i8`）を
+    /// 即座に解放して常駐メモリ増大を防ぎます。既存の融合済みモデルへ別のネットワークを差し替える場合も
+    /// 元の線形重みを引き継ぎます。
+    fn install_oriented(&mut self, mut network: oriented::OrientedNetwork) {
+        if self.has_linear {
+            if !self.flat_weights.is_empty() {
+                network.fuse_with_linear(oriented::LinearWeightSource::Flat(
+                    self.flat_weights.as_slice(),
+                ));
+                self.flat_weights = Arc::new(HugeSlice::empty());
+            } else if let Some(prev_slab) = self.fused_slab() {
+                network.fuse_with_linear(oriented::LinearWeightSource::Slab(prev_slab));
+            }
+        }
+        self.oriented = Some(Arc::new(network));
     }
     /// 補助ニューラルネットを保持しているかを返します。
     pub fn has_pen(&self) -> bool {
@@ -466,22 +501,39 @@ impl PatternModel {
         indices: &[u16; LANES],
         use_pen: bool,
     ) -> (i32, u64) {
-        let (raw, moves) = self.evaluate_raw_indices(board, indices, use_pen);
-        (raw.clamp(-64 * 128, 64 * 128), moves)
+        let moves = board.get_moves();
+        let raw = self.evaluate_raw_indices_with_moves(board, indices, moves, use_pen);
+        (raw, moves)
     }
+    /// 計算済みの合法手マスク `moves` を再利用して丸める前の評価値（1/128 石単位）を返します。
     #[inline(always)]
-    fn evaluate_raw(&self, board: &Board, state: &EvalState, use_pen: bool) -> (i32, u64) {
-        self.evaluate_raw_indices(board, &state.current, use_pen)
-    }
-    #[inline(always)]
-    fn evaluate_raw_indices(
+    pub(crate) fn evaluate_raw_indices_with_moves(
         &self,
         board: &Board,
         indices: &[u16; LANES],
+        moves: u64,
         use_pen: bool,
-    ) -> (i32, u64) {
-        let phase = phase_of(board);
+    ) -> i32 {
+        self.evaluate_raw_indices_inner(board, indices, moves, use_pen)
+            .clamp(-64 * 128, 64 * 128)
+    }
+    #[inline(always)]
+    fn evaluate_raw(&self, board: &Board, state: &EvalState, use_pen: bool) -> (i32, u64) {
         let moves = board.get_moves();
+        (
+            self.evaluate_raw_indices_inner(board, &state.current, moves, use_pen),
+            moves,
+        )
+    }
+    #[inline(always)]
+    fn evaluate_raw_indices_inner(
+        &self,
+        board: &Board,
+        indices: &[u16; LANES],
+        moves: u64,
+        use_pen: bool,
+    ) -> i32 {
+        let phase = phase_of(board);
         let opponent_moves = board.get_opponent_moves();
         let my_m = moves.count_ones();
         let opp_m = opponent_moves.count_ones();
@@ -499,13 +551,18 @@ impl PatternModel {
             && let Some(network) = &self.oriented
         {
             let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
-            raw += network.evaluate_m3_fused_linear(
-                phase,
-                self.phase_weights(phase),
-                &indices[..FEATURE_COUNT],
-                globals,
-            );
-            return (raw, moves);
+            if let Some(slab) = self.fused_slab() {
+                raw +=
+                    network.evaluate_m3_fused_slab(phase, slab, &indices[..FEATURE_COUNT], globals);
+            } else {
+                raw += network.evaluate_m3_fused_linear(
+                    phase,
+                    self.phase_weights(phase),
+                    &indices[..FEATURE_COUNT],
+                    globals,
+                );
+            }
+            return raw;
         }
         if use_pen && let Some(pen) = &self.pen {
             let start = phase * TOTAL_PATTERN_WEIGHTS;
@@ -513,22 +570,26 @@ impl PatternModel {
             let (linear, pen_out) =
                 pen.phases[phase].evaluate_fused(table, board, indices, my_m, opp_m);
             raw += linear + pen_out;
-            return (raw, moves);
+            return raw;
         }
         if self.has_linear {
-            let weights = self.phase_weights(phase);
-            for (p, &offset) in PATTERN_OFFSETS.iter().enumerate() {
-                let base = p * 4;
-                // SAFETY: `indices[p * 4 + r] < PATTERN_TABLE_SIZES[p]` かつ `weights.len() == TOTAL_PATTERN_WEIGHTS` です。
-                unsafe {
-                    let i0 = offset + usize::from(*indices.get_unchecked(base));
-                    let i1 = offset + usize::from(*indices.get_unchecked(base + 1));
-                    let i2 = offset + usize::from(*indices.get_unchecked(base + 2));
-                    let i3 = offset + usize::from(*indices.get_unchecked(base + 3));
-                    raw += i32::from(*weights.get_unchecked(i0))
-                        + i32::from(*weights.get_unchecked(i1))
-                        + i32::from(*weights.get_unchecked(i2))
-                        + i32::from(*weights.get_unchecked(i3));
+            if let (Some(slab), Some(network)) = (self.fused_slab(), &self.oriented) {
+                raw += network.sum_linear_from_slab(phase, slab, &indices[..FEATURE_COUNT]);
+            } else {
+                let weights = self.phase_weights(phase);
+                for (p, &offset) in PATTERN_OFFSETS.iter().enumerate() {
+                    let base = p * 4;
+                    // SAFETY: `indices[p * 4 + r] < PATTERN_TABLE_SIZES[p]` かつ `weights.len() == TOTAL_PATTERN_WEIGHTS` です。
+                    unsafe {
+                        let i0 = offset + usize::from(*indices.get_unchecked(base));
+                        let i1 = offset + usize::from(*indices.get_unchecked(base + 1));
+                        let i2 = offset + usize::from(*indices.get_unchecked(base + 2));
+                        let i3 = offset + usize::from(*indices.get_unchecked(base + 3));
+                        raw += i32::from(*weights.get_unchecked(i0))
+                            + i32::from(*weights.get_unchecked(i1))
+                            + i32::from(*weights.get_unchecked(i2))
+                            + i32::from(*weights.get_unchecked(i3));
+                    }
                 }
             }
         }
@@ -536,7 +597,7 @@ impl PatternModel {
             let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
             raw += network.evaluate_m3(phase, &indices[..FEATURE_COUNT], globals);
         }
-        (raw, moves)
+        raw
     }
     /// この評価重みが対応する DPR2 バージョンを返します。
     /// 方向共有ネットワーク（`OPN1`）を持つ場合は 5、石数入力を読むネットワーク（`PEN2`）を持つ場合は 4、それ以外のネットワーク（`PEN1`）を持つ場合は 3、
@@ -592,12 +653,19 @@ impl PatternModel {
         for p in 0..PHASE_COUNT {
             bytes.clear();
             let meta = &self.phase_meta[p];
-            for &value in self
-                .phase_weights(p)
-                .iter()
-                .chain(meta.mobility.iter())
-                .chain(std::iter::once(&meta.bias))
-            {
+            if let Some(slab) = self.fused_slab() {
+                let bucket = p / 10;
+                let sub = p - bucket * 10;
+                let bucket_slab = &slab[bucket * NN_WEIGHT_COUNT..][..NN_WEIGHT_COUNT];
+                for s in bucket_slab {
+                    bytes.extend_from_slice(&s.linear[sub].to_le_bytes());
+                }
+            } else {
+                for &value in self.phase_weights(p) {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            for &value in meta.mobility.iter().chain(std::iter::once(&meta.bias)) {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
             out.write_all(&bytes)?;
@@ -627,7 +695,8 @@ impl PatternModel {
     /// タグに続く 60 フェーズ分のネットワークを読み込みます（DPR2 バージョン 3 では `PEN1`、4 では `PEN2`、5 では共有表と `OPN1`）。
     pub(crate) fn read_pen(mut self, mut input: impl Read, version: u32) -> io::Result<Self> {
         if version == 5 {
-            self.oriented = Some(Arc::new(oriented::OrientedNetwork::read(&mut input)?));
+            let network = oriented::OrientedNetwork::read(&mut input)?;
+            self.install_oriented(network);
             return Ok(self);
         }
         let (expected, inputs) = if version == 4 {

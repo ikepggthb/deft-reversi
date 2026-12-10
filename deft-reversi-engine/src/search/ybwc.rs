@@ -31,6 +31,7 @@ impl Context {
             depth,
             exact,
             probcut: allow_probcut,
+            strict_probcut,
         } = spec;
         let id = parallel::next_split_id();
         let cut = Arc::new(Padded(AtomicBool::new(false)));
@@ -92,6 +93,7 @@ impl Context {
             depth,
             exact,
             allow_probcut,
+            strict_probcut,
             cut,
             helper,
             active: AtomicUsize::new(0),
@@ -118,14 +120,16 @@ impl Context {
         point.closed.store(true, Ordering::SeqCst);
         self.runtime.pool.unregister_split(point.id);
 
-        let join_start = Instant::now();
-        let epoch = self.runtime.cache_epoch;
-        std::mem::take(&mut self.end_cache).put_thread(epoch);
-        point.helper.wait(&self.runtime.pool, || {
-            point.active.load(Ordering::SeqCst) == 0
-        });
-        self.end_cache = EndgameCache::take_thread(epoch);
-        self.stats.join_time += join_start.elapsed();
+        if point.active.load(Ordering::SeqCst) != 0 {
+            let join_start = Instant::now();
+            let epoch = self.runtime.cache_epoch;
+            std::mem::take(&mut self.end_cache).put_thread(epoch);
+            point.helper.wait(&self.runtime.pool, || {
+                point.active.load(Ordering::SeqCst) == 0
+            });
+            self.end_cache = EndgameCache::take_thread(epoch);
+            self.stats.join_time += join_start.elapsed();
+        }
         self.ancestors = old_ancestors;
         self.cuts = old_cuts;
         if self.aborted() {
@@ -160,6 +164,7 @@ impl Context {
                     depth: point.depth,
                     exact: point.exact,
                     probcut: point.allow_probcut,
+                    strict_probcut: point.strict_probcut,
                 },
             ) else {
                 break;
@@ -303,6 +308,7 @@ struct Split {
     depth: u8,
     exact: bool,
     allow_probcut: bool,
+    strict_probcut: bool,
     cut: Arc<Padded<AtomicBool>>,
     helper: Arc<Helper>,
     active: AtomicUsize,
