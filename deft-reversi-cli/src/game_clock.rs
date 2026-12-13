@@ -166,8 +166,6 @@ pub(crate) fn reflex(engine: &mut Engine, pos: Position) -> Result<SearchResult,
 struct Forecast {
     empties: u8,
     elapsed: Duration,
-    last_cost: Duration,
-    last_depth: Option<u8>,
     best: Option<Action>,
     last_score: Option<i32>,
     instability: f64,
@@ -186,7 +184,7 @@ impl Forecast {
         budget: Budget,
     ) -> bool {
         let cost = elapsed.saturating_sub(self.elapsed);
-        let growth = next.map(|next| self.growth(kind, next, cost));
+        let growth = next.map(|next| self.growth(kind, next));
         let changed = self.best.is_some() && self.best != best;
         let meaningful = match kind {
             ResultKind::Depth { depth, .. } => depth >= 8,
@@ -210,11 +208,6 @@ impl Forecast {
         self.best = best;
         self.last_score = Some(score);
         self.elapsed = elapsed;
-        self.last_cost = cost;
-        self.last_depth = match kind {
-            ResultKind::Depth { depth, .. } => Some(depth),
-            ResultKind::Endgame { .. } => None,
-        };
         // 最終段階が完了した場合は、もう予測すべき次段階がない。
         let Some(growth) = growth else {
             return false;
@@ -230,23 +223,15 @@ impl Forecast {
         predicted > target.min(budget.hard.as_secs_f64())
     }
 
-    /// 直前に `cost` を要した段階 `kind` から次の段階 `next` へ進む際の推定コスト倍率を返す。
-    fn growth(&self, kind: ResultKind, next: ResultKind, cost: Duration) -> f64 {
+    /// 段階 `kind` から次の段階 `next` へ進む際の推定コスト倍率を返す。
+    fn growth(&self, kind: ResultKind, next: ResultKind) -> f64 {
         let empties = f64::from(self.empties);
         match (kind, next) {
             (ResultKind::Depth { depth, .. }, ResultKind::Depth { depth: deeper, .. }) => {
-                // 直近 2 回の反復から 2 手あたりの探索木成長率を計算する。
-                // 置換表ヒットや浅い反復による極端な比率はクランプして抑える。
-                let per_two_plies = match self.last_depth {
-                    Some(previous) if !self.last_cost.is_zero() && depth > previous => {
-                        let ratio = cost.as_secs_f64() / self.last_cost.as_secs_f64();
-                        ratio
-                            .powf(2.0 / f64::from(depth - previous))
-                            .clamp(1.5, 6.0)
-                    }
-                    _ => 3.0,
-                };
-                per_two_plies.powf(f64::from(deeper.saturating_sub(depth)) / 2.0)
+                // 中盤の 2 手あたり伸び率は実測で深さによらず約 2.0〜2.5 倍で推移し、
+                // 直前 1 段階だけの比率（cost / last_cost）は置換表ヒットや再探索の反動で逆相関になるため
+                // 固定倍率を使う。
+                MIDGAME_PER_TWO_PLIES.powf(f64::from(deeper.saturating_sub(depth)) / 2.0)
             }
             // 最初の終盤ステージは終局まで読み切るため、直前の中盤探索より大幅に重くなる。
             (
@@ -288,6 +273,8 @@ impl Ratio {
 // 冷えた置換表（probe、1/4 スレッド）および実戦（`trace` 機能付き GTP）で計測した中央値に基づく倍率。
 // `soft` 目標は、上振れ時に `hard` 上限まで許容できるよう余裕を持たせてある。
 // スレッド数を変えても中央値はほとんど変化しない。
+/// 中盤探索の 2 手あたりコスト倍率（FlipSight 実戦ログの深さ別中央値および誤差最小化から設定）。
+const MIDGAME_PER_TWO_PLIES: f64 = 2.5;
 /// 最終中盤深さ → 最初の終盤ステージのコスト倍率（20〜31 空きで約 4.4 倍、空きが少なく置換表が温まっていればより小さい）。
 const ENTRY: Ratio = Ratio {
     floor: 2.0,
@@ -384,13 +371,11 @@ mod tests {
         let decision = |mv: &str, hard| {
             let mut forecast = Forecast {
                 elapsed: ms(10),
-                last_cost: ms(5),
-                last_depth: Some(8),
                 best: Some("d3".parse().unwrap()),
                 ..Forecast::default()
             };
-            // Last step took 10 ms and doubled in cost. The projected
-            // completion at 40 ms lies beyond the normal 32 ms share.
+            // Last step took 10 ms. The projected completion at 45 ms lies
+            // beyond the normal 32 ms share.
             forecast.stop(
                 ms(20),
                 ResultKind::Depth {
@@ -431,8 +416,8 @@ mod tests {
         let next = |d: u8| Some(depth(d + 2));
         assert!(!forecast.stop(ms(4), depth(6), next(6), first, 0, budget));
         assert!(!forecast.stop(ms(10), depth(8), next(8), second, 0, budget));
-        // 20 + 10 * (10 / 6) exceeds the ordinary share, but fits
-        // after a single confirmation of the new best move.
+        // 20 + 10 * 2.5 = 45 ms exceeds the ordinary 32 ms share, but fits
+        // after a single confirmation of the new best move (target 48 ms).
         assert!(!forecast.stop(ms(20), depth(10), next(10), second, 0, budget));
         assert!(forecast.stop(ms(35), depth(12), next(12), second, 0, budget));
     }
@@ -441,15 +426,13 @@ mod tests {
         ResultKind::Endgame { selectivity }
     }
 
-    /// Whether a forecast that saw the midgame grow 1.5x per two plies
-    /// (4 ms, then 6 ms ending at 12 ms) stops before `next`.
+    /// Whether a forecast whose last midgame step took 6 ms (ending at 12 ms)
+    /// stops before `next`.
     fn after_midgame(empties: u8, next: Option<ResultKind>) -> bool {
         let ms = Duration::from_millis;
         let mut forecast = Forecast {
             empties,
             elapsed: ms(6),
-            last_cost: ms(4),
-            last_depth: Some(14),
             ..Forecast::default()
         };
         let depth = ResultKind::Depth {
@@ -469,7 +452,7 @@ mod tests {
             depth: 18,
             selectivity: Selectivity::Percent83,
         };
-        // 12 + 6 * 1.5 fits in the 32 ms share, 12 + 6 * 4.4 does not.
+        // 12 + 6 * 2.5 = 27 ms fits in the 32 ms share, 12 + 6 * 3.9 does not.
         assert!(!after_midgame(22, Some(deeper)));
         assert!(after_midgame(22, Some(stage(Selectivity::Percent85))));
         assert!(after_midgame(22, Some(stage(Selectivity::Full))));
@@ -569,8 +552,6 @@ mod tests {
         // Score drop of 4 stones extends beyond soft even when best move stays the same.
         let mut drop_f = Forecast {
             elapsed: ms(10),
-            last_cost: ms(5),
-            last_depth: Some(8),
             best: mv,
             last_score: Some(2),
             ..Forecast::default()
@@ -582,8 +563,35 @@ mod tests {
         assert!(!stable_f.stop(ms(3), depth(10), Some(depth(12)), mv, 0, budget));
         assert!(!stable_f.stop(ms(6), depth(12), Some(depth(14)), mv, 0, budget));
         assert!(!stable_f.stop(ms(11), depth(14), Some(depth(16)), mv, 0, budget));
-        // Next predicted: 17 + 6 * (6/5) = 24.2ms? Use 18ms (cost=7ms) -> 18 + 7*(7/5) = 27.8ms > 24.3ms -> early stop!
+        // Next predicted: 18 + 7 * 2.5 = 35.5ms > 24.3ms -> early stop!
         assert!(stable_f.stop(ms(18), depth(16), Some(depth(18)), mv, 0, budget));
+    }
+
+    #[test]
+    fn single_step_spike_does_not_prematurely_stop_midgame() {
+        let ms = Duration::from_millis;
+        let depth = |d| ResultKind::Depth {
+            depth: d,
+            selectivity: Selectivity::Percent83,
+        };
+        let mv = Some("d3".parse().unwrap());
+        let budget = Budget {
+            soft: ms(5562),
+            hard: ms(8343),
+        };
+        let mut forecast = Forecast {
+            empties: 52,
+            ..Forecast::default()
+        };
+        // Reproduces a cheap step (48 ms) followed by a sudden 680 ms step.
+        // Fixed 2.5x growth projects 855 + 680 * 2.5 = 2555 ms <= 4227 ms, so
+        // the search continues instead of stopping below 1 second.
+        assert!(!forecast.stop(ms(20), depth(18), Some(depth(20)), mv, 3, budget));
+        assert!(!forecast.stop(ms(39), depth(20), Some(depth(22)), mv, 3, budget));
+        assert!(!forecast.stop(ms(74), depth(22), Some(depth(24)), mv, 3, budget));
+        assert!(!forecast.stop(ms(127), depth(24), Some(depth(26)), mv, 3, budget));
+        assert!(!forecast.stop(ms(175), depth(26), Some(depth(28)), mv, 3, budget));
+        assert!(!forecast.stop(ms(855), depth(28), Some(depth(30)), mv, 3, budget));
     }
 
     #[test]
