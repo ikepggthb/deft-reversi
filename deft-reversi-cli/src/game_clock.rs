@@ -79,9 +79,9 @@ impl Budget {
                 (pool.as_secs_f64() * (current_w / total_w)).min(pool.as_secs_f64()),
             )
         };
-        // 将来の予算の半分以上を残す範囲で、最大 2 手番分まで前借りして `hard` 上限とする。
+        // 将来の予算の半分以上を残す範囲で、最大 1.5 手番分まで前借りして `hard` 上限とする（`hard = 2.5 * share`）。
         // すでに差し引いた終盤完全読み用の確保時間はそのまま維持される。
-        let borrow = share.saturating_mul(2).min(pool.saturating_sub(share) / 2);
+        let borrow = (share.saturating_mul(3) / 2).min(pool.saturating_sub(share) / 2);
         let hard = share.saturating_add(borrow).min(cap);
         Self {
             soft: share.min(hard),
@@ -89,11 +89,17 @@ impl Budget {
         }
     }
 
-    /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` 目標を緩やかに短縮する
-    /// （`hard` 上限は維持し、過度な早期打ち切りを防ぐため下限を元の 75% とする）。
+    /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` 目標と `hard` 上限を
+    /// 同じ比率で緩やかに短縮する（過度な早期打ち切りを防ぐため下限を元の 75% とし、`hard / soft` 比を維持する）。
     pub fn with_ponder_hit(mut self, ponder_elapsed: Duration) -> Self {
-        let min_soft = self.soft.saturating_mul(3) / 4;
-        self.soft = self.soft.saturating_sub(ponder_elapsed / 4).max(min_soft);
+        let old_soft = self.soft;
+        let min_soft = old_soft.saturating_mul(3) / 4;
+        let new_soft = old_soft.saturating_sub(ponder_elapsed / 4).max(min_soft);
+        if !old_soft.is_zero() && new_soft < old_soft {
+            let scale = new_soft.as_secs_f64() / old_soft.as_secs_f64();
+            self.hard = Duration::from_secs_f64(self.hard.as_secs_f64() * scale).max(new_soft);
+        }
+        self.soft = new_soft;
         self
     }
 
@@ -248,7 +254,20 @@ impl Forecast {
                 },
             ) => EXACT.at(empties),
             // 同じ終盤深さをより高い MPC 信頼度で再探索する段階。
-            (ResultKind::Endgame { .. }, ResultKind::Endgame { .. }) => STAGE,
+            // 空きマスが多い帯（32 空き以上）ほど選択率引き上げの倍率が高くなる。
+            (
+                ResultKind::Endgame { .. },
+                ResultKind::Endgame {
+                    selectivity: Selectivity::Percent99,
+                },
+            ) => STAGE_99.at(empties),
+            (
+                ResultKind::Endgame { .. },
+                ResultKind::Endgame {
+                    selectivity: Selectivity::Percent98,
+                },
+            ) => STAGE_98.at(empties),
+            (ResultKind::Endgame { .. }, ResultKind::Endgame { .. }) => STAGE_95.at(empties),
             // 計画上、終盤から中盤へ戻ることはないが、万一戻った場合に備えて安全な倍率を返す。
             (ResultKind::Endgame { .. }, ResultKind::Depth { .. }) => ENTRY.at(empties),
         }
@@ -282,15 +301,34 @@ const ENTRY: Ratio = Ratio {
     pivot: 24.0,
     per_empty: 1.06,
 };
-/// 最後の選択的終盤ステージ → 完全読みのコスト倍率（20〜23 空きで 2.3〜3.1 倍、24〜27 空きで 3.6〜4.5 倍）。
+/// 最後の選択的終盤ステージ（99%）→ 完全読みのコスト倍率（実戦 378 局中央値: 24〜27 空きで約 12 倍、28〜31 空きで約 23 倍）。
 const EXACT: Ratio = Ratio {
-    floor: 1.0,
-    base: 2.7,
+    floor: 1.5,
+    base: 5.5,
     pivot: 22.0,
+    per_empty: 1.20,
+};
+/// 選択的終盤 85% → 95% のコスト倍率（実戦中央値: 28〜31 空きで 1.4〜2.0 倍、32〜35 空きで 2.8 倍、36〜39 空きで 8.9 倍、40〜43 空きで 16.7 倍）。
+const STAGE_95: Ratio = Ratio {
+    floor: 1.25,
+    base: 1.6,
+    pivot: 30.0,
+    per_empty: 1.24,
+};
+/// 選択的終盤 95% → 98% のコスト倍率（実戦中央値: 28〜31 空きで 1.1〜1.2 倍、32〜35 空きで 2.0〜3.7 倍、36〜39 空きで 4.6〜9.1 倍）。
+const STAGE_98: Ratio = Ratio {
+    floor: 1.15,
+    base: 1.3,
+    pivot: 30.0,
+    per_empty: 1.22,
+};
+/// 選択的終盤 98% → 99% のコスト倍率（実戦中央値: 28〜31 空きで 1.0 倍、32〜35 空きで 1.1〜1.3 倍、36〜39 空きで 1.6〜5.7 倍）。
+const STAGE_99: Ratio = Ratio {
+    floor: 1.05,
+    base: 1.1,
+    pivot: 30.0,
     per_empty: 1.15,
 };
-/// 選択的終盤ステージ → 次の選択的終盤ステージのコスト倍率（中央値 1.0〜1.25）。
-const STAGE: f64 = 1.25;
 
 #[cfg(test)]
 mod tests {
@@ -499,11 +537,37 @@ mod tests {
 
     #[test]
     fn transition_ratios_grow_with_the_empties_above_their_floor() {
-        for ratio in [&ENTRY, &EXACT] {
+        for ratio in [&ENTRY, &EXACT, &STAGE_95, &STAGE_98, &STAGE_99] {
             assert!(ratio.at(10.0) >= ratio.floor);
-            assert!(ratio.at(30.0) > ratio.at(24.0));
+            assert!(ratio.at(38.0) > ratio.at(30.0));
         }
-        assert!(EXACT.at(22.0) > STAGE);
+        assert!(EXACT.at(22.0) > STAGE_99.at(22.0));
+        assert!(STAGE_95.at(38.0) > STAGE_98.at(38.0));
+        assert!(STAGE_98.at(38.0) > STAGE_99.at(38.0));
+    }
+
+    #[test]
+    fn high_empty_selective_endgame_step_does_not_underprice_next_stage() {
+        let ms = Duration::from_millis;
+        let budget = Budget {
+            soft: ms(3000),
+            hard: ms(7500),
+        };
+        let mut forecast = Forecast {
+            empties: 38,
+            elapsed: ms(200),
+            ..Forecast::default()
+        };
+        // At 38 empties, e85% -> e95% costs ~8.9x; finishing e85% in 600 ms
+        // (cost 400 ms) projects ~4176 ms > 3000 ms and stops before blowing hard.
+        assert!(forecast.stop(
+            ms(600),
+            stage(Selectivity::Percent85),
+            Some(stage(Selectivity::Percent95)),
+            None,
+            0,
+            budget,
+        ));
     }
 
     #[test]
@@ -606,18 +670,18 @@ mod tests {
     }
 
     #[test]
-    fn ponder_hit_trims_soft_budget_without_lowering_hard_cap() {
+    fn ponder_hit_trims_soft_and_hard_proportionally() {
         let ms = Duration::from_millis;
         let base = Budget {
             soft: ms(2000),
-            hard: ms(4000),
+            hard: ms(5000),
         };
         let partial = base.with_ponder_hit(ms(1000));
         assert_eq!(partial.soft, ms(1750));
-        assert_eq!(partial.hard, ms(4000));
+        assert_eq!(partial.hard, ms(4375));
         let capped = base.with_ponder_hit(ms(10_000));
         assert_eq!(capped.soft, ms(1500));
-        assert_eq!(capped.hard, ms(4000));
+        assert_eq!(capped.hard, ms(3750));
     }
 
     #[test]
