@@ -124,6 +124,7 @@ pub fn run(args: GtpArgs) -> Result<()> {
     let mut engine = args.engine.engine()?;
     eprintln!("{}", crate::settings::versions());
     let mut pos = Position::initial();
+    let mut has_searched = false;
     let stdin = io::stdin();
     let mut out = io::stdout();
     const COMMANDS: &[&str] = &[
@@ -182,6 +183,7 @@ pub fn run(args: GtpArgs) -> Result<()> {
                 "boardsize" | "clear_board" => {
                     engine.clear_tt().map_err(|e| e.to_string()).map(|_| {
                         pos = Position::initial();
+                        has_searched = false;
                         if let Mode::Time { remaining } = &mut mode {
                             *remaining = initial_time;
                         }
@@ -234,7 +236,14 @@ pub fn run(args: GtpArgs) -> Result<()> {
                 },
                 "genmove" => match color(words[1]) {
                     None => Err("invalid color".into()),
-                    Some(side) => generate(&mut engine, &mut pos, &mut mode, side, threads),
+                    Some(side) => generate(
+                        &mut engine,
+                        &mut pos,
+                        &mut mode,
+                        side,
+                        threads,
+                        &mut has_searched,
+                    ),
                 },
                 "quit" => Ok(String::new()),
                 _ => Err("unknown command".into()),
@@ -273,6 +282,7 @@ fn generate(
     mode: &mut Mode,
     side: Color,
     threads: usize,
+    has_searched: &mut bool,
 ) -> std::result::Result<String, String> {
     let mut next = *pos;
     if next.is_terminal() {
@@ -313,13 +323,17 @@ fn generate(
             let mut moves = next.legal_moves();
             // 10 ms は応答・時計処理の余裕として差し引く。
             let left = remaining[clock(side)].saturating_sub(Duration::from_millis(10));
-            let budget = Budget::for_threads(next.empty_count(), left, left, threads);
+            let mut budget = Budget::for_threads(next.empty_count(), left, left, threads);
+            if !*has_searched {
+                budget = budget.with_cold_start();
+            }
             limit = budget.hard;
             if moves.len() == 1 {
                 Ok(Action::Place(moves.next().unwrap()))
             } else if limit.is_zero() {
                 searched_action(game_clock::reflex(engine, next))
             } else {
+                *has_searched = true;
                 searched_action(budget.search(engine, next, true, &mut report))
             }
         }

@@ -10,15 +10,17 @@ use crate::{
 use clap::Args;
 use deft_reversi_book::{BookPlayer, MovePolicy};
 use deft_reversi_engine::{
-    Action, Color, EngineWorker, Moves, Position, SearchHandle, SearchRequest, Square, StopReason,
+    Action, Color, EngineWorker, Moves, Position, ResultKind, SearchHandle, SearchRequest,
+    Selectivity, Square, StopReason,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::OpenOptions,
     io::{self, BufRead, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// 応答の書き出しとフラッシュに備えて残す安全余裕時間（ミリ秒）。
@@ -66,6 +68,9 @@ pub struct FlipsightArgs {
     /// 最終手より前の 1 手番あたりに通信遅延として差し引く予約時間（ミリ秒）。
     #[arg(long, default_value_t = DEFAULT_COMMUNICATION_PER_TURN_MS)]
     comm_ms: u64,
+    /// 各手番の到達深さ・終盤段階・イテレーション推移を JSONL 形式で追記するログファイル。
+    #[arg(long, env = "DEFT_FLIPSIGHT_LOG")]
+    search_log: Option<PathBuf>,
 }
 
 /// コネクタから 1 行ごとに送られる手番リクエスト。
@@ -80,6 +85,12 @@ struct Turn {
     blocked_squares: Vec<u8>,
     remaining_ms: u64,
     budget_ms: u64,
+    #[serde(default)]
+    match_id: Option<i64>,
+    #[serde(default)]
+    leg: Option<i64>,
+    #[serde(default)]
+    revision: Option<i64>,
 }
 
 impl Turn {
@@ -136,6 +147,111 @@ struct Reply {
     eval: Option<i32>,
 }
 
+/// 1 回の反復深化ステップ（完了した探索段階）の記録。
+#[derive(Clone, Debug, Serialize)]
+struct StepLog {
+    kind: String,
+    score: i32,
+    ms: u64,
+    nodes: u64,
+}
+
+/// 1 手番分の探索詳細ログ（NDJSON 1 行分）。
+#[derive(Debug, Serialize)]
+struct SearchLogEntry {
+    ts_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    match_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leg: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<i64>,
+    empties: u8,
+    color: &'static str,
+    #[serde(rename = "move")]
+    move_str: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eval: Option<i32>,
+    source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exact: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selectivity: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+    elapsed_ms: u64,
+    nodes: u64,
+    remaining_ms: u64,
+    budget_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soft_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hard_ms: Option<u64>,
+    cold_start: bool,
+    ponder_hit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ponder_ms: Option<u64>,
+    reused_iterations: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    steps: Vec<StepLog>,
+}
+
+fn format_kind(kind: ResultKind) -> String {
+    match kind {
+        ResultKind::Depth { depth, selectivity } => {
+            format!("d{depth}@{}%", selectivity.percent())
+        }
+        ResultKind::Endgame {
+            selectivity: Selectivity::Full,
+        } => "exact".into(),
+        ResultKind::Endgame { selectivity } => format!("e{}%", selectivity.percent()),
+    }
+}
+
+fn kind_parts(kind: ResultKind, empties: u8) -> (u8, bool, u8) {
+    match kind {
+        ResultKind::Depth { depth, selectivity } => (depth, false, selectivity.percent()),
+        ResultKind::Endgame { selectivity } => (empties, true, selectivity.percent()),
+    }
+}
+
+fn stop_reason_name(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::Completed => "completed",
+        StopReason::TimeLimit => "time_limit",
+        StopReason::NodeLimit => "node_limit",
+        StopReason::Requested => "requested",
+        StopReason::WorkerFailed => "worker_failed",
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn append_search_log(path: &Path, entry: &SearchLogEntry) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(mut line) = serde_json::to_vec(entry) else {
+        return;
+    };
+    line.push(b'\n');
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(&line);
+    }
+}
+
 /// エンジンおよび Book の初期化状態。
 enum SearchEngine {
     /// 別スレッドでモデルと Book を読み込み中。
@@ -169,6 +285,7 @@ struct ReadyEngine {
     worker: EngineWorker,
     book: Option<BookPlayer>,
     ponder: Option<PonderState>,
+    has_searched: bool,
     max_level: u8,
     threads: usize,
 }
@@ -188,6 +305,7 @@ impl ReadyEngine {
             worker: EngineWorker::new(engine),
             book,
             ponder: None,
+            has_searched: false,
             max_level,
             threads,
         })
@@ -351,6 +469,7 @@ enum LoopEvent {
 pub fn run(args: FlipsightArgs) -> Result<()> {
     let comm_per_turn = Duration::from_millis(args.comm_ms);
     let ponder = args.ponder;
+    let search_log = args.search_log.clone();
     let (event_tx, event_rx) = mpsc::channel();
     // 初手 JSON 到着前からモデルと Book の読み込みをバックグラウンドで先行開始する。
     let mut engine = SearchEngine::start(args, event_tx.clone())?;
@@ -387,12 +506,32 @@ pub fn run(args: FlipsightArgs) -> Result<()> {
             let turn: Turn = serde_json::from_str(&line)?;
             let (position, mut moves) = turn.position()?;
             let ponder_outcome = engine.stop_ponder(Some(position))?;
-            let (square, eval) = match moves.next() {
-                None => (-1, None),
+            let log_enabled = search_log.is_some();
+            let (square, eval, log_entry) = match moves.next() {
+                None => (
+                    -1,
+                    None,
+                    log_enabled.then(|| {
+                        trivial_log_entry(&turn, position, "pass", "pass", received, ponder_outcome)
+                    }),
+                ),
                 // 合法手が 1 手しかない場合はエンジン初期化を待たずに即座に返す。
-                Some(only) if moves.is_empty() => (i16::from(only.index()), None),
+                Some(only) if moves.is_empty() => (
+                    i16::from(only.index()),
+                    None,
+                    log_enabled.then(|| {
+                        trivial_log_entry(
+                            &turn,
+                            position,
+                            &only.to_string().to_ascii_lowercase(),
+                            "only",
+                            received,
+                            ponder_outcome,
+                        )
+                    }),
+                ),
                 Some(first) => {
-                    let (square, eval) = choose(
+                    let (square, eval, entry) = choose(
                         &mut engine,
                         &turn,
                         position,
@@ -400,13 +539,18 @@ pub fn run(args: FlipsightArgs) -> Result<()> {
                         received,
                         comm_per_turn,
                         ponder_outcome,
+                        log_enabled,
                     )?;
-                    (i16::from(square.index()), eval)
+                    (i16::from(square.index()), eval, entry)
                 }
             };
             serde_json::to_writer(&mut out, &Reply { square, eval })?;
             writeln!(out)?;
             out.flush()?;
+            // ログ書き出しは応答のフラッシュ後に行い、着手送信の遅延を増やさない。
+            if let (Some(path), Some(entry)) = (search_log.as_deref(), log_entry.as_ref()) {
+                append_search_log(path, entry);
+            }
             if ponder {
                 let action = if square < 0 {
                     Action::Pass
@@ -424,7 +568,50 @@ pub fn run(args: FlipsightArgs) -> Result<()> {
     result
 }
 
+fn trivial_log_entry(
+    turn: &Turn,
+    position: Position,
+    move_str: &str,
+    source: &'static str,
+    received: Instant,
+    ponder_outcome: Option<PonderOutcome>,
+) -> SearchLogEntry {
+    SearchLogEntry {
+        ts_ms: now_unix_ms(),
+        match_id: turn.match_id,
+        leg: turn.leg,
+        revision: turn.revision,
+        empties: position.empty_count(),
+        color: if position.side_to_move() == Color::Black {
+            "B"
+        } else {
+            "W"
+        },
+        move_str: move_str.to_string(),
+        eval: None,
+        source,
+        kind: None,
+        depth: None,
+        exact: None,
+        selectivity: None,
+        next: None,
+        elapsed_ms: received.elapsed().as_millis() as u64,
+        nodes: 0,
+        remaining_ms: turn.remaining_ms,
+        budget_ms: turn.budget_ms,
+        soft_ms: None,
+        hard_ms: None,
+        cold_start: false,
+        ponder_hit: ponder_outcome.is_some_and(|p| p.hit),
+        ponder_ms: ponder_outcome.map(|p| p.elapsed.as_millis() as u64),
+        reused_iterations: 0,
+        stop_reason: None,
+        steps: Vec::new(),
+    }
+}
+
 /// 複数の合法手がある局面で、Book 参照または時間予算付き探索により着手と評価値を決定する。
+#[allow(clippy::too_many_arguments)]
 fn choose(
     engine: &mut SearchEngine,
     turn: &Turn,
@@ -433,17 +620,38 @@ fn choose(
     received: Instant,
     comm_per_turn: Duration,
     ponder_outcome: Option<PonderOutcome>,
-) -> Result<(Square, Option<i32>)> {
+    log_enabled: bool,
+) -> Result<(Square, Option<i32>, Option<SearchLogEntry>)> {
     let hard_limit = Duration::from_millis(turn.budget_ms.min(turn.remaining_ms));
     let time_left = || hard_limit.saturating_sub(received.elapsed() + REPLY_MARGIN);
     // コネクタは初手時にプロセスを起動するため、モデル読込もこの手番の締切内に収める必要がある。
     let Some(engine) = engine.wait(time_left())? else {
-        return Ok((first, None));
+        let entry = log_enabled.then(|| {
+            trivial_log_entry(
+                turn,
+                position,
+                &first.to_string().to_ascii_lowercase(),
+                "timeout_fallback",
+                received,
+                ponder_outcome,
+            )
+        });
+        return Ok((first, None, entry));
     };
     if let Some(choice) = engine.book.as_mut().and_then(|book| book.choose(position))
         && let Action::Place(square) = choice.action
     {
-        return Ok((square, None));
+        let entry = log_enabled.then(|| {
+            trivial_log_entry(
+                turn,
+                position,
+                &square.to_string().to_ascii_lowercase(),
+                "book",
+                received,
+                ponder_outcome,
+            )
+        });
+        return Ok((square, None, entry));
     }
     let remaining =
         Duration::from_millis(turn.remaining_ms).saturating_sub(received.elapsed() + REPLY_MARGIN);
@@ -454,7 +662,10 @@ fn choose(
         comm_per_turn,
         engine.threads,
     );
-    if let Some(outcome) = ponder_outcome
+    let cold_start = !engine.has_searched;
+    if cold_start {
+        budget = budget.with_cold_start();
+    } else if let Some(outcome) = ponder_outcome
         && outcome.hit
     {
         budget = budget.with_ponder_hit(outcome.elapsed);
@@ -463,6 +674,9 @@ fn choose(
     let reuse_pv = ponder_outcome.is_some();
     let keep_generation = ponder_outcome.is_some();
     let max_level = engine.max_level;
+    let mut steps: Vec<StepLog> = Vec::new();
+    let mut next_kind: Option<ResultKind> = None;
+    let mut source = "search";
     let result = engine.worker.with(|eng| {
         if budget.hard.is_zero() {
             if reuse_pv {
@@ -472,14 +686,29 @@ fn choose(
                     .keep_generation();
                 let res = eng.search(position, &cached)?;
                 if res.warm_score.is_some() {
+                    source = "warm_cache";
                     return Ok(res);
                 }
             }
+            source = "reflex";
             game_clock::reflex(eng, position)
         } else {
-            budget.search_with_options(eng, position, reuse_pv, keep_generation, max_level, |_| {})
+            budget.search_with_options(eng, position, reuse_pv, keep_generation, max_level, |p| {
+                if log_enabled {
+                    steps.push(StepLog {
+                        kind: format_kind(p.kind),
+                        score: p.score,
+                        ms: p.elapsed.as_millis() as u64,
+                        nodes: p.nodes,
+                    });
+                    next_kind = p.next;
+                }
+            })
         }
     })?;
+    if !budget.hard.is_zero() {
+        engine.has_searched = true;
+    }
     match (result.stop_reason, result.best_move) {
         (StopReason::WorkerFailed, _) => Err("search worker failed".into()),
         (_, Some(Action::Place(square))) => {
@@ -490,7 +719,49 @@ fn choose(
                 .filter(|_| !result.score_is_upper_bound)
                 .or(result.warm_score)
                 .filter(|score| (-64..=64).contains(score));
-            Ok((square, eval))
+            let entry = log_enabled.then(|| {
+                let empties = position.empty_count();
+                let (depth, exact, selectivity) = match result.kind {
+                    Some(k) => {
+                        let (d, ex, sel) = kind_parts(k, empties);
+                        (Some(d), Some(ex), Some(sel))
+                    }
+                    None => (None, None, None),
+                };
+                SearchLogEntry {
+                    ts_ms: now_unix_ms(),
+                    match_id: turn.match_id,
+                    leg: turn.leg,
+                    revision: turn.revision,
+                    empties,
+                    color: if position.side_to_move() == Color::Black {
+                        "B"
+                    } else {
+                        "W"
+                    },
+                    move_str: square.to_string().to_ascii_lowercase(),
+                    eval,
+                    source,
+                    kind: result.kind.map(format_kind),
+                    depth,
+                    exact,
+                    selectivity,
+                    next: next_kind.map(format_kind),
+                    elapsed_ms: result.elapsed.as_millis() as u64,
+                    nodes: result.stats.nodes,
+                    remaining_ms: turn.remaining_ms,
+                    budget_ms: turn.budget_ms,
+                    soft_ms: Some(budget.soft.as_millis() as u64),
+                    hard_ms: Some(budget.hard.as_millis() as u64),
+                    cold_start,
+                    ponder_hit: ponder_outcome.is_some_and(|p| p.hit),
+                    ponder_ms: ponder_outcome.map(|p| p.elapsed.as_millis() as u64),
+                    reused_iterations: result.stats.reused_iterations,
+                    stop_reason: Some(stop_reason_name(result.stop_reason)),
+                    steps,
+                }
+            });
+            Ok((square, eval, entry))
         }
         _ => Err("search returned no placement for a playable position".into()),
     }
@@ -555,6 +826,7 @@ mod tests {
             worker: EngineWorker::new(engine),
             book: None,
             ponder: None,
+            has_searched: false,
             max_level: 60,
             threads: 1,
         };
@@ -615,6 +887,7 @@ mod tests {
             worker: EngineWorker::new(engine),
             book: None,
             ponder: None,
+            has_searched: false,
             max_level: 60,
             threads: 1,
         }))
@@ -651,5 +924,81 @@ mod tests {
             }
             other => panic!("expected bounded depth result, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn choose_records_search_stages_when_logging_is_enabled() {
+        let model = Model::from_pattern(PatternModel::zero())
+            .with_calibration(
+                deft_reversi_engine::legacy_main_rules(),
+                deft_reversi_engine::ProbCutSigmas::default(),
+            )
+            .unwrap();
+        let engine = Engine::new(model, EngineOptions::default().threads(1).tt_mib(1)).unwrap();
+        let mut search_engine = SearchEngine::Ready(Box::new(ReadyEngine {
+            worker: EngineWorker::new(engine),
+            book: None,
+            ponder: None,
+            has_searched: false,
+            max_level: 6,
+            threads: 1,
+        }));
+        let pos = Position::initial();
+        let mut board = vec![0u8; 64];
+        board[27] = 2;
+        board[28] = 1;
+        board[35] = 1;
+        board[36] = 2;
+        let turn = Turn {
+            board,
+            color: 1,
+            legal_moves: None,
+            game_mode: Some("std".into()),
+            board_size: Some(8),
+            blocked_squares: Vec::new(),
+            remaining_ms: 60_000,
+            budget_ms: 5_000,
+            match_id: Some(12345),
+            leg: Some(0),
+            revision: Some(9),
+        };
+        let first = pos.legal_moves().next().unwrap();
+        let (_, _, entry) = choose(
+            &mut search_engine,
+            &turn,
+            pos,
+            first,
+            Instant::now(),
+            Duration::from_millis(120),
+            None,
+            true,
+        )
+        .unwrap();
+        let entry = entry.expect("log entry should be produced");
+        assert_eq!(entry.match_id, Some(12345));
+        assert_eq!(entry.leg, Some(0));
+        assert_eq!(entry.revision, Some(9));
+        assert_eq!(entry.empties, 60);
+        assert_eq!(entry.color, "B");
+        assert_eq!(entry.source, "search");
+        assert!(entry.cold_start);
+        assert_eq!(entry.depth, Some(6));
+        assert_eq!(entry.exact, Some(false));
+        assert_eq!(entry.kind.as_deref(), Some("d6@83%"));
+        assert!(!entry.steps.is_empty());
+        assert_eq!(entry.steps.last().unwrap().kind, "d6@83%");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "deft-flipsight-log-test-{}.ndjson",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        append_search_log(&tmp, &entry);
+        let text = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let parsed: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(parsed["match_id"], 12345);
+        assert_eq!(parsed["kind"], "d6@83%");
+        assert_eq!(parsed["depth"], 6);
     }
 }

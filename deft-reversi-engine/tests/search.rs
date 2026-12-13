@@ -131,7 +131,7 @@ fn timed_levels_return_last_completed_stage_on_timeout() {
     assert_eq!(
         last.kind,
         ResultKind::Depth {
-            depth: 5,
+            depth: 6,
             selectivity: Selectivity::Percent83
         }
     );

@@ -14,7 +14,7 @@ use std::time::Duration;
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
     /// 平常時の目標時間。最善手が揺らいでいるときは `hard` を上限に延長を許す。
-    soft: Duration,
+    pub soft: Duration,
     /// いかなる場合も超えてはならない絶対上限時間。
     pub hard: Duration,
 }
@@ -94,6 +94,13 @@ impl Budget {
     pub fn with_ponder_hit(mut self, ponder_elapsed: Duration) -> Self {
         let min_soft = self.soft.saturating_mul(3) / 4;
         self.soft = self.soft.saturating_sub(ponder_elapsed / 4).max(min_soft);
+        self
+    }
+
+    /// 前の探索や先読みが使えない初手（冷えた置換表）では、`soft` 目標を 2 倍へ引き上げる
+    /// （`hard` 上限を超えない範囲でクランプする）。
+    pub fn with_cold_start(mut self) -> Self {
+        self.soft = self.soft.saturating_mul(2).min(self.hard);
         self
     }
 
@@ -603,5 +610,25 @@ mod tests {
         let capped = base.with_ponder_hit(ms(10_000));
         assert_eq!(capped.soft, ms(1500));
         assert_eq!(capped.hard, ms(4000));
+    }
+
+    #[test]
+    fn cold_start_doubles_soft_budget_within_hard_cap() {
+        let ms = Duration::from_millis;
+        let base = Budget {
+            soft: ms(2800),
+            hard: ms(8400),
+        };
+        let cold = base.with_cold_start();
+        assert_eq!(cold.soft, ms(5600));
+        assert_eq!(cold.hard, ms(8400));
+
+        let tight = Budget {
+            soft: ms(2800),
+            hard: ms(4000),
+        };
+        let cold_tight = tight.with_cold_start();
+        assert_eq!(cold_tight.soft, ms(4000));
+        assert_eq!(cold_tight.hard, ms(4000));
     }
 }

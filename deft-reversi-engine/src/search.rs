@@ -798,7 +798,7 @@ fn timed_level_iterations(max_level: u8, empties: u8) -> Vec<Iteration> {
         .map(|level| {
             let (mode, selectivity) = level::plan(level).at(empties);
             let (depth, exact) = match mode {
-                SearchMode::Depth(depth) => (depth, false),
+                SearchMode::Depth(depth) => (depth.min(empties), false),
                 SearchMode::Exact | SearchMode::SelectiveEndgame => (empties, true),
             };
             Iteration {
@@ -811,12 +811,20 @@ fn timed_level_iterations(max_level: u8, empties: u8) -> Vec<Iteration> {
     steps.dedup();
     let endgame_start = steps.partition_point(|step| !step.exact);
     if let Some(&target) = steps[..endgame_start].last() {
-        // テーブル切り替え時の探索深さとその偶奇（パリティ）をそのまま保ちます。
+        let mut target_depth = target.depth;
+        // 終盤ステージへ移行する時間制限付きスケジュールでは、Edax と同様に
+        // 中盤反復深化の深さ偶奇を空きマス数の偶奇に揃え、手番ごとの葉パリティ反転を防ぎます。
+        if endgame_start < steps.len() && (target_depth & 1) != (empties & 1) {
+            target_depth = target_depth.saturating_sub(1);
+        }
+        let depths = if target_depth == 0 {
+            Vec::new()
+        } else {
+            iterative_depths(target_depth)
+        };
         steps.splice(
             ..endgame_start,
-            iterative_depths(target.depth)
-                .into_iter()
-                .map(|depth| Iteration { depth, ..target }),
+            depths.into_iter().map(|depth| Iteration { depth, ..target }),
         );
     }
     steps
@@ -1003,12 +1011,12 @@ mod timed_level_tests {
             (14, 60, 2, 4, &[Percent85, Full]),
             (24, 60, 6, 18, &[Percent85, Percent98, Percent99, Full]),
             (28, 21, 5, 21, &[]),
-            (28, 22, 5, 21, &[Percent85]),
+            (28, 22, 6, 20, &[Percent85]),
             (
                 28,
                 60,
-                5,
-                21,
+                6,
+                20,
                 &[Percent85, Percent95, Percent98, Percent99, Full],
             ),
             (
@@ -1034,6 +1042,40 @@ mod timed_level_tests {
                 }))
                 .collect();
             assert_eq!(timed_level_iterations(level, empties), expected);
+        }
+    }
+
+    #[test]
+    fn timed_levels_align_midgame_parity_with_empties() {
+        for empties in 1..=60 {
+            let steps = timed_level_iterations(60, empties);
+            let midgame: Vec<u8> = steps.iter().filter(|s| !s.exact).map(|s| s.depth).collect();
+            for &depth in &midgame {
+                assert!(
+                    depth <= empties,
+                    "midgame depth {depth} exceeds empties {empties}"
+                );
+                assert_eq!(
+                    depth & 1,
+                    empties & 1,
+                    "parity mismatch at empties={empties}: depth={depth}"
+                );
+            }
+        }
+        // XOT 序盤帯（空き 52..=45）で深さの偶奇が空きマス数と一致することを確認します。
+        for (empties, first_depth) in [
+            (52, 6),
+            (51, 5),
+            (50, 6),
+            (49, 5),
+            (48, 6),
+            (47, 5),
+            (46, 6),
+            (45, 5),
+        ] {
+            let steps = timed_level_iterations(60, empties);
+            let first = steps.iter().find(|s| !s.exact).expect("midgame step");
+            assert_eq!(first.depth, first_depth, "empties={empties}");
         }
     }
 }
