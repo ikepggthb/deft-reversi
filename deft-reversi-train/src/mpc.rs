@@ -628,6 +628,8 @@ struct Cell {
     slope: f64,
     intercept: f64,
     deviation: f64,
+    /// `slope = 1.0, intercept = 0.0` 固定時（`deep - shallow`）の残差 RMSD。
+    zero_deviation: f64,
 }
 
 fn cell(samples: &[Sample]) -> Option<Cell> {
@@ -654,6 +656,10 @@ fn cell(samples: &[Sample]) -> Option<Cell> {
         .iter()
         .map(|s| (f64::from(s.deep) - slope * f64::from(s.shallow) - intercept).powi(2))
         .sum();
+    let zero_residuals: f64 = samples
+        .iter()
+        .map(|s| (f64::from(s.deep) - f64::from(s.shallow)).powi(2))
+        .sum();
     let s = samples[0];
     Some(Cell {
         exact: s.exact,
@@ -664,6 +670,7 @@ fn cell(samples: &[Sample]) -> Option<Cell> {
         slope,
         intercept,
         deviation: (residuals / (n - 2.0)).sqrt(),
+        zero_deviation: (zero_residuals / n).sqrt(),
     })
 }
 
@@ -707,41 +714,36 @@ fn fit(samples: &[Sample], formula: &ExactFormula) -> Result<(Vec<Rule>, String)
     if midgame.len() < 8 || exact.is_empty() {
         return Err("too few measured cells to fit".into());
     }
-    // 中盤：`(empties, depth, shallow_depth)` に対する参照線形回帰。
+    // 中盤：深い深さ（d >= 16）への線形外挿で切片・傾きが暴走するのを防ぐため
+    // Edax と同様に `slope = 1.0, intercept = 0.0` を固定し、`(empties, depth, shallow_depth)` に対して
+    // `deep - shallow` の残差標準偏差（`zero_deviation`）のみを線形回帰する。
     let features = |e: f64, d: f64, s: f64| vec![1.0, e, d, s];
     let x: Vec<Vec<f64>> = midgame
         .iter()
         .map(|c| features(c.empties.into(), c.depth.into(), c.shallow_depth.into()))
         .collect();
-    let coefficients = |f: fn(&Cell) -> f64| -> Result<Vec<f64>> {
-        let y: Vec<f64> = midgame.iter().map(f).collect();
-        least_squares(&x, &y).ok_or_else(|| "midgame regression is singular".into())
-    };
-    let slope = coefficients(|c| c.slope)?;
-    let intercept = coefficients(|c| c.intercept)?;
-    let deviation = coefficients(|c| c.deviation)?;
+    let y_dev: Vec<f64> = midgame.iter().map(|c| c.zero_deviation).collect();
+    let deviation =
+        least_squares(&x, &y_dev).ok_or_else(|| "midgame regression is singular".to_string())?;
     let dot = |b: &[f64], f: &[f64]| b.iter().zip(f).map(|(b, f)| b * f).sum::<f64>();
     // 外挿された標準偏差が実測範囲から極端に外れないようクランプする。
     let (low, high) = midgame.iter().fold((f64::MAX, 0.0f64), |(lo, hi), c| {
-        (lo.min(c.deviation), hi.max(c.deviation))
+        (lo.min(c.zero_deviation), hi.max(c.zero_deviation))
     });
     let mut rules = Vec::new();
     for depth in 4..=60u8 {
         let shallow_depth = SHALLOW_BY_DEPTH[usize::from(depth)];
         for empties in depth..=60u8 {
             let f = features(empties.into(), depth.into(), shallow_depth.into());
-            let rule = Rule {
+            rules.push(Rule {
                 exact: false,
                 depth,
                 empties,
                 shallow_depth,
-                slope: dot(&slope, &f),
-                intercept: dot(&intercept, &f),
+                slope: 1.0,
+                intercept: 0.0,
                 deviation: dot(&deviation, &f).clamp(low, high),
-            };
-            if rule.slope > 0.0 {
-                rules.push(rule);
-            }
+            });
         }
     }
     // Endgame: the formula at the table's shallow depths.
@@ -775,7 +777,7 @@ fn fit(samples: &[Sample], formula: &ExactFormula) -> Result<(Vec<Rule>, String)
     }
     writeln!(
         report,
-        "# midgame regression [1, empties, depth, shallow_depth]: slope {slope:?} intercept {intercept:?} deviation {deviation:?}"
+        "# midgame regression [1, empties, depth, shallow_depth]: slope 1.0 (fixed), intercept 0.0 (fixed), deviation {deviation:?}"
     )?;
     Ok((rules, report))
 }
@@ -1230,5 +1232,59 @@ mod tests {
         fs::write(&path, format!("{text}60\t9\t00\n")).unwrap();
         assert!(read_positions(&path).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn midgame_fit_fixes_slope_one_and_intercept_zero() {
+        let mut samples = Vec::new();
+        for empties in [16u8, 24, 36, 48] {
+            for depth in [4u8, 6, 8, 10, 12] {
+                let shallow_depth = SHALLOW_BY_DEPTH[usize::from(depth)];
+                for i in 0..20 {
+                    let shallow = (i - 10) * 2;
+                    let bias = if depth % 2 == 0 { 2 } else { -2 };
+                    let noise = if i % 2 == 0 { 2 } else { -2 };
+                    samples.push(Sample {
+                        exact: false,
+                        empties,
+                        depth,
+                        shallow_depth,
+                        shallow,
+                        deep: shallow + bias + noise,
+                    });
+                }
+            }
+        }
+        for i in 0..20 {
+            let shallow = (i - 10) * 2;
+            samples.push(Sample {
+                exact: true,
+                empties: 20,
+                depth: 20,
+                shallow_depth: 6,
+                shallow,
+                deep: shallow + if i % 2 == 0 { 2 } else { -2 },
+            });
+        }
+        let pfit = ParityFit {
+            slope: [1.0, 0.0, 0.0],
+            intercept: [0.0, 0.0, 0.0],
+            deviation: [4.0, 0.0, 0.0],
+            lambda: 10.0,
+        };
+        let formula = ExactFormula {
+            parity: [pfit, pfit],
+            last_empties: 20,
+            max_shallow: 6,
+        };
+        let (rules, report) = fit(&samples, &formula).unwrap();
+        let mid: Vec<&Rule> = rules.iter().filter(|r| !r.exact).collect();
+        assert!(!mid.is_empty());
+        for r in &mid {
+            assert_eq!(r.slope, 1.0);
+            assert_eq!(r.intercept, 0.0);
+            assert!(r.deviation > 0.0);
+        }
+        assert!(report.contains("slope 1.0 (fixed), intercept 0.0 (fixed)"));
     }
 }

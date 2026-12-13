@@ -236,6 +236,45 @@ impl OrientedNetwork {
         Ok(net)
     }
 
+    /// Quantized inference weightsを学習用フラット `f32`（`embeddings` `[states * 32]`, `heads` `[60 * HEAD_LEN]`）へ復元します。
+    #[cfg(feature = "tuning")]
+    pub fn to_f32(&self) -> (Vec<f32>, Vec<f32>) {
+        let l = self.architecture.layout();
+        let emb_inv = 1.0 / 128.0f32;
+        let mut emb = Vec::with_capacity(M3_EMB_I8_ROWS * 16);
+        match &self.storage {
+            EmbeddingStorage::Standalone(rows) => {
+                for row in rows.as_slice() {
+                    for &v in row {
+                        emb.push(f32::from(v) * emb_inv);
+                    }
+                }
+            }
+            EmbeddingStorage::Fused(slab) => {
+                for slot in slab.as_slice() {
+                    for &v in &slot.emb_lo {
+                        emb.push(f32::from(v) * emb_inv);
+                    }
+                    for &v in &slot.emb_hi {
+                        emb.push(f32::from(v) * emb_inv);
+                    }
+                }
+            }
+        }
+        let q_inv = 1.0 / (ORIENTED_Q_SCALE as f32);
+        let out_inv = 1.0 / ORIENTED_OUT_SCALE;
+        let mut heads = Vec::with_capacity(PHASE_COUNT * l.len);
+        for h in &self.heads {
+            for &v in &h[..l.output] {
+                heads.push(f32::from(v) * q_inv);
+            }
+            for &v in &h[l.output..l.len] {
+                heads.push(f32::from(v) * out_inv);
+            }
+        }
+        (emb, heads)
+    }
+
     fn pack_heads(a: OrientedArchitecture, heads: &[Vec<i16>]) -> Vec<PackedHead> {
         let l = a.layout();
         let src_inputs = M3_SOURCE_BLOCK * M3_DIRECTIONS;

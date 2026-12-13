@@ -446,6 +446,35 @@ impl PatternModel {
     pub fn oriented(&self) -> Option<&oriented::OrientedNetwork> {
         self.oriented.as_deref()
     }
+    /// 線形テーブル（パターン重み・モビリティ重み・バイアス）を学習用 `f32`（石差単位）へ復元します。
+    #[cfg(feature = "tuning")]
+    pub fn export_linear_f32(&self) -> (Vec<f32>, Vec<f32>, [f32; PHASE_COUNT]) {
+        let inv = 1.0 / 128.0f32;
+        let restored;
+        let flat_slice: &[i16] = if self.flat_weights.is_empty() {
+            restored = self
+                .oriented
+                .as_deref()
+                .and_then(oriented::OrientedNetwork::extract_linear_weights);
+            restored.as_ref().map_or(&[], HugeSlice::as_slice)
+        } else {
+            self.flat_weights.as_slice()
+        };
+        let lin_w: Vec<f32> = if flat_slice.is_empty() {
+            vec![0.0f32; PHASE_COUNT * TOTAL_PATTERN_WEIGHTS]
+        } else {
+            flat_slice.iter().map(|&v| f32::from(v) * inv).collect()
+        };
+        let mut mob_w = Vec::with_capacity(PHASE_COUNT * MOBILITY_WEIGHT_COUNT);
+        let mut bias_w = [0.0f32; PHASE_COUNT];
+        for (p, meta) in self.phase_meta.iter().enumerate() {
+            for &v in &meta.mobility {
+                mob_w.push(f32::from(v) * inv);
+            }
+            bias_w[p] = f32::from(meta.bias) * inv;
+        }
+        (lin_w, mob_w, bias_w)
+    }
     /// 全重みが 0 のダミーモデルを返します（ルール検証や探索テスト用であり、学習済み AI ではありません）。
     pub fn zero() -> Self {
         let flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);

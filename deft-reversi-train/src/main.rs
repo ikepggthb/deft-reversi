@@ -7,6 +7,7 @@
 //! モデルと校正パラメータを 1 ファイルにまとめる `pack` の各サブコマンドを提供します。
 
 mod convert;
+mod datagen;
 mod eval;
 mod model;
 mod mpc;
@@ -49,6 +50,12 @@ enum Command {
     Mpc(mpc::MpcArgs),
     /// モデルと ProbCut 校正パラメータを 1 ファイルにまとめて書き出す。
     Pack(mpc::PackArgs),
+    /// 序盤のユニーク正規形局面を全展開し、末端探索＋ボトムアップ伝播で `.dgen` と 8 手目シードを生成する。
+    GenerateOpening(datagen::GenerateOpeningArgs),
+    /// 8 手目シードから同時方式の自己対局を実行し、探索値・最終石差両持ちの `.dgen` シャードを生成する。
+    GenerateSelfplay(datagen::GenerateSelfplayArgs),
+    /// `.dgen` ファイル群を重複排除・リーク防止分割・ブレンドして学習用 `.rd` データセットを構築する。
+    BuildDataset(datagen::BuildDatasetArgs),
 }
 
 fn main() {
@@ -60,6 +67,9 @@ fn main() {
         Command::Eval(args) => eval::run(args),
         Command::Mpc(args) => mpc::run(args),
         Command::Pack(args) => mpc::pack(args),
+        Command::GenerateOpening(args) => datagen::run_generate_opening(args),
+        Command::GenerateSelfplay(args) => datagen::run_generate_selfplay(args),
+        Command::BuildDataset(args) => datagen::run_build_dataset(args),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");

@@ -1242,6 +1242,7 @@ version = "1.0.0-beta.1"
 dependencies = [
  "bincode",
  "clap",
+ "ctrlc",
  "deft_reversi_engine",
  "rand 0.8.8",
  "serde",

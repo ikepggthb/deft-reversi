@@ -22,3 +22,7 @@ deft-reversi-cli/problem/test.obf
 
 # Console self-play output from the workspace root.
 /self-play.txt
+
+# Local GCP Spot VM run configs (keep config.env.example tracked).
+tools/gcp-selfplay/config.env
+tools/gcp-selfplay/config.*.env

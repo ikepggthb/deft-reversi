@@ -940,6 +940,28 @@ M3HipState* m3_hip_create(
     return s;
 }
 
+int m3_hip_load_linear(
+    M3HipState* s,
+    const float* h_lin_w,
+    const float* h_mob_w,
+    float sq_prior
+) {
+    size_t lin_slots = (size_t)PHASE_COUNT * s->weight_count;
+    size_t mob_slots = (size_t)PHASE_COUNT * MOB_COUNT;
+    HIP_CHECK(hipMemcpy(s->d_lin_w, h_lin_w, lin_slots * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(s->d_mob_w, h_mob_w, mob_slots * sizeof(float), hipMemcpyHostToDevice));
+    if (sq_prior > 0.0f) {
+        std::vector<float> lsq(lin_slots, sq_prior);
+        std::vector<float> msq(mob_slots, sq_prior);
+        std::vector<float> bsq(PHASE_COUNT, sq_prior);
+        HIP_CHECK(hipMemcpy(s->d_lin_sq, lsq.data(), lin_slots * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(s->d_mob_sq, msq.data(), mob_slots * sizeof(float), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(s->d_bias_sq, bsq.data(), PHASE_COUNT * sizeof(float), hipMemcpyHostToDevice));
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    return 0;
+}
+
 int m3_hip_reset_epoch_stats(M3HipState* s) {
     HIP_CHECK(hipMemsetAsync(s->d_metrics, 0, 3 * sizeof(double), s->stream));
     HIP_CHECK(hipMemsetAsync(s->d_phase_out_sum, 0, PHASE_COUNT * sizeof(double), s->stream));

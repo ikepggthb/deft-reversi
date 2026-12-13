@@ -111,6 +111,13 @@ unsafe extern "C" {
         h_init_bias: *const f32,
     ) -> *mut M3HipState;
 
+    fn m3_hip_load_linear(
+        s: *mut M3HipState,
+        h_lin_w: *const f32,
+        h_mob_w: *const f32,
+        sq_prior: f32,
+    ) -> i32;
+
     fn m3_hip_reset_epoch_stats(s: *mut M3HipState) -> i32;
 
     fn m3_hip_train_superblock(
@@ -218,6 +225,15 @@ struct Args {
     /// Minimum 1-based epoch before early-stopping patience begins counting.
     #[arg(long, default_value_t = 8)]
     min_stop_epoch: u32,
+    /// Optional pre-trained `.dpr2` model to initialize weights from (fine-tuning mode; preserves unseen weights).
+    #[arg(long)]
+    init_model: Option<PathBuf>,
+    /// Initial Adagrad squared-gradient prior for linear weights when `--init-model` is set.
+    #[arg(long, default_value_t = 100.0)]
+    init_sq_prior: f32,
+    /// Number of evenly strided training positions per phase used to zero-center exported quantized phase biases (`0` = disabled).
+    #[arg(long, default_value_t = 4096)]
+    bias_cal_samples: usize,
 }
 
 fn parse_stones(s: &str) -> (u8, u8) {
@@ -379,6 +395,7 @@ struct ExportedParts {
     embeddings: Vec<[f32; PEN_DIM]>,
     phases: Vec<PatternPhase>,
     heads: Vec<Vec<f32>>,
+    bias_cal_max_before: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +404,8 @@ fn recenter_and_export(
     active_buckets: &[bool; M3_BUCKETS],
     shared: &[u32],
     shrink: f32,
+    preserve_unseen: bool,
+    cal_samples: Option<&[Vec<(Board, i8)>; PHASE_COUNT]>,
     phase_out_sum: &[f64],
     phase_out_cnt: &[u64],
     emb_flat: &[f32],
@@ -467,7 +486,9 @@ fn recenter_and_export(
             }
             for (i, &seen_u32) in emb_seen.iter().enumerate().skip(offset).take(size) {
                 let seen = seen_u32 as f32;
-                let keep = if seen + shrink > 0.0 {
+                let keep = if preserve_unseen {
+                    1.0
+                } else if seen + shrink > 0.0 {
                     seen / (seen + shrink)
                 } else {
                     0.0
@@ -492,7 +513,8 @@ fn recenter_and_export(
 
     // 3. Export 60 linear phases + 60 dense heads (copying nearest trained phase)
     let nearest = |p: usize| *trained.iter().min_by_key(|&&q| (p.abs_diff(q), q)).unwrap();
-    let mut phases = Vec::with_capacity(PHASE_COUNT);
+    let mut raw_phases: Vec<(Vec<i16>, [i16; MOBILITY_WEIGHT_COUNT], i16)> =
+        Vec::with_capacity(PHASE_COUNT);
     let mut heads = Vec::with_capacity(PHASE_COUNT);
     for p in 0..PHASE_COUNT {
         let q = nearest(p);
@@ -501,7 +523,9 @@ fn recenter_and_export(
             .map(|i| {
                 let idx = q_off + shared[i] as usize;
                 let seen = lin_seen[idx] as f32;
-                let w = if seen + shrink > 0.0 {
+                let w = if preserve_unseen {
+                    lin_w[idx]
+                } else if seen + shrink > 0.0 {
                     lin_w[idx] * seen / (seen + shrink)
                 } else {
                     0.0
@@ -512,31 +536,82 @@ fn recenter_and_export(
         let mq = q * MOBILITY_WEIGHT_COUNT;
         let mw = &mob_w[mq..mq + MOBILITY_WEIGHT_COUNT];
         let ms = &mob_seen[mq..mq + MOBILITY_WEIGHT_COUNT];
-        let targets = mobility_targets(mw, ms, shrink.max(1.0));
+        let targets = if preserve_unseen {
+            Vec::new()
+        } else {
+            mobility_targets(mw, ms, shrink.max(1.0))
+        };
         let mobility = std::array::from_fn(|i| {
-            let seen = ms[i] as f32;
-            let keep = if seen + shrink > 0.0 {
-                seen / (seen + shrink)
+            let w = if preserve_unseen {
+                mw[i]
             } else {
-                0.0
+                let seen = ms[i] as f32;
+                let keep = if seen + shrink > 0.0 {
+                    seen / (seen + shrink)
+                } else {
+                    0.0
+                };
+                targets[i] + (mw[i] - targets[i]) * keep
             };
-            let w = targets[i] + (mw[i] - targets[i]) * keep;
             (w * 128.0).round().clamp(i16::MIN.into(), i16::MAX.into()) as i16
         });
         let bias = (bias_w[q] * 128.0)
             .round()
             .clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-        phases.push(PatternPhase::from_flat(patterns, mobility, bias).unwrap());
+        raw_phases.push((patterns, mobility, bias));
         heads.push(heads_flat[q * HEAD_LEN..(q + 1) * HEAD_LEN].to_vec());
     }
 
+    let build_phases = |raw: &[(Vec<i16>, [i16; MOBILITY_WEIGHT_COUNT], i16)]| -> Vec<PatternPhase> {
+        raw.iter()
+            .map(|(pat, mob, bias)| PatternPhase::from_flat(pat.clone(), *mob, *bias).unwrap())
+            .collect()
+    };
+
+    let mut phases = build_phases(&raw_phases);
     let net = OrientedNetwork::from_f32(a, &embeddings, &heads).unwrap();
-    let model = Model::from_pattern(
+    let mut model = Model::from_pattern(
         PatternModel::new(phases.clone())
             .unwrap()
             .with_oriented(net)
             .unwrap(),
     );
+
+    // 4. Post-quantization per-phase bias zero-centering on evenly strided training samples.
+    //    Eliminates residual bias from shrink, int8/int16 quantization, and unshuffled end-of-epoch blocks.
+    let mut bias_cal_max_before = 0.0f64;
+    if let Some(samples) = cal_samples {
+        let pat = model.pattern();
+        let mut phase_err = [0.0f64; PHASE_COUNT];
+        for &q in trained {
+            let recs = &samples[q];
+            if recs.is_empty() {
+                continue;
+            }
+            let sum_err: f64 = recs
+                .iter()
+                .map(|&(board, target)| f64::from(pat.evaluate(&board)) - f64::from(target))
+                .sum();
+            let mean_err = sum_err / recs.len() as f64;
+            phase_err[q] = mean_err;
+            bias_cal_max_before = bias_cal_max_before.max(mean_err.abs());
+        }
+        for (p, slot) in raw_phases.iter_mut().enumerate() {
+            let q = nearest(p);
+            let delta = (phase_err[q] * 128.0).round() as i32;
+            slot.2 = (i32::from(slot.2) - delta).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                as i16;
+        }
+        phases = build_phases(&raw_phases);
+        let net2 = OrientedNetwork::from_f32(a, &embeddings, &heads).unwrap();
+        model = Model::from_pattern(
+            PatternModel::new(phases.clone())
+                .unwrap()
+                .with_oriented(net2)
+                .unwrap(),
+        );
+    }
+
     let mut bytes = Vec::new();
     model.write_to(&mut bytes).unwrap();
     ExportedParts {
@@ -545,6 +620,7 @@ fn recenter_and_export(
         embeddings,
         phases,
         heads,
+        bias_cal_max_before,
     }
 }
 
@@ -651,6 +727,7 @@ fn main() {
     let mut files: Vec<(u8, File, u64)> = Vec::new();
     let mut init_bias = [0.0f32; PHASE_COUNT];
     let mut trained = Vec::new();
+    let mut cal_samples: [Vec<(Board, i8)>; PHASE_COUNT] = std::array::from_fn(|_| Vec::new());
     let mut tmp_buf = Vec::new();
     for s in s_lo..=s_hi {
         let path = rd_path(&args.data, s, "train");
@@ -662,43 +739,87 @@ fn main() {
             continue;
         }
         let mut f = File::open(&path).unwrap();
-        let sample = rd_read_slice(&mut f, 0, args.block_records.min(n as usize), &mut tmp_buf);
-        let mean =
-            sample.iter().map(|r| f64::from(r.value)).sum::<f64>() / sample.len().max(1) as f64;
         let p = s as usize - 4;
-        init_bias[p] = mean as f32;
+        // Sample evenly across the entire file (16 chunks) so unshuffled `.rd` files still give an unbiased mean & calibration set.
+        let target_cal = args.bias_cal_samples.max(256).min(n as usize);
+        let chunks = 16usize.min(target_cal);
+        let per_chunk = target_cal.div_ceil(chunks);
+        let mut mean_sum = 0.0f64;
+        let mut mean_cnt = 0usize;
+        for c in 0..chunks {
+            let start = if chunks > 1 && n as usize > per_chunk {
+                ((n as usize - per_chunk) * c) / (chunks - 1)
+            } else {
+                0
+            } as u64;
+            let take = per_chunk.min((n - start) as usize);
+            let slice = rd_read_slice(&mut f, start, take, &mut tmp_buf);
+            for r in slice {
+                mean_sum += f64::from(r.value);
+                mean_cnt += 1;
+                if args.bias_cal_samples > 0
+                    && cal_samples[p].len() < args.bias_cal_samples
+                    && let Some(board) = Board::from_bits(r.player, r.opponent)
+                {
+                    cal_samples[p].push((board, r.value));
+                }
+            }
+        }
+        init_bias[p] = (mean_sum / mean_cnt.max(1) as f64) as f32;
         trained.push(p);
         files.push((s, f, n));
     }
     assert!(!files.is_empty(), "no training records found");
 
-    // Initialize network weights identically to CPU oriented.rs (`zero_init_emb = true`)
-    let mut rng = StdRng::seed_from_u64(args.seed);
     let a = OrientedArchitecture::Direct128PwB6W2_16;
-    let l = a.layout();
-    let mut base_head = vec![0.0f32; HEAD_LEN];
-    let bound = 0.5 * (6.0 / (3 + M3_BLOCK) as f32).sqrt();
-    for x in &mut base_head[..l.b1] {
-        *x = rng.gen_range(-bound..bound);
-    }
-    base_head[l.b1..l.w2].fill(0.35);
-    let b2 = (6.0 / (M3_SOURCE * M3_DIRS + M3_SECOND) as f32).sqrt();
-    for x in &mut base_head[l.w2..l.b2] {
-        *x = rng.gen_range(-b2..b2);
-    }
-    for x in &mut base_head[l.output..l.bias] {
-        *x = rng.gen_range(-0.25..0.25);
-    }
-    let mut init_heads = Vec::with_capacity(PHASE_COUNT * HEAD_LEN);
-    for _ in 0..PHASE_COUNT {
-        init_heads.extend_from_slice(&base_head);
-    }
-
     let emb_states = NN_WEIGHT_COUNT * M3_BUCKETS;
-    let mut init_emb = vec![0.0f32; emb_states * M3_BLOCK];
-    for x in &mut init_emb {
-        *x = rng.gen_range(-0.02..0.02);
-    }
+    let preserve_unseen = args.init_model.is_some();
+    let (init_emb, init_heads, init_lin_pair, init_model_loaded) =
+        if let Some(init_path) = &args.init_model {
+            let loaded = Model::weights_from_file(init_path)
+                .unwrap_or_else(|e| panic!("failed to load --init-model {}: {e}", init_path.display()));
+            let pat = loaded.pattern();
+            let oriented = pat
+                .oriented()
+                .expect("--init-model must contain an OPN3/M3 oriented network");
+            let (emb, heads) = oriented.to_f32();
+            let (lin_w, mob_w, bias_w) = pat.export_linear_f32();
+            assert_eq!(emb.len(), emb_states * M3_BLOCK);
+            assert_eq!(heads.len(), PHASE_COUNT * HEAD_LEN);
+            init_bias = bias_w;
+            eprintln!(
+                "Initialized weights from {} (init_sq_prior={})",
+                init_path.display(),
+                args.init_sq_prior
+            );
+            (emb, heads, Some((lin_w, mob_w)), Some(loaded))
+        } else {
+            let mut rng = StdRng::seed_from_u64(args.seed);
+            let a = OrientedArchitecture::Direct128PwB6W2_16;
+            let l = a.layout();
+            let mut base_head = vec![0.0f32; HEAD_LEN];
+            let bound = 0.5 * (6.0 / (3 + M3_BLOCK) as f32).sqrt();
+            for x in &mut base_head[..l.b1] {
+                *x = rng.gen_range(-bound..bound);
+            }
+            base_head[l.b1..l.w2].fill(0.35);
+            let b2 = (6.0 / (M3_SOURCE * M3_DIRS + M3_SECOND) as f32).sqrt();
+            for x in &mut base_head[l.w2..l.b2] {
+                *x = rng.gen_range(-b2..b2);
+            }
+            for x in &mut base_head[l.output..l.bias] {
+                *x = rng.gen_range(-0.25..0.25);
+            }
+            let mut heads = Vec::with_capacity(PHASE_COUNT * HEAD_LEN);
+            for _ in 0..PHASE_COUNT {
+                heads.extend_from_slice(&base_head);
+            }
+            let mut emb = vec![0.0f32; emb_states * M3_BLOCK];
+            for x in &mut emb {
+                *x = rng.gen_range(-0.02..0.02);
+            }
+            (emb, heads, None, None)
+        };
 
     let mirror = mirror_weights();
     let shared: Vec<u32> = (0..mirror.len() as u32)
@@ -727,6 +848,12 @@ fn main() {
         )
     };
     assert!(!hip.is_null(), "m3_hip_create failed");
+    if let Some((lin_w, mob_w)) = init_lin_pair {
+        let rc = unsafe {
+            m3_hip_load_linear(hip, lin_w.as_ptr(), mob_w.as_ptr(), args.init_sq_prior)
+        };
+        assert_eq!(rc, 0, "m3_hip_load_linear failed");
+    }
     drop(init_emb);
     drop(init_heads);
 
@@ -766,6 +893,17 @@ fn main() {
     let mut best_emb: [Vec<[f32; PEN_DIM]>; M3_BUCKETS] = std::array::from_fn(|_| Vec::new());
     let mut best_phases: [Vec<PatternPhase>; M3_BUCKETS] = std::array::from_fn(|_| Vec::new());
     let mut best_heads: [Vec<Vec<f32>>; M3_BUCKETS] = std::array::from_fn(|_| Vec::new());
+
+    if let (Some(vb), Some(init_m)) = (&val_buckets, &init_model_loaded) {
+        let stats = eval_buckets(init_m, vb);
+        let mut summary = String::new();
+        for (b, &(b_mae, b_rmse, cnt)) in stats.iter().enumerate() {
+            if cnt > 0 {
+                summary.push_str(&format!(" b{b}:{b_mae:.3}/{b_rmse:.3}"));
+            }
+        }
+        eprintln!("epoch 0 (init-model) val-buckets:{summary}");
+    }
 
     for ep in 0..args.epochs {
         if active_buckets.iter().all(|&x| !x) {
@@ -944,11 +1082,14 @@ fn main() {
             0
         );
 
+        let cal_ref = (args.bias_cal_samples > 0).then_some(&cal_samples);
         let exported = recenter_and_export(
             &trained,
             &active_buckets,
             &shared,
             args.shrink,
+            preserve_unseen,
+            cal_ref,
             &phase_out_sum,
             &phase_out_cnt,
             &h_emb,
@@ -985,11 +1126,12 @@ fn main() {
         let mae = metrics[0] / samples.max(1.0);
         let loss = metrics[1] / samples.max(1.0);
         eprintln!(
-            "epoch {} samples {:.0} train_MAE {:.6} loss {:.6} elapsed {:.2}s ({:.2}M samples/s)",
+            "epoch {} samples {:.0} train_MAE {:.6} loss {:.6} bias_cal_max_before {:.3} elapsed {:.2}s ({:.2}M samples/s)",
             ep + 1,
             samples,
             mae,
             loss,
+            exported.bias_cal_max_before,
             dt,
             samples / dt / 1e6
         );
