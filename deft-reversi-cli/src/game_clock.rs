@@ -79,9 +79,9 @@ impl Budget {
                 (pool.as_secs_f64() * (current_w / total_w)).min(pool.as_secs_f64()),
             )
         };
-        // 将来の予算の半分以上を残す範囲で、最大 1.5 手番分まで前借りして `hard` 上限とする（`hard = 2.5 * share`）。
+        // 将来の予算の半分以上を残す範囲で、最大 2 手番分まで前借りして `hard` 上限とする。
         // すでに差し引いた終盤完全読み用の確保時間はそのまま維持される。
-        let borrow = (share.saturating_mul(3) / 2).min(pool.saturating_sub(share) / 2);
+        let borrow = share.saturating_mul(2).min(pool.saturating_sub(share) / 2);
         let hard = share.saturating_add(borrow).min(cap);
         Self {
             soft: share.min(hard),
@@ -89,17 +89,11 @@ impl Budget {
         }
     }
 
-    /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` 目標と `hard` 上限を
-    /// 同じ比率で緩やかに短縮する（過度な早期打ち切りを防ぐため下限を元の 75% とし、`hard / soft` 比を維持する）。
+    /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` 目標を緩やかに短縮する
+    /// （`hard` 上限は維持し、過度な早期打ち切りを防ぐため下限を元の 75% とする）。
     pub fn with_ponder_hit(mut self, ponder_elapsed: Duration) -> Self {
-        let old_soft = self.soft;
-        let min_soft = old_soft.saturating_mul(3) / 4;
-        let new_soft = old_soft.saturating_sub(ponder_elapsed / 4).max(min_soft);
-        if !old_soft.is_zero() && new_soft < old_soft {
-            let scale = new_soft.as_secs_f64() / old_soft.as_secs_f64();
-            self.hard = Duration::from_secs_f64(self.hard.as_secs_f64() * scale).max(new_soft);
-        }
-        self.soft = new_soft;
+        let min_soft = self.soft.saturating_mul(3) / 4;
+        self.soft = self.soft.saturating_sub(ponder_elapsed / 4).max(min_soft);
         self
     }
 
@@ -670,18 +664,18 @@ mod tests {
     }
 
     #[test]
-    fn ponder_hit_trims_soft_and_hard_proportionally() {
+    fn ponder_hit_trims_soft_budget_without_lowering_hard_cap() {
         let ms = Duration::from_millis;
         let base = Budget {
             soft: ms(2000),
-            hard: ms(5000),
+            hard: ms(4000),
         };
         let partial = base.with_ponder_hit(ms(1000));
         assert_eq!(partial.soft, ms(1750));
-        assert_eq!(partial.hard, ms(4375));
+        assert_eq!(partial.hard, ms(4000));
         let capped = base.with_ponder_hit(ms(10_000));
         assert_eq!(capped.soft, ms(1500));
-        assert_eq!(capped.hard, ms(3750));
+        assert_eq!(capped.hard, ms(4000));
     }
 
     #[test]
