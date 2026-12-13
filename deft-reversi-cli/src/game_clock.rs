@@ -1,20 +1,32 @@
-//! 1 局全体の持ち時間配分と、反復深化の次段階コスト予測による探索打ち切り制御モジュール。
+//! 1 局全体の持ち時間配分と、Edax / Neural Reversi 型の探索打ち切り制御モジュール。
 //!
 //! 通信遅延や応答マージンなどのプロトコル固有の余裕時間は呼び出し側（`gtp` や `flipsight`）が
-//! 差し引いたうえで [`Budget::new`] に渡す。
+//! 差し引いたうえで [`Budget::for_threads`] に渡す。
+//!
+//! ## 時間制御の仕組み（モデル非依存）
+//! 各手番には 3 つの時間上限を与える：
+//! - `soft`: 平常時に次の反復へ進むかを判断する基準時間（中盤は `soft` の 55%、終盤は 75% を目安に反復を終了）
+//! - `max`: 平常時に反復の**途中であっても**打ち切る上限時間（基準時間の 2 倍。先読み的中時の 10〜17 秒暴走を防ぐ）
+//! - `hard`: 最善手変更や評価急落（3 石以上）が起きたときだけ段階的に延長できる絶対上限（基準時間の 3 倍）
+//!
+//! 次段階のコスト倍率テーブルを持たないため、評価モデル・スレッド数・持ち時間が変わっても再調整が不要になる。
 
 use crate::stop;
 use deft_reversi_engine::{
     Action, Engine, EngineError, Goal, Position, Progress, ResultKind, SearchRequest, SearchResult,
-    Selectivity, StopReason,
+    StopReason,
 };
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// 1 手分の探索時間予算。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Budget {
-    /// 平常時の目標時間。最善手が揺らいでいるときは `hard` を上限に延長を許す。
+    /// 平常時に次の反復へ進むかを判断する基準時間。
     pub soft: Duration,
+    /// 平常時に反復の途中でも打ち切る上限時間。最善手変更・評価急落時のみ `hard` へ延長する。
+    pub max: Duration,
     /// いかなる場合も超えてはならない絶対上限時間。
     pub hard: Duration,
 }
@@ -83,28 +95,30 @@ impl Budget {
         // すでに差し引いた終盤完全読み用の確保時間はそのまま維持される。
         let borrow = share.saturating_mul(2).min(pool.saturating_sub(share) / 2);
         let hard = share.saturating_add(borrow).min(cap);
-        Self {
-            soft: share.min(hard),
-            hard,
-        }
+        let soft = share.min(hard);
+        // 平常時の途中打ち切り上限は `2 * share`（`hard` 以内）。
+        // これにより静かな局面での 3 倍・4 倍暴走を防ぎつつ、異常時は `hard` まで延長できる余地を残す。
+        let max = share.saturating_mul(2).min(hard);
+        Self { soft, max, hard }
     }
 
     /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` 目標を緩やかに短縮する
-    /// （`hard` 上限は維持し、過度な早期打ち切りを防ぐため下限を元の 75% とする）。
+    /// （平常時の途中打ち切り上限 `max` と絶対上限 `hard` は維持し、過度な早期打ち切りを防ぐため下限を元の 75% とする）。
     pub fn with_ponder_hit(mut self, ponder_elapsed: Duration) -> Self {
         let min_soft = self.soft.saturating_mul(3) / 4;
         self.soft = self.soft.saturating_sub(ponder_elapsed / 4).max(min_soft);
         self
     }
 
-    /// 前の探索や先読みが使えない初手（冷えた置換表）では、`soft` 目標を 2 倍へ引き上げる
-    /// （`hard` 上限を超えない範囲でクランプする）。
+    /// 前の探索や先読みが使えない初手（冷えた置換表）では、`soft` 目標を 2 倍へ引き上げ、
+    /// 平常時の途中打ち切り上限 `max` も初手向けに余裕を持たせる（`hard` 上限を超えない範囲でクランプする）。
     pub fn with_cold_start(mut self) -> Self {
         self.soft = self.soft.saturating_mul(2).min(self.hard);
+        self.max = (self.soft.saturating_mul(4) / 3).min(self.hard).max(self.soft);
         self
     }
 
-    /// 予算 `self` に従って反復深化探索を実行し、次段階が予算を超えると予測した時点で停止する。
+    /// 予算 `self` に従って反復深化探索を実行し、時間制御ルールに従って停止する。
     pub fn search(
         self,
         engine: &mut Engine,
@@ -134,24 +148,91 @@ impl Budget {
         }
         let handle = request.stop_handle();
         let _armed = stop::arm(handle.clone());
-        let mut forecast = Forecast {
-            empties: pos.empty_count(),
-            ..Forecast::default()
-        };
-        let mut forecast_stopped = false;
-        let mut result = engine.search_with(pos, &request, |p| {
-            report(p);
-            if forecast.stop(p.elapsed, p.kind, p.next, p.best_move, p.score, self) {
-                forecast_stopped = true;
-                handle.stop();
+        let mut controller = TimeController::new(self);
+        let start = Instant::now();
+        let watchdog = (
+            Mutex::new(WatchdogState {
+                deadline: start.checked_add(self.max).unwrap_or(start),
+                // 先読みや置換表の暫定手が使える場合は開始時点から `max` 締切を有効化する。
+                // 冷えた探索では最低 1 反復完了するまで `max` 締切を保留し、未探索手での返却を防ぐ。
+                armed: reuse_pv,
+                fired: false,
+                done: false,
+            }),
+            Condvar::new(),
+        );
+        let mut stopped_by_clock = false;
+
+        let search_result = thread::scope(|scope| {
+            if self.max < self.hard {
+                let wd = &watchdog;
+                let stop_handle = handle.clone();
+                scope.spawn(move || {
+                    let (lock, cvar) = wd;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !guard.done {
+                        if !guard.armed {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        let now = Instant::now();
+                        if now >= guard.deadline {
+                            guard.fired = true;
+                            drop(guard);
+                            stop_handle.stop();
+                            return;
+                        }
+                        let wait = guard.deadline.saturating_duration_since(now);
+                        let (next, _) = cvar
+                            .wait_timeout(guard, wait)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next;
+                    }
+                });
             }
-        })?;
-        // 予測停止も Ctrl-C と同じ StopHandle で止めるため、ログで区別できるよう TimeLimit へ変換する。
-        if forecast_stopped && result.stop_reason == StopReason::Requested {
+
+            let res = engine.search_with(pos, &request, |p| {
+                report(p);
+                let decision =
+                    controller.on_progress(p.elapsed, p.kind, p.next, p.best_move, p.score);
+                if self.max < self.hard {
+                    let (lock, cvar) = &watchdog;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.armed = true;
+                    guard.deadline = start.checked_add(decision.deadline).unwrap_or(start);
+                    cvar.notify_one();
+                }
+                if decision.stop {
+                    stopped_by_clock = true;
+                    handle.stop();
+                }
+            });
+
+            {
+                let (lock, cvar) = &watchdog;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.done = true;
+                cvar.notify_one();
+            }
+            res
+        });
+
+        let mut result = search_result?;
+        let watchdog_fired = watchdog.0.lock().unwrap_or_else(|e| e.into_inner()).fired;
+        // 内部時間制御による停止も Ctrl-C と同じ StopHandle を使うため、ログ上は TimeLimit へ揃える。
+        if (stopped_by_clock || watchdog_fired) && result.stop_reason == StopReason::Requested {
             result.stop_reason = StopReason::TimeLimit;
         }
         Ok(result)
     }
+}
+
+/// 途中打ち切り用ウォッチドッグスレッドと探索コールバック間で共有する状態。
+struct WatchdogState {
+    deadline: Instant,
+    armed: bool,
+    fired: bool,
+    done: bool,
 }
 
 /// 予算を組めないほど残り時間が短いときに使う 2 手読み探索。
@@ -161,173 +242,154 @@ pub(crate) fn reflex(engine: &mut Engine, pos: Position) -> Result<SearchResult,
     engine.search(pos, &SearchRequest::new(Goal::Depth(2)).skip_pv_recovery())
 }
 
-/// 反復深化の各段階の所要時間と最善手・評価値の変化を追跡し、次段階に進むべきかを判定する状態。
-#[derive(Default)]
-struct Forecast {
-    empties: u8,
-    elapsed: Duration,
+/// 評価急落（石数差）とみなして延長を発動するしきい値。
+const SCORE_DROP_THRESHOLD: i32 = 3;
+/// 1 手番あたりの最大段階延長ステップ数（最善手変更で 1、評価急落で 2 消費）。
+const MAX_EXTENSION_STEPS: u8 = 4;
+/// 中盤反復で次の段階へ進むかの基準比率（`soft` に対する割合。Edax の `mini/maxi ≈ 1/3` に相当）。
+const CONTINUE_RATIO_MIDGAME: f64 = 0.38;
+/// 終盤反復で次の段階へ進むかの基準比率（`soft` に対する割合）。
+const CONTINUE_RATIO_ENDGAME: f64 = 0.45;
+
+/// 1 段階完了時の時間制御判定結果。
+#[derive(Clone, Copy, Debug)]
+struct Decision {
+    /// 次の段階へ進まず、ここで探索を終了すべきなら `true`。
+    stop: bool,
+    /// 反復の途中であっても必ず打ち切る現在の締切時間（探索開始からの経過時間）。
+    deadline: Duration,
+}
+
+/// 反復深化中の最善手安定性と評価変化を追跡し、継続可否と動的締切（`current_max`）を決める制御器。
+struct TimeController {
+    budget: Budget,
+    current_max: Duration,
+    extension_steps: u8,
     best: Option<Action>,
     last_score: Option<i32>,
-    instability: f64,
     stable_steps: u32,
 }
 
-impl Forecast {
-    /// 反復が 1 段階完了したときに、次の段階 `next` が予算を超える見込みなら `true` を返す。
-    fn stop(
+impl TimeController {
+    fn new(budget: Budget) -> Self {
+        Self {
+            budget,
+            current_max: budget.max.min(budget.hard),
+            extension_steps: 0,
+            best: None,
+            last_score: None,
+            stable_steps: 0,
+        }
+    }
+
+    /// 1 段階の探索が完了したときに呼び出し、次段階への継続可否と更新後の動的締切を返す。
+    fn on_progress(
         &mut self,
         elapsed: Duration,
         kind: ResultKind,
         next: Option<ResultKind>,
         best: Option<Action>,
         score: i32,
-        budget: Budget,
-    ) -> bool {
-        let cost = elapsed.saturating_sub(self.elapsed);
-        let growth = next.map(|next| self.growth(kind, next));
-        let changed = self.best.is_some() && self.best != best;
+    ) -> Decision {
         let meaningful = match kind {
             ResultKind::Depth { depth, .. } => depth >= 8,
             ResultKind::Endgame { .. } => true,
         };
-        let score_drop = meaningful && self.last_score.is_some_and(|prev| score <= prev - 3);
-        // 評価値の急落（3 石以上）は最善手変更以上に危険なため大きく延長し、
-        // 同じ手が安定して連続一致したときは目標時間を縮めて持ち時間を貯金する。
+        let pv_changed = meaningful && self.best.is_some() && self.best != best;
+        let score_drop =
+            meaningful && self.last_score.is_some_and(|prev| score <= prev - SCORE_DROP_THRESHOLD);
+
+        let mut extended_for_drop = false;
         if score_drop {
-            self.instability = self.instability.max(1.5);
             self.stable_steps = 0;
-        } else if changed {
-            self.instability = self.instability.max(1.0);
+            extended_for_drop = self.extend(2);
+        } else if pv_changed {
             self.stable_steps = 0;
-        } else {
-            self.instability *= 0.5;
-            if self.best.is_some() && meaningful {
-                self.stable_steps = self.stable_steps.saturating_add(1);
-            }
+            self.extend(1);
+        } else if meaningful && self.best.is_some() {
+            self.stable_steps = self.stable_steps.saturating_add(1);
         }
-        self.best = best;
-        self.last_score = Some(score);
-        self.elapsed = elapsed;
-        // 最終段階が完了した場合は、もう予測すべき次段階がない。
-        let Some(growth) = growth else {
-            return false;
+
+        if best.is_some() {
+            self.best = best;
+        }
+        if meaningful {
+            self.last_score = Some(score);
+        }
+
+        // 最終段階が完了した場合はもう次の反復がない。
+        if next.is_none() {
+            return Decision {
+                stop: false,
+                deadline: self.current_max,
+            };
+        }
+
+        // すでに現在の締切を超えていれば次段階へ進まない。
+        if elapsed >= self.current_max {
+            return Decision {
+                stop: true,
+                deadline: self.current_max,
+            };
+        }
+
+        // 評価急落で延長が認められた直後は、確認のための再探索を最低 1 回は開始する。
+        if extended_for_drop {
+            return Decision {
+                stop: false,
+                deadline: self.current_max,
+            };
+        }
+
+        let base_ratio = match next {
+            Some(ResultKind::Endgame { .. }) => CONTINUE_RATIO_ENDGAME,
+            _ => CONTINUE_RATIO_MIDGAME,
         };
         let stability_scale = match self.stable_steps {
             0..=1 => 1.0,
             2 => 0.92,
-            3 => 0.84,
-            _ => 0.76,
+            3 => 0.86,
+            _ => 0.80,
         };
-        let target = budget.soft.as_secs_f64() * (stability_scale + self.instability);
-        let predicted = elapsed.as_secs_f64() + cost.as_secs_f64() * growth;
-        predicted > target.min(budget.hard.as_secs_f64())
-    }
+        let extension_scale = if !self.budget.max.is_zero() {
+            (self.current_max.as_secs_f64() / self.budget.max.as_secs_f64()).max(1.0)
+        } else {
+            1.0
+        };
+        let continue_limit = (self.budget.soft.as_secs_f64()
+            * base_ratio
+            * stability_scale
+            * extension_scale)
+            .min(self.current_max.as_secs_f64());
 
-    /// 段階 `kind` から次の段階 `next` へ進む際の推定コスト倍率を返す。
-    fn growth(&self, kind: ResultKind, next: ResultKind) -> f64 {
-        let empties = f64::from(self.empties);
-        match (kind, next) {
-            (ResultKind::Depth { depth, .. }, ResultKind::Depth { depth: deeper, .. }) => {
-                // 中盤の 2 手あたり伸び率は実測で深さによらず約 2.0〜2.5 倍で推移し、
-                // 直前 1 段階だけの比率（cost / last_cost）は置換表ヒットや再探索の反動で逆相関になるため
-                // 固定倍率を使う。
-                MIDGAME_PER_TWO_PLIES.powf(f64::from(deeper.saturating_sub(depth)) / 2.0)
-            }
-            // 最初の終盤ステージは終局まで読み切るため、直前の中盤探索より大幅に重くなる。
-            (
-                ResultKind::Depth { .. },
-                ResultKind::Endgame {
-                    selectivity: Selectivity::Full,
-                },
-            ) => ENTRY.at(empties) * EXACT.at(empties),
-            (ResultKind::Depth { .. }, ResultKind::Endgame { .. }) => ENTRY.at(empties),
-            (
-                ResultKind::Endgame { .. },
-                ResultKind::Endgame {
-                    selectivity: Selectivity::Full,
-                },
-            ) => EXACT.at(empties),
-            // 同じ終盤深さをより高い MPC 信頼度で再探索する段階。
-            // 空きマスが多い帯（32 空き以上）ほど選択率引き上げの倍率が高くなる。
-            (
-                ResultKind::Endgame { .. },
-                ResultKind::Endgame {
-                    selectivity: Selectivity::Percent99,
-                },
-            ) => STAGE_99.at(empties),
-            (
-                ResultKind::Endgame { .. },
-                ResultKind::Endgame {
-                    selectivity: Selectivity::Percent98,
-                },
-            ) => STAGE_98.at(empties),
-            (ResultKind::Endgame { .. }, ResultKind::Endgame { .. }) => STAGE_95.at(empties),
-            // 計画上、終盤から中盤へ戻ることはないが、万一戻った場合に備えて安全な倍率を返す。
-            (ResultKind::Endgame { .. }, ResultKind::Depth { .. }) => ENTRY.at(empties),
+        Decision {
+            stop: elapsed.as_secs_f64() >= continue_limit,
+            deadline: self.current_max,
         }
     }
-}
 
-/// 空きマス数に応じて幾何級数的に増加し、下限 `floor` を下回らないコスト倍率モデル。
-struct Ratio {
-    floor: f64,
-    base: f64,
-    pivot: f64,
-    per_empty: f64,
-}
-
-impl Ratio {
-    /// 空きマス数 `empties` における推定コスト倍率を返す。
-    fn at(&self, empties: f64) -> f64 {
-        (self.base * self.per_empty.powf(empties - self.pivot)).max(self.floor)
+    /// 残りの延長余地（`hard - current_max`）から `steps` 段階ぶん `current_max` を引き上げる。
+    fn extend(&mut self, steps: u8) -> bool {
+        if self.extension_steps >= MAX_EXTENSION_STEPS || self.current_max >= self.budget.hard {
+            return false;
+        }
+        let remaining_steps = u32::from(MAX_EXTENSION_STEPS - self.extension_steps);
+        let consume = u32::from(steps).min(remaining_steps);
+        let reserve = self.budget.hard.saturating_sub(self.current_max);
+        let add = reserve.saturating_mul(consume) / remaining_steps;
+        if add.is_zero() {
+            return false;
+        }
+        self.current_max = self.current_max.saturating_add(add).min(self.budget.hard);
+        self.extension_steps = self.extension_steps.saturating_add(consume as u8);
+        true
     }
 }
-
-// 冷えた置換表（probe、1/4 スレッド）および実戦（`trace` 機能付き GTP）で計測した中央値に基づく倍率。
-// `soft` 目標は、上振れ時に `hard` 上限まで許容できるよう余裕を持たせてある。
-// スレッド数を変えても中央値はほとんど変化しない。
-/// 中盤探索の 2 手あたりコスト倍率（FlipSight 実戦ログの深さ別中央値および誤差最小化から設定）。
-const MIDGAME_PER_TWO_PLIES: f64 = 2.5;
-/// 最終中盤深さ → 最初の終盤ステージのコスト倍率（20〜31 空きで約 4.4 倍、空きが少なく置換表が温まっていればより小さい）。
-const ENTRY: Ratio = Ratio {
-    floor: 2.0,
-    base: 4.4,
-    pivot: 24.0,
-    per_empty: 1.06,
-};
-/// 最後の選択的終盤ステージ（99%）→ 完全読みのコスト倍率（実戦 378 局中央値: 24〜27 空きで約 12 倍、28〜31 空きで約 23 倍）。
-const EXACT: Ratio = Ratio {
-    floor: 1.5,
-    base: 5.5,
-    pivot: 22.0,
-    per_empty: 1.20,
-};
-/// 選択的終盤 85% → 95% のコスト倍率（実戦中央値: 28〜31 空きで 1.4〜2.0 倍、32〜35 空きで 2.8 倍、36〜39 空きで 8.9 倍、40〜43 空きで 16.7 倍）。
-const STAGE_95: Ratio = Ratio {
-    floor: 1.25,
-    base: 1.6,
-    pivot: 30.0,
-    per_empty: 1.24,
-};
-/// 選択的終盤 95% → 98% のコスト倍率（実戦中央値: 28〜31 空きで 1.1〜1.2 倍、32〜35 空きで 2.0〜3.7 倍、36〜39 空きで 4.6〜9.1 倍）。
-const STAGE_98: Ratio = Ratio {
-    floor: 1.15,
-    base: 1.3,
-    pivot: 30.0,
-    per_empty: 1.22,
-};
-/// 選択的終盤 98% → 99% のコスト倍率（実戦中央値: 28〜31 空きで 1.0 倍、32〜35 空きで 1.1〜1.3 倍、36〜39 空きで 1.6〜5.7 倍）。
-const STAGE_99: Ratio = Ratio {
-    floor: 1.05,
-    base: 1.1,
-    pivot: 30.0,
-    per_empty: 1.15,
-};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deft_reversi_engine::{Color, EngineOptions, Model, PatternModel};
+    use deft_reversi_engine::{Color, EngineOptions, Model, PatternModel, Selectivity};
 
     /// Final disc difference for `me` under best play from both sides.
     fn exact(pos: Position, me: Color) -> i32 {
@@ -345,6 +407,17 @@ mod tests {
         } else {
             values.min().unwrap()
         }
+    }
+
+    const fn depth(d: u8) -> ResultKind {
+        ResultKind::Depth {
+            depth: d,
+            selectivity: Selectivity::Percent83,
+        }
+    }
+
+    const fn stage(selectivity: Selectivity) -> ResultKind {
+        ResultKind::Endgame { selectivity }
     }
 
     #[test]
@@ -398,170 +471,130 @@ mod tests {
     }
 
     #[test]
-    fn move_change_can_extend_soft_target_only_within_the_cap() {
-        let ms = Duration::from_millis;
-        let decision = |mv: &str, hard| {
-            let mut forecast = Forecast {
-                elapsed: ms(10),
-                best: Some("d3".parse().unwrap()),
-                ..Forecast::default()
-            };
-            // Last step took 10 ms. The projected completion at 45 ms lies
-            // beyond the normal 32 ms share.
-            forecast.stop(
-                ms(20),
-                ResultKind::Depth {
-                    depth: 10,
-                    selectivity: Selectivity::Percent83,
-                },
-                Some(ResultKind::Depth {
-                    depth: 12,
-                    selectivity: Selectivity::Percent83,
-                }),
-                Some(mv.parse().unwrap()),
-                0,
-                Budget {
-                    soft: ms(32),
-                    hard: ms(hard),
-                },
-            )
-        };
-        assert!(decision("d3", 60));
-        assert!(!decision("c4", 60));
-        assert!(decision("c4", 35));
-    }
-
-    #[test]
-    fn a_recent_reversal_keeps_some_time_for_confirmation() {
+    fn pv_change_extends_deadline_and_allows_confirmation_within_hard_cap() {
         let ms = Duration::from_millis;
         let budget = Budget {
-            soft: ms(32),
-            hard: ms(64),
+            soft: ms(1000),
+            max: ms(2000),
+            hard: ms(3000),
         };
-        let depth = |depth| ResultKind::Depth {
-            depth,
-            selectivity: Selectivity::Percent83,
-        };
-        let mut forecast = Forecast::default();
         let first = Some("d3".parse().unwrap());
         let second = Some("c4".parse().unwrap());
-        let next = |d: u8| Some(depth(d + 2));
-        assert!(!forecast.stop(ms(4), depth(6), next(6), first, 0, budget));
-        assert!(!forecast.stop(ms(10), depth(8), next(8), second, 0, budget));
-        // 20 + 10 * 2.5 = 45 ms exceeds the ordinary 32 ms share, but fits
-        // after a single confirmation of the new best move (target 48 ms).
-        assert!(!forecast.stop(ms(20), depth(10), next(10), second, 0, budget));
-        assert!(forecast.stop(ms(35), depth(12), next(12), second, 0, budget));
+
+        // Stable move stops once elapsed reaches 38% of soft (380 ms).
+        let mut stable = TimeController::new(budget);
+        assert!(!stable.on_progress(ms(100), depth(8), Some(depth(10)), first, 0).stop);
+        let d_stable = stable.on_progress(ms(400), depth(10), Some(depth(12)), first, 0);
+        assert!(d_stable.stop);
+        assert_eq!(d_stable.deadline, ms(2000));
+
+        // PV change at 400 ms extends deadline from 2000 ms to 2250 ms and raises
+        // continue_limit to 380 * (2250 / 2000) = 427.5 ms, allowing confirmation.
+        let mut flipped = TimeController::new(budget);
+        assert!(!flipped.on_progress(ms(100), depth(8), Some(depth(10)), first, 0).stop);
+        let d_flip = flipped.on_progress(ms(400), depth(10), Some(depth(12)), second, 0);
+        assert!(!d_flip.stop);
+        assert_eq!(d_flip.deadline, ms(2250));
     }
 
-    const fn stage(selectivity: Selectivity) -> ResultKind {
-        ResultKind::Endgame { selectivity }
-    }
-
-    /// Whether a forecast whose last midgame step took 6 ms (ending at 12 ms)
-    /// stops before `next`.
-    fn after_midgame(empties: u8, next: Option<ResultKind>) -> bool {
+    #[test]
+    fn score_drop_grants_double_extension_and_forces_reconfirmation() {
         let ms = Duration::from_millis;
-        let mut forecast = Forecast {
-            empties,
-            elapsed: ms(6),
-            ..Forecast::default()
-        };
-        let depth = ResultKind::Depth {
-            depth: 16,
-            selectivity: Selectivity::Percent83,
-        };
         let budget = Budget {
-            soft: ms(32),
-            hard: ms(64),
+            soft: ms(1000),
+            max: ms(2000),
+            hard: ms(3000),
         };
-        forecast.stop(ms(12), depth, next, None, 0, budget)
+        let mv = Some("d3".parse().unwrap());
+        let mut ctrl = TimeController::new(budget);
+        assert!(!ctrl.on_progress(ms(100), depth(8), Some(depth(10)), mv, 2).stop);
+        // 4-stone drop at 900 ms extends deadline halfway to hard (2500 ms) and continues.
+        let d = ctrl.on_progress(ms(900), depth(10), Some(depth(12)), mv, -2);
+        assert!(!d.stop);
+        assert_eq!(d.deadline, ms(2500));
+        // Even with a score drop, once elapsed reaches current_max it stops.
+        let d_cap = ctrl.on_progress(ms(2500), depth(12), Some(depth(14)), mv, -6);
+        assert_eq!(d_cap.deadline, ms(3000));
+        assert!(!d_cap.stop);
+        let d_hard = ctrl.on_progress(ms(3000), depth(14), Some(depth(16)), mv, -10);
+        assert!(d_hard.stop);
+        assert_eq!(d_hard.deadline, ms(3000));
     }
 
     #[test]
-    fn the_first_endgame_stage_is_not_priced_like_a_midgame_step() {
-        let deeper = ResultKind::Depth {
-            depth: 18,
-            selectivity: Selectivity::Percent83,
-        };
-        // 12 + 6 * 2.5 = 27 ms fits in the 32 ms share, 12 + 6 * 3.9 does not.
-        assert!(!after_midgame(22, Some(deeper)));
-        assert!(after_midgame(22, Some(stage(Selectivity::Percent85))));
-        assert!(after_midgame(22, Some(stage(Selectivity::Full))));
-    }
-
-    #[test]
-    fn the_last_iteration_has_nothing_to_forecast() {
+    fn endgame_iterations_have_higher_continue_threshold_than_midgame() {
         let ms = Duration::from_millis;
-        let mut forecast = Forecast::default();
+        let budget = Budget {
+            soft: ms(1000),
+            max: ms(2000),
+            hard: ms(3000),
+        };
+        let mv = Some("d3".parse().unwrap());
+        let mut mid = TimeController::new(budget);
+        assert!(mid.on_progress(ms(400), depth(16), Some(depth(18)), mv, 0).stop);
+        let mut end = TimeController::new(budget);
+        assert!(
+            !end.on_progress(ms(400), depth(16), Some(stage(Selectivity::Percent85)), mv, 0)
+                .stop
+        );
+        assert!(
+            end.on_progress(
+                ms(500),
+                stage(Selectivity::Percent85),
+                Some(stage(Selectivity::Percent95)),
+                mv,
+                0,
+            )
+            .stop
+        );
+    }
+
+    #[test]
+    fn the_last_iteration_has_nothing_to_stop() {
+        let ms = Duration::from_millis;
         let budget = Budget {
             soft: ms(1),
-            hard: ms(2),
+            max: ms(2),
+            hard: ms(3),
         };
-        assert!(!forecast.stop(ms(50), stage(Selectivity::Full), None, None, 0, budget));
-        assert!(!forecast.stop(ms(90), stage(Selectivity::Percent99), None, None, 0, budget));
+        let mut ctrl = TimeController::new(budget);
+        assert!(!ctrl.on_progress(ms(50), stage(Selectivity::Full), None, None, 0).stop);
     }
 
     #[test]
-    fn an_exact_solve_costs_more_than_another_selective_stage() {
+    fn cold_start_never_stops_under_one_second_on_60s_game() {
         let ms = Duration::from_millis;
-        let budget = Budget {
-            soft: ms(32),
-            hard: ms(64),
-        };
-        let decide = |next| {
-            let mut forecast = Forecast {
-                empties: 22,
-                elapsed: ms(12),
-                ..Forecast::default()
-            };
-            // The 99% stage took 8 ms, ending at 20 ms.
-            forecast.stop(
-                ms(20),
-                stage(Selectivity::Percent99),
-                Some(next),
-                None,
-                0,
-                budget,
-            )
-        };
-        assert!(!decide(stage(Selectivity::Percent99)));
-        assert!(decide(stage(Selectivity::Full)));
-    }
-
-    #[test]
-    fn transition_ratios_grow_with_the_empties_above_their_floor() {
-        for ratio in [&ENTRY, &EXACT, &STAGE_95, &STAGE_98, &STAGE_99] {
-            assert!(ratio.at(10.0) >= ratio.floor);
-            assert!(ratio.at(38.0) > ratio.at(30.0));
+        let budget = Budget::for_threads(52, Duration::from_secs(57), Duration::from_secs(60), 4)
+            .with_cold_start();
+        let mv = Some("c4".parse().unwrap());
+        let mut ctrl = TimeController::new(budget);
+        for (t, d) in [(20, 18), (39, 20), (74, 22), (127, 24), (175, 26), (855, 28)] {
+            assert!(
+                !ctrl.on_progress(ms(t), depth(d), Some(depth(d + 2)), mv, 3).stop,
+                "cold start stopped too early at {t} ms (depth {d})"
+            );
         }
-        assert!(EXACT.at(22.0) > STAGE_99.at(22.0));
-        assert!(STAGE_95.at(38.0) > STAGE_98.at(38.0));
-        assert!(STAGE_98.at(38.0) > STAGE_99.at(38.0));
+        // Once past ~30% of cold soft (~1.7s), a stable iteration stops cleanly.
+        assert!(ctrl.on_progress(ms(1900), depth(30), Some(depth(32)), mv, 3).stop);
     }
 
     #[test]
-    fn high_empty_selective_endgame_step_does_not_underprice_next_stage() {
+    fn stability_trims_continue_threshold_gently() {
         let ms = Duration::from_millis;
         let budget = Budget {
-            soft: ms(3000),
-            hard: ms(7500),
+            soft: ms(1000),
+            max: ms(2000),
+            hard: ms(3000),
         };
-        let mut forecast = Forecast {
-            empties: 38,
-            elapsed: ms(200),
-            ..Forecast::default()
-        };
-        // At 38 empties, e85% -> e95% costs ~8.9x; finishing e85% in 600 ms
-        // (cost 400 ms) projects ~4176 ms > 3000 ms and stops before blowing hard.
-        assert!(forecast.stop(
-            ms(600),
-            stage(Selectivity::Percent85),
-            Some(stage(Selectivity::Percent95)),
-            None,
-            0,
-            budget,
-        ));
+        let mv = Some("d3".parse().unwrap());
+        let mut ctrl = TimeController::new(budget);
+        assert!(!ctrl.on_progress(ms(10), depth(8), Some(depth(10)), mv, 0).stop);
+        assert!(!ctrl.on_progress(ms(30), depth(10), Some(depth(12)), mv, 0).stop);
+        assert!(!ctrl.on_progress(ms(60), depth(12), Some(depth(14)), mv, 0).stop);
+        assert!(!ctrl.on_progress(ms(110), depth(14), Some(depth(16)), mv, 0).stop);
+        // 4 consecutive stable steps -> scale 0.80 -> continue_limit = 304 ms.
+        assert!(!ctrl.on_progress(ms(280), depth(16), Some(depth(18)), mv, 0).stop);
+        assert!(ctrl.on_progress(ms(320), depth(18), Some(depth(20)), mv, 0).stop);
     }
 
     #[test]
@@ -580,7 +613,7 @@ mod tests {
         let cap = Duration::from_millis(5);
         for empty in 1..=60 {
             let b = Budget::new(empty, left, cap);
-            assert!(b.soft <= b.hard && b.hard <= cap);
+            assert!(b.soft <= b.max && b.max <= b.hard && b.hard <= cap);
             assert_eq!(Budget::new(empty, Duration::ZERO, cap).hard, Duration::ZERO);
         }
         assert!(Budget::new(22, left, left).hard < left);
@@ -596,63 +629,6 @@ mod tests {
     }
 
     #[test]
-    fn score_drop_extends_and_stability_trims_target() {
-        let ms = Duration::from_millis;
-        let depth = |d| ResultKind::Depth {
-            depth: d,
-            selectivity: Selectivity::Percent83,
-        };
-        let budget = Budget {
-            soft: ms(32),
-            hard: ms(80),
-        };
-        let mv = Some("d3".parse().unwrap());
-        // Score drop of 4 stones extends beyond soft even when best move stays the same.
-        let mut drop_f = Forecast {
-            elapsed: ms(10),
-            best: mv,
-            last_score: Some(2),
-            ..Forecast::default()
-        };
-        assert!(!drop_f.stop(ms(20), depth(10), Some(depth(12)), mv, -2, budget));
-        // 4 consecutive stable iterations trim soft target to 76% (~24.3ms).
-        let mut stable_f = Forecast::default();
-        assert!(!stable_f.stop(ms(1), depth(8), Some(depth(10)), mv, 0, budget));
-        assert!(!stable_f.stop(ms(3), depth(10), Some(depth(12)), mv, 0, budget));
-        assert!(!stable_f.stop(ms(6), depth(12), Some(depth(14)), mv, 0, budget));
-        assert!(!stable_f.stop(ms(11), depth(14), Some(depth(16)), mv, 0, budget));
-        // Next predicted: 18 + 7 * 2.5 = 35.5ms > 24.3ms -> early stop!
-        assert!(stable_f.stop(ms(18), depth(16), Some(depth(18)), mv, 0, budget));
-    }
-
-    #[test]
-    fn single_step_spike_does_not_prematurely_stop_midgame() {
-        let ms = Duration::from_millis;
-        let depth = |d| ResultKind::Depth {
-            depth: d,
-            selectivity: Selectivity::Percent83,
-        };
-        let mv = Some("d3".parse().unwrap());
-        let budget = Budget {
-            soft: ms(5562),
-            hard: ms(8343),
-        };
-        let mut forecast = Forecast {
-            empties: 52,
-            ..Forecast::default()
-        };
-        // Reproduces a cheap step (48 ms) followed by a sudden 680 ms step.
-        // Fixed 2.5x growth projects 855 + 680 * 2.5 = 2555 ms <= 4227 ms, so
-        // the search continues instead of stopping below 1 second.
-        assert!(!forecast.stop(ms(20), depth(18), Some(depth(20)), mv, 3, budget));
-        assert!(!forecast.stop(ms(39), depth(20), Some(depth(22)), mv, 3, budget));
-        assert!(!forecast.stop(ms(74), depth(22), Some(depth(24)), mv, 3, budget));
-        assert!(!forecast.stop(ms(127), depth(24), Some(depth(26)), mv, 3, budget));
-        assert!(!forecast.stop(ms(175), depth(26), Some(depth(28)), mv, 3, budget));
-        assert!(!forecast.stop(ms(855), depth(28), Some(depth(30)), mv, 3, budget));
-    }
-
-    #[test]
     fn multi_thread_shifts_long_clock_budget_earlier_into_midgame() {
         let clock = Duration::from_secs(60);
         let single = Budget::for_threads(50, clock, clock, 1).soft;
@@ -664,37 +640,44 @@ mod tests {
     }
 
     #[test]
-    fn ponder_hit_trims_soft_budget_without_lowering_hard_cap() {
+    fn ponder_hit_trims_soft_without_lowering_max_or_hard() {
         let ms = Duration::from_millis;
         let base = Budget {
             soft: ms(2000),
-            hard: ms(4000),
+            max: ms(4000),
+            hard: ms(6000),
         };
         let partial = base.with_ponder_hit(ms(1000));
         assert_eq!(partial.soft, ms(1750));
-        assert_eq!(partial.hard, ms(4000));
+        assert_eq!(partial.max, ms(4000));
+        assert_eq!(partial.hard, ms(6000));
         let capped = base.with_ponder_hit(ms(10_000));
         assert_eq!(capped.soft, ms(1500));
-        assert_eq!(capped.hard, ms(4000));
+        assert_eq!(capped.max, ms(4000));
+        assert_eq!(capped.hard, ms(6000));
     }
 
     #[test]
-    fn cold_start_doubles_soft_budget_within_hard_cap() {
+    fn cold_start_doubles_soft_and_sets_generous_max_within_hard() {
         let ms = Duration::from_millis;
         let base = Budget {
-            soft: ms(2800),
-            hard: ms(8400),
+            soft: ms(3000),
+            max: ms(6000),
+            hard: ms(9000),
         };
         let cold = base.with_cold_start();
-        assert_eq!(cold.soft, ms(5600));
-        assert_eq!(cold.hard, ms(8400));
+        assert_eq!(cold.soft, ms(6000));
+        assert_eq!(cold.max, ms(8000));
+        assert_eq!(cold.hard, ms(9000));
 
         let tight = Budget {
             soft: ms(2800),
+            max: ms(4000),
             hard: ms(4000),
         };
         let cold_tight = tight.with_cold_start();
         assert_eq!(cold_tight.soft, ms(4000));
+        assert_eq!(cold_tight.max, ms(4000));
         assert_eq!(cold_tight.hard, ms(4000));
     }
 }

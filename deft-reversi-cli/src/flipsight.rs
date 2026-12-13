@@ -190,6 +190,8 @@ struct SearchLogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     soft_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     hard_ms: Option<u64>,
     cold_start: bool,
     ponder_hit: bool,
@@ -600,6 +602,7 @@ fn trivial_log_entry(
         remaining_ms: turn.remaining_ms,
         budget_ms: turn.budget_ms,
         soft_ms: None,
+        max_ms: None,
         hard_ms: None,
         cold_start: false,
         ponder_hit: ponder_outcome.is_some_and(|p| p.hit),
@@ -752,6 +755,7 @@ fn choose(
                     remaining_ms: turn.remaining_ms,
                     budget_ms: turn.budget_ms,
                     soft_ms: Some(budget.soft.as_millis() as u64),
+                    max_ms: Some(budget.max.as_millis() as u64),
                     hard_ms: Some(budget.hard.as_millis() as u64),
                     cold_start,
                     ponder_hit: ponder_outcome.is_some_and(|p| p.hit),
