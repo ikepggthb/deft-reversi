@@ -545,18 +545,28 @@ impl Engine {
         result.elapsed = start.elapsed();
         Ok(result)
     }
-    /// 置換表に互換性のある完了済みイテレーションの結果があれば、初期の反復をスキップして
-    /// 最善手と予測スコアをウォームスタートとして再利用します。
+    /// 置換表に直前（または引き継ぎ中）世代の互換性のある完了済みイテレーション結果があれば、
+    /// 初期の反復をスキップして最善手と予測スコアをウォームスタートとして再利用します。
     fn warm_start(&self, job: &Job, mask: u64, plan: &[Iteration]) -> Option<(usize, Square, i32)> {
         if !job.reuse_pv || plan.len() < 2 {
             return None;
         }
+        // `keep_generation` 時は先読みと同じ世代、それ以外は直前探索の世代（1 つ前）だけを許可し、
+        // 数手前の古い TT エントリで極端に深い反復へスキップするのを防ぎます。
+        let expected_gen = if job.keep_generation {
+            self.generation
+        } else {
+            self.generation.wrapping_sub(1)
+        };
         [self.pv_table.get(job.board), self.table.get(job.board)]
             .into_iter()
             .flatten()
             .filter_map(|entry| {
                 let best = Square::new(entry.best)?;
-                if mask & best.bit() == 0 || entry.lower != entry.upper {
+                if entry.generation != expected_gen
+                    || mask & best.bit() == 0
+                    || entry.lower != entry.upper
+                {
                     return None;
                 }
                 // 同じ探索モードかつ同じ MPC ステージのイテレーションだけをスキップ対象とし、
@@ -1115,15 +1125,41 @@ mod warm_start_tests {
         assert_eq!(stopped.score, None);
         assert_eq!(stopped.warm_score, Some(0));
 
+        // `stopped` で世代が 1 進んでいるため、`keep_generation()` なし（期待世代 = 1）では
+        // 古い世代 0 のエントリは無視される。
+        let stale = engine.search(board, &request).unwrap();
+        assert_eq!(stale.stats.reused_iterations, 0);
+
+        // 現在世代と一致するエントリを用意し、マスク除外ではスキップされないことと、
+        // マスク一致ではウォームスタートが効くことをそれぞれ検証する。
+        let current_gen = engine.generation;
+        engine.pv_table.store(
+            board,
+            crate::transposition::Entry {
+                lower: 0,
+                upper: 0,
+                depth: 6,
+                quality: Selectivity::Full.quality(),
+                best: best.index(),
+                second: 255,
+                generation: current_gen,
+                exact_mode: false,
+            },
+        );
         let excluded = engine
             .search(
                 board,
-                &request.clone().root_moves(board.get_moves() & !best.bit()),
+                &request
+                    .clone()
+                    .keep_generation()
+                    .root_moves(board.get_moves() & !best.bit()),
             )
             .unwrap();
         assert_eq!(excluded.stats.reused_iterations, 0);
 
-        let warmed = engine.search(board, &request).unwrap();
+        let warmed = engine
+            .search(board, &request.clone().keep_generation())
+            .unwrap();
         assert_eq!(warmed.stats.reused_iterations, 1);
         assert_eq!(
             warmed.kind,

@@ -284,24 +284,39 @@ impl Table {
             if old.generation == value.generation && entry_rank(value) < entry_rank(old) {
                 return;
             }
-            if value.best >= 64 {
+            let same_key = old.depth == value.depth
+                && old.quality == value.quality
+                && old.exact_mode == value.exact_mode;
+            let merged_bounds = same_key
+                .then(|| (old.lower.max(value.lower), old.upper.min(value.upper)))
+                .filter(|(lower, upper)| lower <= upper);
+            if merged_bounds.is_some() && old.lower > value.lower {
+                // 旧エントリのほうが強い下界を持つ。`old.best` が 64（手なし）であっても、
+                // 弱い下界しか証明していない `value.best` を強い下界の証明手に昇格させない。
+                let new_move = value.best;
                 value.best = old.best;
-                value.second = old.second;
+                value.second = if new_move < 64 && new_move != old.best {
+                    new_move
+                } else {
+                    old.second
+                };
+            } else if value.best >= 64 {
+                if merged_bounds.is_some() && value.lower == old.lower {
+                    value.best = old.best;
+                    value.second = old.second;
+                } else {
+                    // より強い下界を手なしで書き込む場合や別条件／境界矛盾の上書き時は、
+                    // 旧 `best` を下界証明手として昇格させず、並び替え候補 `second` に留める。
+                    value.second = if old.best < 64 { old.best } else { old.second };
+                }
             } else if value.best != old.best {
                 value.second = old.best;
             } else {
                 value.second = old.second;
             }
-            if old.depth == value.depth
-                && old.quality == value.quality
-                && old.exact_mode == value.exact_mode
-            {
-                let lower = old.lower.max(value.lower);
-                let upper = old.upper.min(value.upper);
-                if lower <= upper {
-                    value.lower = lower;
-                    value.upper = upper;
-                }
+            if let Some((lower, upper)) = merged_bounds {
+                value.lower = lower;
+                value.upper = upper;
             }
             i
         } else if let Some(empty) = snapshots.iter().position(Option::is_none) {
@@ -366,6 +381,123 @@ mod tests {
         let value = table.get(board).unwrap();
         assert_eq!((value.lower, value.upper), (-10, 10));
         assert!(table.get(board.board_after_pass()).is_none());
+    }
+
+    #[test]
+    fn fail_low_merge_preserves_move_that_proved_lower_bound() {
+        let table = Table::new(1).unwrap();
+        let board = Board::new();
+        // 手 19 が下界 +4 を証明
+        table.store(
+            board,
+            Entry {
+                lower: 4,
+                upper: 64,
+                depth: 10,
+                quality: 1,
+                best: 19,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        // 後続の上界のみ（fail-low）が手 26 を持ってきても、確定値 +4 の最善手は 19 のまま維持される
+        table.store(
+            board,
+            Entry {
+                lower: -64,
+                upper: 4,
+                depth: 10,
+                quality: 1,
+                best: 26,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        let merged = table.get(board).unwrap();
+        assert_eq!((merged.lower, merged.upper), (4, 4));
+        assert_eq!(merged.best, 19);
+        assert_eq!(merged.second, 26);
+
+        // 手なし（best = 64）でより強い下界を書き込むときは、未証明の旧手を best に昇格させない
+        let board2 = board.board_after_pass();
+        table.store(
+            board2,
+            Entry {
+                lower: -64,
+                upper: 6,
+                depth: 10,
+                quality: 1,
+                best: 26,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        table.store(
+            board2,
+            Entry {
+                lower: 6,
+                upper: 64,
+                depth: 10,
+                quality: 1,
+                best: 64,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        let merged2 = table.get(board2).unwrap();
+        assert_eq!((merged2.lower, merged2.upper), (6, 6));
+        assert_eq!(merged2.best, 64);
+        assert_eq!(merged2.second, 26);
+
+        // 旧エントリが手なし（best = 64）で強い下界 +6 を持つとき、弱い下界 +4 の手 19 を best に昇格させない
+        let board3 = Board::from_bits(1u64 << 2, 1u64 << 10).unwrap();
+        table.store(
+            board3,
+            Entry {
+                lower: 6,
+                upper: 64,
+                depth: 10,
+                quality: 1,
+                best: 64,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        table.store(
+            board3,
+            Entry {
+                lower: 4,
+                upper: 64,
+                depth: 10,
+                quality: 1,
+                best: 19,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        table.store(
+            board3,
+            Entry {
+                lower: -64,
+                upper: 6,
+                depth: 10,
+                quality: 1,
+                best: 64,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        let merged3 = table.get(board3).unwrap();
+        assert_eq!((merged3.lower, merged3.upper), (6, 6));
+        assert_eq!(merged3.best, 64);
+        assert_eq!(merged3.second, 19);
     }
 }
 

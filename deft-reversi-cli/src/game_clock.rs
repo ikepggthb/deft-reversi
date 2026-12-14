@@ -5,7 +5,7 @@
 //!
 //! ## 時間制御の仕組み（モデル非依存）
 //! 各手番には 3 つの時間上限を与える：
-//! - `soft`: 平常時に次の反復へ進むかを判断する基準時間（中盤は `soft` の 55%、終盤は 75% を目安に反復を終了）
+//! - `soft`: 平常時に次の反復へ進むかを判断する基準時間（中盤は `soft` の 38%、終盤は 45% を目安に反復を終了）
 //! - `max`: 平常時に反復の**途中であっても**打ち切る上限時間（基準時間の 2 倍。先読み的中時の 10〜17 秒暴走を防ぐ）
 //! - `hard`: 最善手変更や評価急落（3 石以上）が起きたときだけ段階的に延長できる絶対上限（基準時間の 3 倍）
 //!
@@ -153,9 +153,10 @@ impl Budget {
         let watchdog = (
             Mutex::new(WatchdogState {
                 deadline: start.checked_add(self.max).unwrap_or(start),
-                // 先読みや置換表の暫定手が使える場合は開始時点から `max` 締切を有効化する。
-                // 冷えた探索では最低 1 反復完了するまで `max` 締切を保留し、未探索手での返却を防ぐ。
-                armed: reuse_pv,
+                // 最低 1 反復が完了するまで `max` 締切を保留する（`hard` 上限はエンジン側で常時効く）。
+                // 先読み的中時の正常な確認段は 0 ms 付近で即完了して `armed = true` になる一方、
+                // 暫定手が fail-low して初回反復が長引いたときだけ `hard` まで粘って検証できる。
+                armed: false,
                 fired: false,
                 done: false,
             }),
@@ -164,6 +165,18 @@ impl Budget {
         let mut stopped_by_clock = false;
 
         let search_result = thread::scope(|scope| {
+            // 探索本体や `report` コールバックが panic してもウォッチドッグスレッドが
+            // 確実に起床・終了できるよう RAII ガードで終了通知を保証する。
+            struct WatchdogGuard<'a>(&'a (Mutex<WatchdogState>, Condvar));
+            impl Drop for WatchdogGuard<'_> {
+                fn drop(&mut self) {
+                    let (lock, cvar) = self.0;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.done = true;
+                    cvar.notify_one();
+                }
+            }
+
             if self.max < self.hard {
                 let wd = &watchdog;
                 let stop_handle = handle.clone();
@@ -190,9 +203,10 @@ impl Budget {
                     }
                 });
             }
+            let _watchdog_guard = WatchdogGuard(&watchdog);
 
-            let res = engine.search_with(pos, &request, |p| {
-                report(p);
+            engine.search_with(pos, &request, |p| {
+                // `report` より先に延長・締切更新を完了させ、旧締切付近での発火競合窓を最小化する。
                 let decision =
                     controller.on_progress(p.elapsed, p.kind, p.next, p.best_move, p.score);
                 if self.max < self.hard {
@@ -202,19 +216,12 @@ impl Budget {
                     guard.deadline = start.checked_add(decision.deadline).unwrap_or(start);
                     cvar.notify_one();
                 }
+                report(p);
                 if decision.stop {
                     stopped_by_clock = true;
                     handle.stop();
                 }
-            });
-
-            {
-                let (lock, cvar) = &watchdog;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.done = true;
-                cvar.notify_one();
-            }
-            res
+            })
         });
 
         let mut result = search_result?;
@@ -679,5 +686,25 @@ mod tests {
         assert_eq!(cold_tight.soft, ms(4000));
         assert_eq!(cold_tight.max, ms(4000));
         assert_eq!(cold_tight.hard, ms(4000));
+    }
+
+    #[test]
+    fn watchdog_exits_cleanly_when_report_panics() {
+        let mut engine = Engine::new(
+            Model::from_pattern(PatternModel::zero()),
+            EngineOptions::default().threads(1).tt_mib(1),
+        )
+        .unwrap();
+        let budget = Budget {
+            soft: Duration::from_secs(5),
+            max: Duration::from_secs(10),
+            hard: Duration::from_secs(15),
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = budget.search(&mut engine, Position::initial(), false, |_| {
+                panic!("simulated report panic");
+            });
+        }));
+        assert!(panicked.is_err());
     }
 }

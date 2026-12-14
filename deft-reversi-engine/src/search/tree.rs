@@ -1324,19 +1324,20 @@ impl Context {
         spec: SearchSpec,
         quality: u8,
     ) {
-        let (lower, upper) = if score <= alpha {
-            (-64, score as i8)
+        // fail-low（上界のみ）ではどの手も下界を証明していないため `best` は未指定（64）とする。
+        let (lower, upper, best) = if score <= alpha {
+            (-64, score as i8, 64)
         } else if score >= beta {
-            (score as i8, 64)
+            (score as i8, 64, best_move)
         } else {
-            (score as i8, score as i8)
+            (score as i8, score as i8, best_move)
         };
         let entry = Entry {
             lower,
             upper,
             depth: spec.depth,
             quality,
-            best: best_move,
+            best,
             second: 64,
             generation: self.runtime.generation,
             exact_mode: spec.exact,
@@ -1451,6 +1452,8 @@ impl Context {
             known_lower,
             ..
         } = bounds;
+        // TT・子 TT による窓縮小後の `alpha`。これを超えた手だけが下界を証明した最善手になる。
+        let search_alpha = alpha;
         let child_spec = SearchSpec {
             depth: depth - 1,
             ..spec
@@ -1478,7 +1481,7 @@ impl Context {
                         return Err(Aborted);
                     }
                     line.score = line.score.max(known_lower);
-                    self.store_node_line(board, &line, window, spec, quality);
+                    self.store_node_line(board, &line, window, search_alpha, spec, quality);
                     return Ok(line);
                 }
                 Some(line)
@@ -1519,7 +1522,7 @@ impl Context {
             best = Line::leaf(skipped_upper);
         }
         best.score = best.score.max(known_lower);
-        self.store_node_line(board, &best, window, spec, quality);
+        self.store_node_line(board, &best, window, search_alpha, spec, quality);
         Ok(best)
     }
 
@@ -1723,6 +1726,7 @@ impl Context {
         board: Board,
         line: &Line,
         (alpha, beta): (i32, i32),
+        search_alpha: i32,
         spec: SearchSpec,
         quality: u8,
     ) {
@@ -1733,9 +1737,15 @@ impl Context {
         } else {
             (line.score as i8, line.score as i8)
         };
-        let best_move = match line.actions[0] {
-            Some(Action::Place(s)) => s.index(),
-            _ => 64,
+        // 窓縮小後の `search_alpha` を真に上回った手だけが下界を証明しているため、
+        // `line.score <= search_alpha`（探索上の fail-low）では未証明の手を `best` に保存しない。
+        let best_move = if line.score <= search_alpha {
+            64
+        } else {
+            match line.actions[0] {
+                Some(Action::Place(s)) => s.index(),
+                _ => 64,
+            }
         };
         let entry = Entry {
             lower,

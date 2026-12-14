@@ -334,7 +334,8 @@ fn generate(
                 searched_action(game_clock::reflex(engine, next))
             } else {
                 *has_searched = true;
-                searched_action(budget.search(engine, next, true, &mut report))
+                // GTP モードは先読みを行わないため、過去手番の TT で反復スキップしないよう `reuse_pv = false` とする。
+                searched_action(budget.search(engine, next, false, &mut report))
             }
         }
     };

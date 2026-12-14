@@ -673,9 +673,11 @@ fn choose(
     {
         budget = budget.with_ponder_hit(outcome.elapsed);
     }
-    // 先読みが直前に走っていた場合は置換表の世代を引き継ぎ、ウォームスタートも有効化する。
-    let reuse_pv = ponder_outcome.is_some();
-    let keep_generation = ponder_outcome.is_some();
+    // 先読みが実際に的中した場合だけ置換表の世代引き継ぎとウォームスタートを有効化する。
+    // 先読み外れ時に古い置換表エントリで深い段までスキップすると、未検証の暫定手を指す危険がある。
+    let ponder_hit = ponder_outcome.is_some_and(|outcome| outcome.hit);
+    let reuse_pv = ponder_hit;
+    let keep_generation = ponder_hit;
     let max_level = engine.max_level;
     let mut steps: Vec<StepLog> = Vec::new();
     let mut next_kind: Option<ResultKind> = None;
@@ -1004,5 +1006,107 @@ mod tests {
         assert_eq!(parsed["match_id"], 12345);
         assert_eq!(parsed["kind"], "d6@83%");
         assert_eq!(parsed["depth"], 6);
+    }
+
+    #[test]
+    fn ponder_miss_does_not_skip_iterations_via_warm_start() {
+        let model = Model::from_pattern(PatternModel::zero())
+            .with_calibration(
+                deft_reversi_engine::legacy_main_rules(),
+                deft_reversi_engine::ProbCutSigmas::default(),
+            )
+            .unwrap();
+        let engine = Engine::new(model, EngineOptions::default().threads(1).tt_mib(1)).unwrap();
+        let mut search_engine = SearchEngine::Ready(Box::new(ReadyEngine {
+            worker: EngineWorker::new(engine),
+            book: None,
+            ponder: None,
+            has_searched: true,
+            max_level: 10,
+            threads: 1,
+        }));
+        // Prime TT by searching the parent position so the child position is stored in TT.
+        let parent = Position::initial();
+        let reply = parent.legal_moves().next().unwrap();
+        let child = parent.play(Action::Place(reply)).unwrap();
+        let child_turn = Turn {
+            board: vec![0u8; 64],
+            color: 2,
+            legal_moves: None,
+            game_mode: Some("std".into()),
+            board_size: Some(8),
+            blocked_squares: Vec::new(),
+            remaining_ms: 60_000,
+            budget_ms: 5_000,
+            match_id: Some(12346),
+            leg: Some(1),
+            revision: Some(8),
+        };
+        if let SearchEngine::Ready(ready) = &mut search_engine {
+            let req = SearchRequest::timed_levels(10, Duration::from_secs(5)).skip_pv_recovery();
+            ready
+                .worker
+                .with(|eng| eng.search(parent, &req))
+                .unwrap();
+        }
+        let first = child.legal_moves().next().unwrap();
+
+        // Immediately after pondering the parent, a ponder hit reuses the cached shallow iterations.
+        let (_, _, hit) = choose(
+            &mut search_engine,
+            &child_turn,
+            child,
+            first,
+            Instant::now(),
+            Duration::from_millis(120),
+            Some(PonderOutcome {
+                hit: true,
+                elapsed: Duration::from_millis(500),
+            }),
+            true,
+        )
+        .unwrap();
+        let hit = hit.unwrap();
+        assert!(hit.ponder_hit);
+        assert!(hit.reused_iterations > 0, "hit={hit:?}");
+
+        // On a ponder miss, `reuse_pv` stays off and TT generation advances.
+        let (_, _, miss) = choose(
+            &mut search_engine,
+            &child_turn,
+            child,
+            first,
+            Instant::now(),
+            Duration::from_millis(120),
+            Some(PonderOutcome {
+                hit: false,
+                elapsed: Duration::from_millis(500),
+            }),
+            true,
+        )
+        .unwrap();
+        let miss = miss.unwrap();
+        assert!(!miss.ponder_hit);
+        assert_eq!(miss.reused_iterations, 0);
+
+        // Once generation has advanced past the old ponder entry, even a ponder hit
+        // must ignore stale-generation TT entries.
+        let (_, _, stale_hit) = choose(
+            &mut search_engine,
+            &child_turn,
+            child,
+            first,
+            Instant::now(),
+            Duration::from_millis(120),
+            Some(PonderOutcome {
+                hit: true,
+                elapsed: Duration::from_millis(500),
+            }),
+            true,
+        )
+        .unwrap();
+        let stale_hit = stale_hit.unwrap();
+        assert!(stale_hit.ponder_hit);
+        assert_eq!(stale_hit.reused_iterations, 0);
     }
 }
