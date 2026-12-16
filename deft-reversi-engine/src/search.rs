@@ -1033,10 +1033,23 @@ mod timed_level_tests {
                 40,
                 60,
                 6,
-                36,
+                28,
                 &[Percent85, Percent95, Percent98, Percent99, Full],
             ),
-            (60, 60, 6, 56, &[Percent85, Percent98, Percent99, Full]),
+            (
+                45,
+                60,
+                5,
+                33,
+                &[Percent85, Percent95, Percent98, Percent99, Full],
+            ),
+            (
+                60,
+                60,
+                6,
+                48,
+                &[Percent85, Percent95, Percent98, Percent99, Full],
+            ),
         ] {
             let expected: Vec<_> = (first_depth..=max_depth)
                 .step_by(2)

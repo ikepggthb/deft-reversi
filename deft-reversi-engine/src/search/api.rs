@@ -4,7 +4,7 @@ use super::*;
 /// 永続化された推定探索値の互換性エポック番号です。
 /// 評価関数・探索ロジック・MPC（Multi-ProbCut）の仕様（レベル表を含みます）が非互換に変更されたときに増やします。
 /// スレッド数・制限時間・純粋な高速化だけの変更では増やす必要はありません。
-pub const SEARCH_SEMANTICS_REVISION: u32 = 2;
+pub const SEARCH_SEMANTICS_REVISION: u32 = 3;
 
 /// 探索リクエストが解決される内部の探索モードです。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

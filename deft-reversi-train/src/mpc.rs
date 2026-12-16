@@ -7,12 +7,13 @@
 //! モデルごとに実測データから校正する必要がある。
 //!
 //! - **中盤ルール**（空きマス `empties`、探索深さ `depth`）: 深さ `4..=max_depth` を実際に探索して計測し、
-//!   `(empties, depth, shallow_depth)` を説明変数とする線形回帰モデルを当てはめて全深さへ外挿する。
+//!   全同偶奇ペア `(empties, depth, shallow_depth)` の `ln(deviation)` を
+//!   `[1, empties, ln(depth - shallow_depth), ln(shallow_depth + 1)]` で対数線形回帰して全深さへ外挿する。
 //! - **終盤ルール**（完全読み）: 実測した完全読みスコアと浅い深さ `s` の評価値ペアから、
 //!   浅い深さ `s` の偶奇別に空きマス `e` と浅い深さ `s` の数式（[`ExactFormula`]）をフィットする。
-//!   `slope` と `intercept` は `(e, s)` の一次関数、
-//!   `deviation² = (c0 + c1·s + c2·s²)·(1 − exp(−(e − s)/λ))` としてフィッティングする。
-//!   これにより実測範囲内の任意の浅い深さに適用でき、[`exact_shallow`] で適切な浅い深さを選べる。
+//!   `slope` と `intercept` は `(e, s)` の一次関数（実測範囲で頭打ち）、
+//!   `ln(deviation) = c0 + c1·ln(e − s) + c2·ln(s + 1)` としてフィッティングする。
+//!   これにより `e > 24` の深い終盤でも `e − s` の増大に対して飽和せず、[`exact_shallow`] で選んだ浅い深さへ滑らかに外挿できる。
 use crate::{Result, for_each_parallel, rd};
 use clap::Args;
 use deft_reversi_engine::{
@@ -21,7 +22,7 @@ use deft_reversi_engine::{
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt::Write as _,
     fs,
     io::Write as _,
@@ -95,21 +96,19 @@ impl std::str::FromStr for EmptiesRange {
     }
 }
 
-/// 旧 Deft に基づく、各中盤深さに対応する浅い探索深さテーブル。
-const SHALLOW_BY_DEPTH: [u8; 61] = [
-    0, 0, 0, 0, 0, 1, 2, 1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6, 5, 6, 5, 6, 5, 6, 7, 8, 7, 8, 7, 8, 7,
-    8, 7, 8, 7, 8, 7, 8, 7, 8, 9, 10, 9, 10, 9, 10, 9, 10, 9, 10, 9, 10, 9, 10, 9, 10, 9, 10, 9,
-    10,
-];
+/// 各中盤深さに対応する浅い探索深さ（純数式：Egaroucid の `d/2` より浅い `d/3` + 偶奇一致）。
+fn midgame_shallow(depth: u8) -> u8 {
+    match depth {
+        ..=3 => 0,
+        d => ((d / 3) & !1) + (d & 1),
+    }
+}
 
-/// FFO 40-59 の解決時間ベンチマークに基づいて選定された、終盤完全読み用の浅い探索深さ。
+/// 終盤完全読み用の浅い探索深さ（純数式：`e >= 16` で Egaroucid の `e/3` より浅い `e/4` + 偶奇一致）。
 fn exact_shallow(empties: u8) -> u8 {
     match empties {
         ..=15 => 1,
-        16 => 4,
-        17 | 19 => 5,
-        18 => 6,
-        e => 8 - e % 2,
+        e => ((e / 4) & !1) + (e & 1),
     }
 }
 
@@ -271,8 +270,9 @@ pub fn run(args: MpcArgs) -> Result<()> {
     }
     let positions = read_positions(&positions_path)?.1;
     let samples = pairs(&positions);
+    let midgame_all = midgame_cells(&positions);
     let formula = ExactFormula::fit(&positions)?;
-    let (rules, mut report) = fit(&samples, &formula)?;
+    let (rules, mut report) = fit(&samples, &midgame_all, &formula)?;
     report.push_str(&formula.describe());
     let exact_multiples = formula.multiples(&positions)?;
     let (sigmas, tails) = tail_sigmas(&samples, &rules, Some(exact_multiples))?;
@@ -513,7 +513,7 @@ fn pairs(positions: &[Position]) -> Vec<Sample> {
             }
         }
         for depth in 4..p.values.len() as u8 {
-            let shallow_depth = SHALLOW_BY_DEPTH[usize::from(depth)];
+            let shallow_depth = midgame_shallow(depth);
             samples.push(Sample {
                 exact: false,
                 empties: p.empties,
@@ -705,34 +705,83 @@ fn least_squares(x: &[Vec<f64>], y: &[f64]) -> Option<Vec<f64>> {
     Some((0..k).map(|i| a[i][k] / a[i][i]).collect())
 }
 
-fn fit(samples: &[Sample], formula: &ExactFormula) -> Result<(Vec<Rule>, String)> {
+/// 局面一覧を空きマス数ごとに昇順でグルーピングする。
+fn group_by_empties<'a>(
+    positions: impl IntoIterator<Item = &'a Position>,
+) -> BTreeMap<u8, Vec<&'a Position>> {
+    let mut by_empties: BTreeMap<u8, Vec<&'a Position>> = BTreeMap::new();
+    for p in positions {
+        by_empties.entry(p.empties).or_default().push(p);
+    }
+    by_empties
+}
+
+/// 実測済みの全空きマス数および同偶奇の全 `(depth, shallow_depth)` ペア（`depth - shallow_depth >= 2`）について
+/// 中盤回帰用の [`Cell`] 一覧を生成する（`depth` と `shallow_depth` の多重共線性を防ぐため）。
+fn midgame_cells(positions: &[Position]) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    for (e, group) in group_by_empties(positions) {
+        let max_depths = group.iter().map(|p| p.values.len()).max().unwrap_or(0);
+        for d in 4..max_depths as u8 {
+            let mut s = d % 2;
+            while s + 2 <= d {
+                let samples: Vec<Sample> = group
+                    .iter()
+                    .filter(|p| p.values.len() > usize::from(d))
+                    .map(|p| Sample {
+                        exact: false,
+                        empties: e,
+                        depth: d,
+                        shallow_depth: s,
+                        shallow: p.values[usize::from(s)],
+                        deep: p.values[usize::from(d)],
+                    })
+                    .collect();
+                cells.extend(cell(&samples));
+                s += 2;
+            }
+        }
+    }
+    cells
+}
+
+fn fit(
+    samples: &[Sample],
+    midgame_all: &[Cell],
+    formula: &ExactFormula,
+) -> Result<(Vec<Rule>, String)> {
     let cells: Vec<Cell> = samples
         .chunk_by(|a, b| (a.exact, a.empties, a.depth) == (b.exact, b.empties, b.depth))
         .filter_map(cell)
         .collect();
-    let (exact, midgame): (Vec<Cell>, Vec<Cell>) = cells.iter().partition(|c| c.exact);
-    if midgame.len() < 8 || exact.is_empty() {
+    let midgame_default: Vec<Cell> = cells.iter().filter(|c| !c.exact).copied().collect();
+    let midgame: &[Cell] = if midgame_all.len() >= 8 {
+        midgame_all
+    } else {
+        &midgame_default
+    };
+    if midgame.len() < 8 {
         return Err("too few measured cells to fit".into());
     }
-    // 中盤：深い深さ（d >= 16）への線形外挿で切片・傾きが暴走するのを防ぐため
-    // Edax と同様に `slope = 1.0, intercept = 0.0` を固定し、`(empties, depth, shallow_depth)` に対して
-    // `deep - shallow` の残差標準偏差（`zero_deviation`）のみを線形回帰する。
-    let features = |e: f64, d: f64, s: f64| vec![1.0, e, d, s];
+    // 中盤：深い深さへの外挿で切片・傾きが暴走するのを防ぐため Edax と同様に `slope = 1.0, intercept = 0.0` を固定し、
+    // `ln(zero_deviation) = b0 + b1·e + b2·ln(d - s) + b3·ln(s + 1)` を重み付き最小二乗で当てはめる。
+    // 対数線形（べき乗則）にすることで深部でも常に正の有限値を保ち、`high` クランプ不要で滑らかに外挿できる。
+    let features = |e: f64, d: f64, s: f64| vec![1.0, e, (d - s).max(1.0).ln(), (s + 1.0).ln()];
     let x: Vec<Vec<f64>> = midgame
         .iter()
         .map(|c| features(c.empties.into(), c.depth.into(), c.shallow_depth.into()))
         .collect();
-    let y_dev: Vec<f64> = midgame.iter().map(|c| c.zero_deviation).collect();
-    let deviation =
-        least_squares(&x, &y_dev).ok_or_else(|| "midgame regression is singular".to_string())?;
+    let y_log_dev: Vec<f64> = midgame
+        .iter()
+        .map(|c| c.zero_deviation.max(0.1).ln())
+        .collect();
+    let w: Vec<f64> = midgame.iter().map(|c| c.samples as f64).collect();
+    let deviation = weighted_least_squares(&x, &y_log_dev, &w)
+        .ok_or_else(|| "midgame regression is singular".to_string())?;
     let dot = |b: &[f64], f: &[f64]| b.iter().zip(f).map(|(b, f)| b * f).sum::<f64>();
-    // 外挿された標準偏差が実測範囲から極端に外れないようクランプする。
-    let (low, high) = midgame.iter().fold((f64::MAX, 0.0f64), |(lo, hi), c| {
-        (lo.min(c.zero_deviation), hi.max(c.zero_deviation))
-    });
     let mut rules = Vec::new();
     for depth in 4..=60u8 {
-        let shallow_depth = SHALLOW_BY_DEPTH[usize::from(depth)];
+        let shallow_depth = midgame_shallow(depth);
         for empties in depth..=60u8 {
             let f = features(empties.into(), depth.into(), shallow_depth.into());
             rules.push(Rule {
@@ -742,7 +791,7 @@ fn fit(samples: &[Sample], formula: &ExactFormula) -> Result<(Vec<Rule>, String)
                 shallow_depth,
                 slope: 1.0,
                 intercept: 0.0,
-                deviation: dot(&deviation, &f).clamp(low, high),
+                deviation: dot(&deviation, &f).exp().max(0.5),
             });
         }
     }
@@ -777,7 +826,7 @@ fn fit(samples: &[Sample], formula: &ExactFormula) -> Result<(Vec<Rule>, String)
     }
     writeln!(
         report,
-        "# midgame regression [1, empties, depth, shallow_depth]: slope 1.0 (fixed), intercept 0.0 (fixed), deviation {deviation:?}"
+        "# midgame regression [1, empties, ln(depth-shallow), ln(shallow+1)]: slope 1.0 (fixed), intercept 0.0 (fixed), ln_deviation {deviation:?}"
     )?;
     Ok((rules, report))
 }
@@ -870,19 +919,18 @@ fn tail_sigmas(
 #[derive(Clone, Copy, Debug)]
 struct ExactFormula {
     parity: [ParityFit; 2],
-    /// 実測した最大の空きマス数。これより大きい空きマスでは傾き・切片をこの値で頭打ちにする。
-    last_empties: u8,
-    /// 実測した最大の浅い深さ。
-    max_shallow: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ParityFit {
     slope: [f64; 3],
     intercept: [f64; 3],
-    /// `deviation² = (c0 + c1·s + c2·s²)·(1 − exp(−(e − s)/lambda))`。
+    /// `ln(deviation) = c0 + c1·ln(e − s) + c2·ln(s + 1)`。
     deviation: [f64; 3],
-    lambda: f64,
+    /// この偶奇で実測した最大の空きマス数（傾き・切片の外挿頭打ち用）。
+    last_empties: u8,
+    /// この偶奇で実測した最大の浅い深さ（傾き・切片の外挿頭打ち用）。
+    max_shallow: u8,
 }
 
 /// ルールが必要としうる最小の残り深さ（プライ）。これ未満のセルは除外する。
@@ -897,14 +945,10 @@ impl ParityFit {
     }
     fn deviation(&self, e: f64, s: f64) -> f64 {
         let c = self.deviation;
-        ((c[0] + c[1] * s + c[2] * s * s) * saturation(e - s, self.lambda))
-            .max(1e-9)
-            .sqrt()
+        (c[0] + c[1] * (e - s).max(1.0).ln() + c[2] * (s + 1.0).ln())
+            .exp()
+            .max(0.5)
     }
-}
-
-fn saturation(remaining: f64, lambda: f64) -> f64 {
-    1.0 - (-remaining / lambda).exp()
 }
 
 /// 各行に重み `w` を付けた重み付き最小二乗法 `x · β ≈ y`。
@@ -921,23 +965,16 @@ fn weighted_least_squares(x: &[Vec<f64>], y: &[f64], w: &[f64]) -> Option<Vec<f6
 /// 完全読み済みの全空きマス数および十分な残り深さを持つ全浅い深さ `s` について、
 /// 完全読みスコアを深さ `s` 評価値に回帰した [`Cell`] 一覧を生成する。
 fn exact_cells(positions: &[Position]) -> Vec<Cell> {
-    let mut by_empties: Vec<(u8, Vec<&Position>)> = Vec::new();
-    for p in positions.iter().filter(|p| p.exact.is_some()) {
-        match by_empties.iter_mut().find(|(e, _)| *e == p.empties) {
-            Some((_, v)) => v.push(p),
-            None => by_empties.push((p.empties, vec![p])),
-        }
-    }
-    by_empties.sort_by_key(|(e, _)| *e);
     let mut cells = Vec::new();
-    for (e, group) in by_empties {
-        let depths = group.iter().map(|p| p.values.len()).min().unwrap_or(0);
-        for s in 0..depths as u8 {
+    for (e, group) in group_by_empties(positions.iter().filter(|p| p.exact.is_some())) {
+        let max_depths = group.iter().map(|p| p.values.len()).max().unwrap_or(0);
+        for s in 0..max_depths as u8 {
             if s + EXACT_MIN_REMAINING > e {
                 break;
             }
             let samples: Vec<Sample> = group
                 .iter()
+                .filter(|p| p.values.len() > usize::from(s))
                 .map(|p| Sample {
                     exact: true,
                     empties: e,
@@ -978,68 +1015,43 @@ impl ExactFormula {
             };
             fit.slope = linear(|c| c.slope)?;
             fit.intercept = linear(|c| c.intercept)?;
-            // λ は対数等間隔グリッドで探索し、各 λ に対して deviation² の最小二乗係数を求めた上で
-            // 実際の偏差 `deviation` の二乗誤差が最小となる λ を採用する。
-            let mut best: Option<(f64, f64, [f64; 3])> = None;
-            for i in 0..300 {
-                let lambda = 0.3 * (200.0f64).powf(f64::from(i) / 299.0);
-                let x: Vec<Vec<f64>> = cells
-                    .iter()
-                    .map(|c| {
-                        let (e, s) = (f64::from(c.empties), f64::from(c.shallow_depth));
-                        let h = saturation(e - s, lambda);
-                        vec![h, s * h, s * s * h]
-                    })
-                    .collect();
-                let y: Vec<f64> = cells.iter().map(|c| c.deviation * c.deviation).collect();
-                let Some(b) = weighted_least_squares(&x, &y, &w) else {
-                    continue;
-                };
-                let candidate = ParityFit {
-                    deviation: [b[0], b[1], b[2]],
-                    lambda,
-                    ..*fit
-                };
-                let error: f64 = cells
-                    .iter()
-                    .zip(&w)
-                    .map(|(c, w)| {
-                        let d = candidate.deviation(c.empties.into(), c.shallow_depth.into());
-                        w * (d - c.deviation).powi(2)
-                    })
-                    .sum();
-                if best.is_none_or(|(e, _, _)| error < e) {
-                    best = Some((error, lambda, candidate.deviation));
-                }
-            }
-            let (_, lambda, deviation) = best.ok_or("endgame deviation fit failed")?;
-            fit.lambda = lambda;
-            fit.deviation = deviation;
+            // `ln(deviation) = c0 + c1·ln(e - s) + c2·ln(s + 1)` を重み付き最小二乗で当てはめる。
+            let x_dev: Vec<Vec<f64>> = cells
+                .iter()
+                .map(|c| {
+                    let (e, s) = (f64::from(c.empties), f64::from(c.shallow_depth));
+                    vec![1.0, (e - s).max(1.0).ln(), (s + 1.0).ln()]
+                })
+                .collect();
+            let y_dev: Vec<f64> = cells.iter().map(|c| c.deviation.max(0.1).ln()).collect();
+            let b =
+                weighted_least_squares(&x_dev, &y_dev, &w).ok_or("endgame deviation fit failed")?;
+            fit.deviation = [b[0], b[1], b[2]];
+            fit.last_empties = cells.iter().map(|c| c.empties).max().unwrap();
+            fit.max_shallow = cells.iter().map(|c| c.shallow_depth).max().unwrap();
         }
-        Ok(Self {
-            parity,
-            last_empties: cells.iter().map(|c| c.empties).max().unwrap(),
-            max_shallow: cells.iter().map(|c| c.shallow_depth).max().unwrap(),
-        })
+        Ok(Self { parity })
     }
 
     /// 空きマス `empties`・浅い深さ `shallow` の完全読みルールを生成する。
-    /// 浅い深さは同じ偶奇を保ちつつ、実測範囲および最小残り深さ制約内に収まるよう調整する。
+    /// 浅い深さは同じ偶奇を保ちつつ最小残り深さ制約内に収まるよう調整する。
+    /// `slope`/`intercept` のみ当該偶奇の実測範囲で頭打ちにし、`deviation` は真の `(e, s)` でべき乗外挿する。
     fn rule(&self, empties: u8, shallow: u8) -> Rule {
         let mut s = shallow;
-        while s > self.max_shallow || s + EXACT_MIN_REMAINING > empties {
+        while s >= 2 && s + EXACT_MIN_REMAINING > empties {
             s -= 2;
         }
         let f = &self.parity[usize::from(s % 2)];
         let (e, sf) = (f64::from(empties), f64::from(s));
-        let measured = f64::from(empties.min(self.last_empties));
+        let measured_e = f64::from(empties.min(f.last_empties));
+        let measured_s = f64::from(s.min(f.max_shallow));
         Rule {
             exact: true,
             depth: empties,
             empties,
             shallow_depth: s,
-            slope: f.slope(measured, sf),
-            intercept: f.intercept(measured, sf),
+            slope: f.slope(measured_e, measured_s),
+            intercept: f.intercept(measured_e, measured_s),
             deviation: f.deviation(e, sf),
         }
     }
@@ -1073,13 +1085,13 @@ impl ExactFormula {
         for (par, f) in self.parity.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "# exact formula, {} shallow depth: slope {:?} intercept {:?} (in [1, e, s], e capped at {}) deviation² ({:?})·(1-exp(-(e-s)/{:.4}))",
+                "# exact formula, {} shallow depth: slope {:?} intercept {:?} (in [1, e, s], capped at e={}, s={}) ln_deviation {:?} (in [1, ln(e-s), ln(s+1)])",
                 if par == 0 { "even" } else { "odd" },
                 f.slope,
                 f.intercept,
-                self.last_empties,
-                f.deviation,
-                f.lambda
+                f.last_empties,
+                f.max_shallow,
+                f.deviation
             );
         }
         out
@@ -1111,12 +1123,37 @@ mod tests {
         assert_eq!(
             (
                 exact_shallow(12),
-                exact_shallow(18),
-                exact_shallow(25),
-                exact_shallow(30)
+                exact_shallow(16),
+                exact_shallow(24),
+                exact_shallow(32),
+                exact_shallow(40),
+                exact_shallow(45)
             ),
-            (1, 6, 7, 8)
+            (1, 4, 6, 8, 10, 11)
         );
+        assert_eq!(
+            (
+                midgame_shallow(4),
+                midgame_shallow(5),
+                midgame_shallow(8),
+                midgame_shallow(12),
+                midgame_shallow(20),
+                midgame_shallow(30),
+                midgame_shallow(40)
+            ),
+            (0, 1, 2, 4, 6, 10, 12)
+        );
+        for d in 4..=60u8 {
+            let s = midgame_shallow(d);
+            assert!(s < d && d - s >= 4 && s % 2 == d % 2, "mid d={d} s={s}");
+        }
+        for e in 12..=60u8 {
+            let s = exact_shallow(e);
+            assert!(s + EXACT_MIN_REMAINING <= e, "exact e={e} s={s}");
+            if e >= 16 {
+                assert_eq!(s % 2, e % 2, "exact parity e={e} s={s}");
+            }
+        }
         assert!("12..=24".parse::<EmptiesRange>().is_ok());
         assert!("0..3".parse::<EmptiesRange>().is_err());
     }
@@ -1239,7 +1276,7 @@ mod tests {
         let mut samples = Vec::new();
         for empties in [16u8, 24, 36, 48] {
             for depth in [4u8, 6, 8, 10, 12] {
-                let shallow_depth = SHALLOW_BY_DEPTH[usize::from(depth)];
+                let shallow_depth = midgame_shallow(depth);
                 for i in 0..20 {
                     let shallow = (i - 10) * 2;
                     let bias = if depth % 2 == 0 { 2 } else { -2 };
@@ -1269,15 +1306,14 @@ mod tests {
         let pfit = ParityFit {
             slope: [1.0, 0.0, 0.0],
             intercept: [0.0, 0.0, 0.0],
-            deviation: [4.0, 0.0, 0.0],
-            lambda: 10.0,
-        };
-        let formula = ExactFormula {
-            parity: [pfit, pfit],
+            deviation: [4.0f64.ln(), 0.0, 0.0],
             last_empties: 20,
             max_shallow: 6,
         };
-        let (rules, report) = fit(&samples, &formula).unwrap();
+        let formula = ExactFormula {
+            parity: [pfit, pfit],
+        };
+        let (rules, report) = fit(&samples, &[], &formula).unwrap();
         let mid: Vec<&Rule> = rules.iter().filter(|r| !r.exact).collect();
         assert!(!mid.is_empty());
         for r in &mid {
@@ -1286,5 +1322,38 @@ mod tests {
             assert!(r.deviation > 0.0);
         }
         assert!(report.contains("slope 1.0 (fixed), intercept 0.0 (fixed)"));
+    }
+
+    #[test]
+    fn exact_formula_clamps_slope_and_intercept_per_parity_without_clamping_deviation() {
+        let even = ParityFit {
+            slope: [1.0, 0.0, 0.01],
+            intercept: [0.0, 0.0, 0.5],
+            deviation: [0.0, 0.5, -0.25],
+            last_empties: 24,
+            max_shallow: 12,
+        };
+        let odd = ParityFit {
+            slope: [1.0, 0.0, -0.02],
+            intercept: [0.0, 0.0, -1.0],
+            deviation: [0.0, 0.5, -0.25],
+            last_empties: 23,
+            max_shallow: 11,
+        };
+        let formula = ExactFormula {
+            parity: [even, odd],
+        };
+        // Odd rule at s=13 must clamp slope/intercept to odd.max_shallow (11), not even.max_shallow (12).
+        let r_odd = formula.rule(55, 13);
+        assert_eq!(r_odd.shallow_depth, 13);
+        assert!((r_odd.slope - odd.slope(23.0, 11.0)).abs() < 1e-12);
+        assert!((r_odd.intercept - odd.intercept(23.0, 11.0)).abs() < 1e-12);
+        assert!((r_odd.deviation - odd.deviation(55.0, 13.0)).abs() < 1e-12);
+
+        let r_even = formula.rule(56, 14);
+        assert_eq!(r_even.shallow_depth, 14);
+        assert!((r_even.slope - even.slope(24.0, 12.0)).abs() < 1e-12);
+        assert!((r_even.intercept - even.intercept(24.0, 12.0)).abs() < 1e-12);
+        assert!((r_even.deviation - even.deviation(56.0, 14.0)).abs() < 1e-12);
     }
 }

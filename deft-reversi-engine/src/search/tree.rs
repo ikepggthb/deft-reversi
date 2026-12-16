@@ -1860,7 +1860,14 @@ impl Context {
             let score = if rule.shallow_depth == 0 {
                 eval
             } else {
-                self.probcut_shallow(board, state, bound - 1, rule.shallow_depth, exact)?
+                self.probcut_shallow(
+                    board,
+                    state,
+                    bound - 1,
+                    rule.shallow_depth,
+                    exact,
+                    strict_probcut,
+                )?
             };
             if score >= bound {
                 self.stats.probcut_cuts += 1;
@@ -1872,7 +1879,14 @@ impl Context {
             let score = if rule.shallow_depth == 0 {
                 eval
             } else {
-                self.probcut_shallow(board, state, bound, rule.shallow_depth, exact)?
+                self.probcut_shallow(
+                    board,
+                    state,
+                    bound,
+                    rule.shallow_depth,
+                    exact,
+                    strict_probcut,
+                )?
             };
             if score <= bound {
                 self.stats.probcut_cuts += 1;
@@ -1883,8 +1897,8 @@ impl Context {
     }
 
     /// ProbCut 用の浅い探索です。
-    /// 深さ 4 以上では Edax と同様に 1 段限りの再帰中盤 ProbCut を許可します（単独選択探索時は常に 99% 信頼度で検証し、
-    /// 83%→95%→99% ステージ間で高信頼度な中盤 TT エントリも共有します）。
+    /// 深さ 4 以上では Edax と同様に、中盤・終盤ともに 1 段限りの再帰中盤 ProbCut を許可します
+    /// （単独選択探索時は常に 99% 信頼度で検証し、83%→95%→99% ステージ間で高信頼度な中盤 TT エントリも共有します）。
     fn probcut_shallow(
         &mut self,
         board: Board,
@@ -1892,16 +1906,27 @@ impl Context {
         alpha: i32,
         depth: u8,
         from_exact: bool,
+        in_strict_probcut: bool,
     ) -> Result<i32, Aborted> {
         if depth == 1 {
             return self.ordering_search(board, state, alpha, alpha + 1, 1);
         }
-        let allow_recursive = from_exact && depth >= 4;
+        let (probcut, strict_probcut) = if depth < 4 {
+            (false, false)
+        } else if self.runtime.exact_preparation {
+            // 終盤準備パスでは終盤ノード直下の 1 段のみ外側の選択率で再帰 ProbCut を許可する。
+            (from_exact, false)
+        } else if !in_strict_probcut {
+            // 通常の中盤・終盤探索では 1 段限り 99% 信頼度（strict_probcut）で再帰 ProbCut を許可する。
+            (true, true)
+        } else {
+            (false, false)
+        };
         let spec = SearchSpec {
             depth,
             exact: false,
-            probcut: allow_recursive,
-            strict_probcut: allow_recursive && !self.runtime.exact_preparation,
+            probcut,
+            strict_probcut,
         };
         self.nws_node(board, Some(state), alpha, spec, true)
     }
