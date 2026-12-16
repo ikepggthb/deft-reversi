@@ -102,11 +102,13 @@ impl Budget {
         Self { soft, max, hard }
     }
 
-    /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` 目標を緩やかに短縮する
-    /// （平常時の途中打ち切り上限 `max` と絶対上限 `hard` は維持し、過度な早期打ち切りを防ぐため下限を元の 75% とする）。
+    /// 先読みで相手の最善応手（PV）が的中した場合に、先読み済み時間に応じて `soft` と平常時上限 `max` を短縮する。
+    /// 先読み済みの段が 0 ms で完了して重い次段で `max` まで浪費するのを防ぎつつ、
+    /// `soft <= max <= hard`（`soft` 下限は元の 75%、異常時の `hard` 延長余地は維持）を保つ。
     pub fn with_ponder_hit(mut self, ponder_elapsed: Duration) -> Self {
         let min_soft = self.soft.saturating_mul(3) / 4;
         self.soft = self.soft.saturating_sub(ponder_elapsed / 4).max(min_soft);
+        self.max = self.max.saturating_sub(ponder_elapsed / 2).max(self.soft);
         self
     }
 
@@ -647,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn ponder_hit_trims_soft_without_lowering_max_or_hard() {
+    fn ponder_hit_trims_soft_and_max_within_soft_and_hard() {
         let ms = Duration::from_millis;
         let base = Budget {
             soft: ms(2000),
@@ -656,11 +658,11 @@ mod tests {
         };
         let partial = base.with_ponder_hit(ms(1000));
         assert_eq!(partial.soft, ms(1750));
-        assert_eq!(partial.max, ms(4000));
+        assert_eq!(partial.max, ms(3500));
         assert_eq!(partial.hard, ms(6000));
         let capped = base.with_ponder_hit(ms(10_000));
         assert_eq!(capped.soft, ms(1500));
-        assert_eq!(capped.max, ms(4000));
+        assert_eq!(capped.max, ms(1500));
         assert_eq!(capped.hard, ms(6000));
     }
 
