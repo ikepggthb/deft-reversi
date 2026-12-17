@@ -827,15 +827,31 @@ fn timed_level_iterations(max_level: u8, empties: u8) -> Vec<Iteration> {
         if endgame_start < steps.len() && (target_depth & 1) != (empties & 1) {
             target_depth = target_depth.saturating_sub(1);
         }
+        // 空き 28 マス以上から終盤ステージへ移行する時間制限付き探索では、中盤深さを
+        // `empties - 18` で打ち止めにして 95% 選択率へ引き上げてから終盤 `e85%` へ進みます。
+        let midgame_cap = empties.saturating_sub(18);
+        let escalate =
+            endgame_start < steps.len() && midgame_cap >= 10 && target_depth > midgame_cap;
+        if escalate {
+            target_depth = midgame_cap;
+        }
         let depths = if target_depth == 0 {
             Vec::new()
         } else {
             iterative_depths(target_depth)
         };
-        steps.splice(
-            ..endgame_start,
-            depths.into_iter().map(|depth| Iteration { depth, ..target }),
-        );
+        let mut midgame: Vec<_> = depths
+            .into_iter()
+            .map(|depth| Iteration { depth, ..target })
+            .collect();
+        if escalate {
+            midgame.push(Iteration {
+                depth: target_depth,
+                exact: false,
+                selectivity: Selectivity::Percent95,
+            });
+        }
+        steps.splice(..endgame_start, midgame);
     }
     steps
 }
@@ -1015,39 +1031,43 @@ mod timed_level_tests {
     #[test]
     fn depth_and_endgame_stages_follow_the_level_table() {
         use Selectivity::*;
-        for (empties, level, first_depth, max_depth, endgame) in [
-            (7, 60, 1, 0, &[Full][..]),
-            (14, 1, 1, 1, &[]),
-            (14, 60, 2, 4, &[Percent85, Full]),
-            (24, 60, 6, 18, &[Percent85, Percent98, Percent99, Full]),
-            (28, 21, 5, 21, &[]),
-            (28, 22, 6, 20, &[Percent85]),
+        for (empties, level, first_depth, max_depth, escalate_95, endgame) in [
+            (7, 60, 1, 0, false, &[Full][..]),
+            (14, 1, 1, 1, false, &[]),
+            (14, 60, 2, 4, false, &[Percent85, Full]),
+            (24, 60, 6, 18, false, &[Percent85, Percent98, Percent99, Full]),
+            (28, 21, 5, 21, false, &[]),
+            (28, 22, 6, 10, true, &[Percent85]),
             (
                 28,
                 60,
                 6,
-                20,
+                10,
+                true,
                 &[Percent85, Percent95, Percent98, Percent99, Full],
             ),
             (
                 40,
                 60,
                 6,
-                28,
+                22,
+                true,
                 &[Percent85, Percent95, Percent98, Percent99, Full],
             ),
             (
                 45,
                 60,
                 5,
-                33,
+                27,
+                true,
                 &[Percent85, Percent95, Percent98, Percent99, Full],
             ),
             (
                 60,
                 60,
                 6,
-                48,
+                42,
+                true,
                 &[Percent85, Percent95, Percent98, Percent99, Full],
             ),
         ] {
@@ -1058,6 +1078,11 @@ mod timed_level_tests {
                     exact: false,
                     selectivity: Percent83,
                 })
+                .chain(escalate_95.then_some(Iteration {
+                    depth: max_depth,
+                    exact: false,
+                    selectivity: Percent95,
+                }))
                 .chain(endgame.iter().map(|&selectivity| Iteration {
                     depth: empties,
                     exact: true,
