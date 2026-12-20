@@ -1,0 +1,19 @@
+{
+  "name": "deft-reversi-web",
+  "private": true,
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "scripts": {
+    "wasm": "sh scripts/wasm.sh",
+    "wasm:test": "sh scripts/wasm-test.sh",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "deploy": "sh scripts/deploy.sh"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

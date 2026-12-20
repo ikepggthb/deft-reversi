@@ -1,0 +1,9 @@
+node_modules/
+dist/
+# wasm-pack の出力（pnpm run wasm で生成する。wasm-mt はマルチスレッド版、-relaxed は Relaxed SIMD 版）
+src/wasm/
+src/wasm-relaxed/
+src/wasm-mt/
+src/wasm-mt-relaxed/
+# 評価モデルはリポジトリに含めない（README の手順で配置する）
+public/models/

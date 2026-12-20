@@ -1,22 +1,22 @@
 [package]
-name = "deft-reversi-web"
-version = "0.1.0"
-edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-[dependencies]
-deft_reversi_engine = { path = "../deft-reversi-engine" } 
-wasm-bindgen = {version = "0.2.87", features = ["serde-serialize"] }
-serde = { version = "1.0", features = ["derive"] }
-serde-wasm-bindgen = "0.4"
-js-sys = "0.3.72"
-wasm-bindgen-futures = "0.4.45"
-getrandom = { version = "0.2.15", features = ["js"] }
-rand = "0.8.5"
+name = "deft_reversi_web"
+version = "2.0.0-alpha.1"
+description = "WebAssembly binding of the Deft Reversi engine for the web application"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lib]
-crate-type=["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
-[package.metadata.wasm-pack.profile.release]
-wasm-opt = ['-O4']
+[dependencies]
+# A copy of the engine, kept apart from deft-reversi-engine (see engine/README.md).
+deft_reversi_web_engine = { path = "engine" }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+# The model is shipped gzip-compressed and inflated inside wasm.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
