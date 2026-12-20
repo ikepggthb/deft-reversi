@@ -160,6 +160,12 @@ pub struct GenerateSelfplayArgs {
     /// 中盤探索の MPC 選択率（83, 85, 95, 98, 99, 100）。
     #[arg(long, default_value_t = 83)]
     selectivity: u8,
+    /// 中盤探索の基準深さ（偶奇バランスを取るため `mid_depth - 1` と `mid_depth` を 50:50 で切替。既定 12 = 11/12）。
+    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(2..=60))]
+    mid_depth: u8,
+    /// 揺らぎ区間（`ply < K`）の着手選択を `d=4` Softmax ではなく純粋な一様ランダム手にする。
+    #[arg(long, default_value_t = false)]
+    pure_random_perturb: bool,
 }
 
 #[derive(Args, Debug)]
@@ -685,6 +691,7 @@ fn play_one_game(
     delta: i32,
     top_k: usize,
     temp: f64,
+    pure_random_perturb: bool,
     rng: &mut StdRng,
     out: &mut Vec<DgenRecord>,
 ) -> Result<()> {
@@ -772,7 +779,7 @@ fn play_one_game(
                 }
             }
             // 着手選択
-            let action = if ply == rand_plies[0] || ply == rand_plies[1] {
+            let action = if pure_random_perturb || ply == rand_plies[0] || ply == rand_plies[1] {
                 let moves: Vec<Square> = board.legal_moves().into_iter().collect();
                 Action::Place(moves[rng.gen_range(0..moves.len())])
             } else {
@@ -826,6 +833,9 @@ fn play_one_game(
 }
 
 pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
+    if !(2..=60).contains(&args.mid_depth) {
+        return Err(format!("invalid --mid-depth {}: expected 2..=60", args.mid_depth).into());
+    }
     let sel = parse_selectivity(args.selectivity)?;
     let bands = parse_k_weights(&args.k_weights)?;
     let threads = default_threads(args.threads);
@@ -948,6 +958,8 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
             let delta = args.delta;
             let top_k = args.top_k;
             let temp = args.temp;
+            let mid_depth_hi = args.mid_depth;
+            let pure_rand = args.pure_random_perturb;
 
             scope.spawn(move || {
                 let file = match File::create(&shard_path) {
@@ -980,7 +992,11 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
                     let game_id = gid_off.wrapping_add(idx as u32).wrapping_add(1);
                     let game_id = if game_id == 0 { 1 } else { game_id };
                     let band = choose_k_band(&bands, rng.r#gen());
-                    let mid_depth = if idx.is_multiple_of(2) { 12 } else { 11 };
+                    let mid_depth = if idx.is_multiple_of(2) {
+                        mid_depth_hi
+                    } else {
+                        mid_depth_hi - 1
+                    };
                     let start_board = if rng.r#gen::<f64>() < bal_ratio {
                         bal_b[rng.gen_range(0..bal_b.len())]
                     } else {
@@ -999,6 +1015,7 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
                         delta,
                         top_k,
                         temp,
+                        pure_rand,
                         &mut rng,
                         &mut buf,
                     ) {
@@ -1490,6 +1507,7 @@ mod tests {
                 6,
                 4,
                 2.0,
+                false,
                 &mut rng,
                 &mut recs,
             )
