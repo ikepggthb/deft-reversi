@@ -1770,6 +1770,11 @@ textarea:focus-visible {
   opacity: 0.3;
 }
 
+/* 全棋譜の解析のリンク（グラフの見出しを省いた代わり）。グラフの目盛りから離す。 */
+.m-analyze-record {
+  margin-top: 8px;
+}
+
 /* グラフは枠・見出し・読み取りの行を省き、線と目盛りだけにする（タップで局面へ移る）。 */
 .m-analysis .graph-grip,
 .m-analysis .graph-header,

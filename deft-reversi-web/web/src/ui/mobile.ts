@@ -24,8 +24,8 @@ import { caption, disc, link, primary, segmented, stepper } from './widgets';
 const HEADER = 48;
 const STATUS = 36;
 const ACTIONS = 52;
-/** 解析の 2 行（評価と読み筋）。 */
-const SUMMARY = 36 + 20 + 8;
+/** 解析の 2 行（評価と読み筋）と、グラフの下の全棋譜の解析のリンク（上の余白つき）。 */
+const SUMMARY = 36 + 20 + 8 + (8 + 20 + 8);
 /** グラフの目盛りと下の余白。 */
 const GRAPH_AXIS = 14 + 8;
 /** これより低くしか取れないときは、グラフを出さない。 */
@@ -185,7 +185,15 @@ function renderAnalysisPane(app: App, width: number, graph: number | null): HTML
     div({ class: 'grow' }),
     searching && !analyzer.batchProgress() ? link(t.stop, () => app.run({ type: 'stopAnalysis' })) : canSolve ? link(t.exactSolve, () => app.run({ type: 'analyzeExact' })) : null,
   );
-  return div({ class: 'm-analysis' }, main, sub, graph === null ? null : renderGraph(app, width, graph));
+  // PC ではグラフの見出しにあるボタン。スマホでは見出しを省くので、ここに出す。
+  // 全棋譜の解析中は、上の状態の行に進み具合と停止が出るのでリンクは出さない。行は残し、グラフの高さを変えない。
+  const analyzed = Array.from({ length: history.actions.length + 1 }, (_, k) => analyzer.blackValue(history, k)).every((v) => v !== null);
+  const record = div(
+    { class: ['m-summary-line', 'm-analyze-record'] },
+    div({ class: 'grow' }),
+    analyzer.batchProgress() ? null : link(t.analyzeRecord, () => app.run({ type: 'analyzeRecord', redo: analyzed })),
+  );
+  return div({ class: 'm-analysis' }, main, sub, graph === null ? null : renderGraph(app, width, graph), record);
 }
 
 // ---- 操作のバー ----
