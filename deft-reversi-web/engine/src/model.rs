@@ -18,6 +18,7 @@
 //!   （隠れユニットあたり `PEN_INPUTS` 個の重み）を格納します。
 use crate::{
     evaluation::PatternModel,
+    mirrored,
     search::{ProbCutRule, ProbCutSigmas, validate_calibration},
 };
 use std::{
@@ -54,9 +55,31 @@ impl Model {
     pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::from_bytes(&std::fs::read(path)?)
     }
-    /// メモリ上のバイト列から DPR2 モデルをデコードします。
+    /// メモリ上のバイト列から DPR2 モデル（または鏡像の重複を省いた DPRM）をデコードします。
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-        let (pattern, mut rest, calibrated) = read_weights(bytes)?;
+        Self::from_reader(bytes)
+    }
+    /// DPR2 モデル（または鏡像の重複を省いた DPRM、`mirrored.rs` 参照）を読みながらデコードします。
+    /// 全体のバイト列を持たずに済むので、gzip の展開と合わせればメモリを抑えられます。
+    pub fn from_reader(mut input: impl Read) -> io::Result<Self> {
+        let mut header = [0; 8];
+        input.read_exact(&mut header)?;
+        let version = u32::from_le_bytes(header[4..].try_into().unwrap());
+        match &header[..4] {
+            b"DPR2" => Self::read_body(version, input),
+            magic if magic == mirrored::MAGIC => {
+                Self::read_body(version, mirrored::Expand::new(input, version))
+            }
+            _ => Err(invalid_data("not a DPR2 model")),
+        }
+    }
+    /// ヘッダより後ろを読みます。
+    fn read_body(version: u32, mut input: impl Read) -> io::Result<Self> {
+        let pattern = read_weights(version, &mut input)?;
+        let mut rest = Vec::new();
+        input.read_to_end(&mut rest)?;
+        let calibrated = version == 2 || (version >= 3 && !rest.is_empty());
+        let mut rest = rest.as_slice();
         let calibration = if calibrated {
             Some(read_calibration(&mut rest)?)
         } else {
@@ -70,13 +93,26 @@ impl Model {
             calibration,
         })
     }
+    /// [`write_to`](Self::write_to) で書き出すときの DPR2 のバージョンです。
+    pub fn format(&self) -> u32 {
+        match self.pattern.version() {
+            1 if self.calibration.is_some() => 2,
+            v => v,
+        }
+    }
     /// モデルファイルから ProbCut 較正部分を無視して評価重みだけを読み込みます。
     /// 旧エンジンの較正を含むモデルに対して、新しいルールで較正をやり直す用途で使います。
     #[cfg(feature = "tuning")]
     pub fn weights_from_file(path: impl AsRef<Path>) -> io::Result<Self> {
         let bytes = std::fs::read(path)?;
-        let (pattern, _, _) = read_weights(&bytes)?;
-        Ok(Self::from_pattern(pattern))
+        let (header, mut body) = bytes
+            .split_at_checked(8)
+            .ok_or_else(|| invalid_data("not a DPR2 model"))?;
+        if &header[..4] != b"DPR2" {
+            return Err(invalid_data("not a DPR2 model"));
+        }
+        let version = u32::from_le_bytes(header[4..].try_into().unwrap());
+        Ok(Self::from_pattern(read_weights(version, &mut body)?))
     }
     /// モデルが ProbCut 較正データを保持しているかを返します。
     pub fn has_calibration(&self) -> bool {
@@ -86,10 +122,7 @@ impl Model {
     /// 補助ニューラルネットを持つ場合はバージョン 3 または 4（`PatternModel::version` に準拠）として、
     /// 持たない場合は較正の有無に応じてバージョン 2 または 1 として書き出します。
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
-        let version = match self.pattern.version() {
-            1 if self.calibration.is_some() => 2,
-            v => v,
-        };
+        let version = self.format();
         out.write_all(b"DPR2")?;
         out.write_all(&version.to_le_bytes())?;
         self.pattern.write_phases(&mut out)?;
@@ -145,27 +178,18 @@ impl Model {
     }
 }
 
-/// 評価重み（および v3/v4 の補助ニューラルネット）を読み込み、残りのバイト列と較正データの有無フラグを返します。
-fn read_weights(mut bytes: &[u8]) -> io::Result<(PatternModel, &[u8], bool)> {
-    let mut header = [0; 8];
-    bytes.read_exact(&mut header)?;
-    if &header[..4] != b"DPR2" {
-        return Err(invalid_data("not a DPR2 model"));
-    }
-    let version = u32::from_le_bytes(header[4..].try_into().unwrap());
+/// ヘッダより後ろの評価重み（および v3/v4 の補助ニューラルネット）を読み込みます。
+fn read_weights(version: u32, input: &mut impl Read) -> io::Result<PatternModel> {
     if !matches!(version, 1..=4) {
         return Err(invalid_data(format!("unsupported DPR2 version {version}")));
     }
-    let mut pattern = PatternModel::read_phases(&mut bytes)?;
+    let mut pattern = PatternModel::read_phases(&mut *input)?;
     if version >= 3 {
-        pattern = pattern.read_pen(&mut bytes, version)?;
+        pattern = pattern.read_pen(&mut *input, version)?;
     }
-    // v2 は較正必須、v3 以降は末尾にデータが残っていれば較正ありとみなす。
-    let calibrated = version == 2 || (version >= 3 && !bytes.is_empty());
-    Ok((pattern, bytes, calibrated))
+    Ok(pattern)
 }
 
-/// `MPC2` ブロックから ProbCut ステージ倍率とルール群を読み込んで検証します。
 fn read_calibration(input: &mut &[u8]) -> io::Result<Calibration> {
     const REFIT: &str = "fit the calibration again (`train mpc --fit-only`)";
     let mut tag = [0; 4];

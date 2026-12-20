@@ -13,7 +13,6 @@ use deft_reversi_web_engine::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    io::Read,
     sync::atomic::{AtomicI32, Ordering},
     time::Duration,
 };
@@ -311,6 +310,7 @@ struct EngineInfo {
     git_revision: &'static str,
     search_revision: u32,
     model_format: u32,
+    /// 受け取ったモデルのファイルの大きさ（圧縮したままの大きさ）です。
     model_bytes: f64,
     calibrated: bool,
     tt_mib: usize,
@@ -326,25 +326,22 @@ pub struct WebEngine {
 
 #[wasm_bindgen]
 impl WebEngine {
-    /// `.dpr2` モデル（gzip で圧縮したものでもよい）、置換表サイズ（MiB）、探索スレッド数からエンジンを作ります。
+    /// `.dpr2` モデル（鏡像の重複を省いた `.dprm` でも、gzip で圧縮したものでもよい）、
+    /// 置換表サイズ（MiB）、探索スレッド数からエンジンを作ります。
     ///
-    /// `on_phase` は、展開を終えてモデルを読み始めるときに `"build"` を引数に呼ばれます。
+    /// gzip の展開と DPRM の復元は、モデルを読みながら行います（展開した全体を一度に持ちません）。
     /// モデルを二重に持たないよう、最小の置換表でエンジンを作ってから広げます。
     /// 置換表を確保できなければ、半分ずつ減らして確保できる大きさで動かします。
     /// スレッドを起動できなければ 1 スレッドで動かします。
     #[wasm_bindgen(constructor)]
-    pub fn new(
-        model: Vec<u8>,
-        tt_mib: usize,
-        threads: usize,
-        on_phase: &js_sys::Function,
-    ) -> Result<WebEngine, JsError> {
-        let model = inflate(model)?;
-        let _ = on_phase.call1(&JsValue::NULL, &JsValue::from_str("build"));
-        let format = model
-            .get(4..8)
-            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        let parsed = Model::from_bytes(&model).map_err(js_error)?;
+    pub fn new(model: Vec<u8>, tt_mib: usize, threads: usize) -> Result<WebEngine, JsError> {
+        let parsed = if model.starts_with(&[0x1f, 0x8b]) {
+            Model::from_reader(flate2::read::GzDecoder::new(model.as_slice()))
+        } else {
+            Model::from_bytes(&model)
+        }
+        .map_err(js_error)?;
+        let format = parsed.format();
         let calibrated = parsed.has_calibration();
         let options = |threads, tt_mib| EngineOptions::default().threads(threads).tt_mib(tt_mib);
         let mut engine = Engine::new(parsed, options(1, MIN_TT_MIB)).map_err(js_error)?;
@@ -442,19 +439,4 @@ fn clamp_threads(threads: usize) -> usize {
     } else {
         1
     }
-}
-
-/// gzip で圧縮されていれば展開します。展開後の大きさは gzip の末尾（ISIZE）から読み、一度で確保します。
-fn inflate(bytes: Vec<u8>) -> Result<Vec<u8>, JsError> {
-    if !bytes.starts_with(&[0x1f, 0x8b]) {
-        return Ok(bytes);
-    }
-    let size = bytes
-        .last_chunk::<4>()
-        .map_or(0, |b| u32::from_le_bytes(*b) as usize);
-    let mut out = Vec::with_capacity(size);
-    flate2::read::GzDecoder::new(bytes.as_slice())
-        .read_to_end(&mut out)
-        .map_err(|e| JsError::new(&format!("could not inflate the model: {e}")))?;
-    Ok(out)
 }

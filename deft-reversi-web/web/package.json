@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "wasm": "sh scripts/wasm.sh",
+    "wasm:test": "sh scripts/wasm-test.sh",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",

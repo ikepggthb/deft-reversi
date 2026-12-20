@@ -19,6 +19,7 @@ import { editorKeys, renderEditorBar, renderEditorBoard, renderEditorTools } fro
 import { div, h, morph, span, type Child } from './h';
 import { s, setLang } from './i18n';
 import { renderLoading } from './loading';
+import { mobileCell, renderMobile, renderMobileMenu, renderMobileNewGame, renderMobileRecord } from './mobile';
 import { GRAPH_CHROME, GRAPH_GRIP, renderAi, renderGraph, renderRecord } from './panels';
 import { play } from './sound';
 import { flushGame, newestGame, saveGame } from './storage';
@@ -27,7 +28,7 @@ import { applyTheme, colors } from './theme';
 import { disc, link, plainButton } from './widgets';
 
 const PASS_NOTICE_MS = 600;
-const LEFT_WIDTH = 170;
+const LEFT_WIDTH = 210;
 const RIGHT_WIDTH = 240;
 const GAP = 28;
 const TOOLBAR_HEIGHT = 36;
@@ -38,6 +39,8 @@ const MIN_CELL = 28;
 const NARROW_BOARD_CHROME = TOOLBAR_HEIGHT + 2 * 12 + 18;
 /** これより狭い画面では、左右の列を盤の下に並べる。 */
 const NARROW = 860;
+/** これより低い画面（横向きのスマホなど）も、幅が狭いときと同じ組み方にする。 */
+const SHORT = 520;
 
 
 export interface EditorState {
@@ -56,10 +59,14 @@ export class App {
   levels: LevelPhase[][] | null = null;
   load: LoadPhase | null = { phase: 'wasm' };
   loadError: string | null = null;
+  /** 評価関数をダウンロードしてよいかを尋ねているとき、その大きさ（不明なら bytes は null）。 */
+  downloadRequest: { bytes: number | null } | null = null;
   /** 読み込み画面を閉じたか（読み込みに失敗して AI なしで続けるときも閉じる）。 */
   loadingDismissed = false;
   dialog: Dialog | null = null;
   menuOpen = false;
+  /** スマホ向けの画面で、棋譜のシートを開いているか。 */
+  recordOpen = false;
   notice: string | null = null;
   editor: EditorState | null = null;
   animation: FlipAnimation | null = null;
@@ -138,6 +145,9 @@ export class App {
     switch (event.type) {
       case 'loading':
         this.load = event.load;
+        break;
+      case 'confirmDownload':
+        this.downloadRequest = { bytes: event.bytes };
         break;
       case 'ready':
         this.load = null;
@@ -373,8 +383,9 @@ export class App {
       }
       return;
     }
-    if (this.menuOpen && key === 'Escape') {
+    if ((this.menuOpen || this.recordOpen) && key === 'Escape') {
       this.menuOpen = false;
+      this.recordOpen = false;
       this.render();
       return;
     }
@@ -481,7 +492,7 @@ export class App {
   // ---- 寸法 ----
 
   narrow(): boolean {
-    return window.innerWidth < NARROW;
+    return window.innerWidth < NARROW || window.innerHeight < SHORT;
   }
 
   graphHeight(): number {
@@ -528,9 +539,21 @@ export class App {
       this.dispatch(this.controller.onEngine(event));
     }
     this.persist();
+    const narrow = this.narrow();
+    const mobile = narrow && !this.editor;
+    const overlays = (menu: Child) => [
+      this.passNotice ? this.renderPassNotice(this.passNotice.side) : null,
+      this.menuOpen ? menu : null,
+      this.dialog ? div({ class: 'overlay', key: 'overlay', onPointerDown: (e: Event) => e.target === e.currentTarget && this.closeDialog() }, mobile && this.dialog === 'newGame' ? renderMobileNewGame(this) : renderDialog(this, this.dialog)) : null,
+      this.loadingVisible() ? renderLoading(this) : null,
+    ];
+    if (mobile) {
+      morph(this.root, renderMobile(this, mobileCell(this)), this.recordOpen ? renderMobileRecord(this) : null, overlays(this.menuOpen ? renderMobileMenu(this) : null));
+      if (this.animation) this.render();
+      return;
+    }
     const graph = this.controller.analyzing && !this.editor ? this.graphHeight() : null;
     const cell = this.cellSize(graph);
-    const narrow = this.narrow();
     const left = this.editor ? renderEditorTools(this) : renderRecord(this);
     const center = this.editor
       ? div({ class: 'center' }, renderEditorBoard(this, cell))
@@ -548,10 +571,7 @@ export class App {
         this.editor ? div({ class: 'toolbar' }, renderEditorBar(this)) : this.renderToolbar(),
         div({ class: 'main' }, narrow ? [center, left, right] : [div({ class: 'left', style: { width: LEFT_WIDTH } }, left), center, div({ class: 'right', style: { width: RIGHT_WIDTH } }, right)]),
       ),
-      this.passNotice ? this.renderPassNotice(this.passNotice.side) : null,
-      this.menuOpen ? renderFileMenu(this) : null,
-      this.dialog ? div({ class: 'overlay', key: 'overlay', onPointerDown: (e: Event) => e.target === e.currentTarget && this.closeDialog() }, renderDialog(this, this.dialog)) : null,
-      this.loadingVisible() ? renderLoading(this) : null,
+      overlays(this.menuOpen ? renderFileMenu(this) : null),
     );
     if (this.animation) this.render();
   }
@@ -577,7 +597,7 @@ export class App {
     );
   }
 
-  private renderBoard(cell: number): HTMLElement {
+  renderBoard(cell: number): HTMLElement {
     const c = this.controller;
     const history = c.history;
     const position = history.current();
@@ -700,6 +720,14 @@ export class App {
       },
       div({ class: 'pass-notice-box' }, disc(24, side), div({ class: 'pass-notice-text' }, s().passes(s().colorName(side)))),
     );
+  }
+
+  /** 評価関数のダウンロードを始める。AI なしで続けていたときも、読み込み画面で進み具合を見せる。 */
+  startDownload(): void {
+    this.downloadRequest = null;
+    this.loadingDismissed = false;
+    this.engine.allowDownload();
+    this.render();
   }
 
   /** 読み込み画面を閉じて、AI なしで続ける。 */

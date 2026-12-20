@@ -7,11 +7,15 @@
 // ページが cross-origin isolated なら、共有メモリを使うマルチスレッド版の wasm を読み込む。
 // 探索スレッドはそれぞれ別の Worker（thread.ts）で動き、同じモジュールと同じメモリを使う。
 // そうでなければ（または読み込めなければ）1 スレッド版を使う。
+// どちらも、ブラウザが Relaxed SIMD に対応していればその版（評価関数の積和が速い）を使う。
 
 import type { WebEngine } from '../wasm-mt/deft_engine.js';
 import stUrl from '../wasm/deft_engine_bg.wasm?url';
+import stRelaxedUrl from '../wasm-relaxed/deft_engine_bg.wasm?url';
 import mtUrl from '../wasm-mt/deft_engine_bg.wasm?url';
+import mtRelaxedUrl from '../wasm-mt-relaxed/deft_engine_bg.wasm?url';
 import type { EngineInfo, FromWorker, LoadPhase, Report, ToWorker } from './protocol';
+import { loadThreadBindings, type ThreadBindings } from './bindings';
 import type { ThreadInit, ThreadReply } from './thread';
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -19,11 +23,24 @@ declare const self: DedicatedWorkerGlobalScope;
 /** モデルを入れておくキャッシュ。モデルを差し替えたら URL を変えれば古いものは使われない。 */
 const MODEL_CACHE = 'deft-reversi-models-v1';
 
-/** 2 つの版の wasm は同じ関数を書き出す（スレッドの関数は 1 スレッド版では何もしない）。 */
-type Bindings = typeof import('../wasm-mt/deft_engine.js');
+/** どの版の wasm も同じ関数を書き出す（スレッドの関数は 1 スレッド版では何もしない）。 */
+type Bindings = ThreadBindings;
+
+/**
+ * Relaxed SIMD の命令（i8x16.relaxed_swizzle）を 1 つ含む関数を、ブラウザが検証できるか。
+ * 中身は (func (result v128) (i8x16.relaxed_swizzle (v128.const 0) (v128.const 0)))。
+ */
+const RELAXED_SIMD = WebAssembly.validate(
+  new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b, 0x03, 0x02, 0x01, 0x00, 0x0a, 0x2b, 0x01, 0x29, 0x00,
+    0xfd, 0x0c, ...new Array<number>(16).fill(0), 0xfd, 0x0c, ...new Array<number>(16).fill(0), 0xfd, 0x80, 0x02, 0x0b,
+  ]),
+);
 
 let wasm: Bindings | null = null;
 let engine: WebEngine | null = null;
+/** 読み込んだ版が Relaxed SIMD 版か。 */
+let relaxed = false;
 /** マルチスレッド版で動いているときの、スレッドに渡すモジュールとメモリ。 */
 let shared: { module: WebAssembly.Module; memory: WebAssembly.Memory } | null = null;
 let stopBuffer: SharedArrayBuffer | null = null;
@@ -74,12 +91,34 @@ async function readBody(response: Response, cached: boolean): Promise<Uint8Array
   return loaded === buffer.length ? buffer : buffer.slice(0, loaded);
 }
 
-/** モデルを取得する。キャッシュにあればそこから読み、なければ取得してキャッシュに入れる。 */
-async function fetchModel(url: string): Promise<Uint8Array<ArrayBuffer>> {
+/** ダウンロードの許可（download メッセージ）を待っているときに、それを知らせる関数。 */
+let allowDownload: (() => void) | null = null;
+
+/** ダウンロードする大きさを HEAD で調べる。分からなければ null。 */
+async function downloadSize(url: string): Promise<number | null> {
+  try {
+    const response = await fetch(url, { method: 'HEAD' });
+    const size = Number(response.headers.get('Content-Length'));
+    return response.ok && Number.isFinite(size) && size > 0 ? size : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * モデルを取得する。キャッシュにあればそこから読み、なければ取得してキャッシュに入れる。
+ * confirm なら、取得する前にダウンロードしてよいかを尋ね、許されるまで待つ。
+ */
+async function fetchModel(url: string, confirm: boolean): Promise<Uint8Array<ArrayBuffer>> {
   const cache = await openCache();
   const hit = await cache?.match(url).catch(() => undefined);
   if (hit) return readBody(hit, true);
 
+  if (confirm) {
+    const allowed = new Promise<void>((resolve) => (allowDownload = resolve));
+    post({ type: 'confirmDownload', bytes: await downloadSize(url) });
+    await allowed;
+  }
   const response = await fetch(url);
   if (!response.ok) throw new Error(`model: HTTP ${response.status} ${url}`);
   const bytes = await readBody(response, false);
@@ -107,23 +146,38 @@ async function compile(url: string): Promise<WebAssembly.Module> {
   }
 }
 
-/** wasm を読み込む。共有メモリが使えればマルチスレッド版を試し、だめなら 1 スレッド版にする。 */
+/**
+ * wasm を読み込む。共有メモリが使えればマルチスレッド版を試し、だめなら 1 スレッド版にする。
+ * Relaxed SIMD に対応していればその版を試し、読み込めなければ通常の版にする。
+ */
 async function loadWasm(): Promise<Bindings> {
   if (self.crossOriginIsolated) {
-    try {
-      const [bindings, module] = await Promise.all([import('../wasm-mt/deft_engine.js'), compile(mtUrl)]);
-      const exports = await bindings.default({ module_or_path: module });
-      shared = { module, memory: exports.memory };
-      bindings.setThreadSpawner(spawnThread);
-      return bindings;
-    } catch (error) {
-      console.warn('[engine] multithreaded wasm is not available; using one thread:', error);
-      shared = null;
+    for (const withRelaxed of RELAXED_SIMD ? [true, false] : [false]) {
+      try {
+        const [bindings, module] = await Promise.all([loadThreadBindings(withRelaxed), compile(withRelaxed ? mtRelaxedUrl : mtUrl)]);
+        const exports = await bindings.default({ module_or_path: module });
+        shared = { module, memory: exports.memory };
+        relaxed = withRelaxed;
+        bindings.setThreadSpawner(spawnThread);
+        return bindings;
+      } catch (error) {
+        console.warn(`[engine] multithreaded${withRelaxed ? ' relaxed-SIMD' : ''} wasm is not available:`, error);
+        shared = null;
+      }
     }
   }
-  const bindings = (await import('../wasm/deft_engine.js')) as unknown as Bindings;
-  await bindings.default({ module_or_path: stUrl });
-  return bindings;
+  for (const withRelaxed of RELAXED_SIMD ? [true, false] : [false]) {
+    try {
+      const bindings = (await (withRelaxed ? import('../wasm-relaxed/deft_engine.js') : import('../wasm/deft_engine.js'))) as unknown as Bindings;
+      await bindings.default({ module_or_path: withRelaxed ? stRelaxedUrl : stUrl });
+      relaxed = withRelaxed;
+      return bindings;
+    } catch (error) {
+      if (!withRelaxed) throw error;
+      console.warn('[engine] relaxed-SIMD wasm is not available:', error);
+    }
+  }
+  throw new Error('wasm is not available');
 }
 
 /** 探索スレッドを 1 つ起動する（エンジンから同期で呼ばれる）。用意してある Worker に起動の番号を渡す。 */
@@ -151,7 +205,7 @@ async function prepareThreads(count: number): Promise<void> {
         else reject(new Error(event.data.message));
       };
       worker.onerror = (event) => reject(new Error(event.message || 'search thread failed to start'));
-      worker.postMessage({ type: 'init', module, memory, stopFlag: stopBuffer } satisfies ThreadInit);
+      worker.postMessage({ type: 'init', module, memory, stopFlag: stopBuffer, relaxed } satisfies ThreadInit);
     });
     worker.onmessage = null;
     idleThreads.push(worker);
@@ -160,13 +214,13 @@ async function prepareThreads(count: number): Promise<void> {
 }
 
 function info(): EngineInfo {
-  return { ...(engine!.info() as Omit<EngineInfo, 'threaded'>), threaded: shared !== null };
+  return { ...(engine!.info() as Omit<EngineInfo, 'threaded' | 'relaxedSimd'>), threaded: shared !== null, relaxedSimd: relaxed };
 }
 
-async function start(modelUrl: string, ttMib: number, threads: number, stopFlag: SharedArrayBuffer | null): Promise<void> {
+async function start(modelUrl: string, ttMib: number, threads: number, stopFlag: SharedArrayBuffer | null, confirm: boolean): Promise<void> {
   phase({ phase: 'wasm' });
   stopBuffer = stopFlag;
-  const [bindings, model] = await Promise.all([loadWasm(), fetchModel(modelUrl)]);
+  const [bindings, model] = await Promise.all([loadWasm(), fetchModel(modelUrl, confirm)]);
   wasm = bindings;
   if (stopFlag) wasm.setStopFlag(new Int32Array(stopFlag));
   const begin = performance.now();
@@ -175,10 +229,10 @@ async function start(modelUrl: string, ttMib: number, threads: number, stopFlag:
     console.warn('[engine] could not start search threads; using one thread:', error);
     threads = 1;
   });
-  phase({ phase: 'inflate' });
+  phase({ phase: 'build' });
   // 展開と読み込みは同期で走るので、段階の知らせが先に届くよう一度イベントループに戻す。
   await new Promise((resolve) => setTimeout(resolve, 0));
-  engine = new wasm.WebEngine(model, ttMib, threads, () => phase({ phase: 'build' }));
+  engine = new wasm.WebEngine(model, ttMib, threads);
   post({ type: 'ready', info: info(), levels: wasm.levelTable(), initMs: performance.now() - begin });
 }
 
@@ -209,7 +263,11 @@ self.onmessage = (event: MessageEvent<ToWorker>) => {
   const data = event.data;
   switch (data.type) {
     case 'init':
-      start(data.modelUrl, data.ttMib, data.threads, data.stopFlag).catch((error) => post({ type: 'error', id: null, message: message(error) }));
+      start(data.modelUrl, data.ttMib, data.threads, data.stopFlag, !data.allowDownload).catch((error) => post({ type: 'error', id: null, message: message(error) }));
+      break;
+    case 'download':
+      allowDownload?.();
+      allowDownload = null;
       break;
     case 'search': {
       if (!engine) {

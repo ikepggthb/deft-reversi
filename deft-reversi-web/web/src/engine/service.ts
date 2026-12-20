@@ -19,6 +19,8 @@ export interface SearchJob {
 
 export type EngineEvent =
   | { type: 'loading'; load: LoadPhase }
+  /** 評価関数がまだ保存されていないので、ダウンロードしてよいかを尋ねる（bytes は大きさ、不明なら null）。 */
+  | { type: 'confirmDownload'; bytes: number | null }
   | { type: 'ready'; info: EngineInfo; levels: LevelPhase[][]; initMs: number }
   | { type: 'loadFailed'; error: string }
   | { type: 'reconfigured'; info: EngineInfo }
@@ -47,6 +49,8 @@ export class EngineService {
   private readonly flag: Int32Array | null;
   private ttMib: number;
   private threads: number;
+  /** 評価関数のダウンロードを許されたか。許されたあとで Worker を作り直すときは、もう尋ねない。 */
+  private downloadAllowed = false;
 
   constructor(
     private readonly modelUrl: string,
@@ -84,7 +88,14 @@ export class EngineService {
       ttMib: this.ttMib,
       threads: this.threads,
       stopFlag: this.flag ? (this.flag.buffer as SharedArrayBuffer) : null,
+      allowDownload: this.downloadAllowed,
     } satisfies ToWorker);
+  }
+
+  /** 評価関数のダウンロードを許す（confirmDownload への答え）。 */
+  allowDownload(): void {
+    this.downloadAllowed = true;
+    this.post({ type: 'download' });
   }
 
   private post(message: ToWorker): void {
@@ -95,6 +106,9 @@ export class EngineService {
     switch (data.type) {
       case 'phase':
         if (!this.loadedOnce) this.emit({ type: 'loading', load: data.load });
+        break;
+      case 'confirmDownload':
+        this.emit({ type: 'confirmDownload', bytes: data.bytes });
         break;
       case 'ready':
         this.ready = true;

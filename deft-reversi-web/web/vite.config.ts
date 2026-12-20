@@ -12,7 +12,11 @@ export default defineConfig({
   base: './',
   define: { __APP_VERSION__: JSON.stringify(version) },
   worker: { format: 'es' },
-  build: { target: 'es2022' },
+  build: {
+    target: 'es2022',
+    // bench.html は FFO ベンチのページ（src/bench/）。
+    rolldownOptions: { input: { main: 'index.html', bench: 'bench.html' } },
+  },
   server: { headers: isolation },
   preview: { headers: isolation },
 });

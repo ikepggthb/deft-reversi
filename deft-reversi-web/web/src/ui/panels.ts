@@ -29,29 +29,54 @@ export function moveNumber(position: Position): number {
 
 // ---- 棋譜 ----
 
-export function renderRecord(app: App): HTMLElement {
+/** 黒と白の石数とプレイヤー。手番の側に印を付ける。 */
+export function renderPlayers(app: App): HTMLElement {
   const t = s();
   const c = app.controller;
-  const history = c.history;
-  const position = history.current();
+  const position = c.history.current();
   const finished = position.isTerminal();
-  const players = c.players;
   const row = (side: Side) => {
     const toMove = !finished && position.side === side;
-    const player = players[side === BLACK ? 0 : 1];
+    const player = c.players[side === BLACK ? 0 : 1];
     const name = player.kind === 'ai' ? `${t.ai} · ${strengthLabel(player.strength)}` : t.human;
     return div(
-      { class: ['player-row', toMove && 'to-move'] },
+      { class: ['player-row', toMove && 'to-move', c.thinking?.color === side && 'thinking'] },
       disc(18, side),
       div({ class: 'player-count' }, position.count(side)),
       div({ class: 'player-name' }, name),
     );
   };
+  return div({ class: 'players' }, row(BLACK), row(WHITE));
+}
+
+/** 「n手目」、終局していれば結果。 */
+export function gameStateText(app: App): string {
+  const t = s();
+  const position = app.controller.history.current();
+  if (!position.isTerminal()) return t.moveNumber(moveNumber(position));
   const score = position.finalScore();
-  const state = finished ? (score === 0 ? t.draw : score > 0 ? t.winsBy(t.colorName(BLACK), score) : t.winsBy(t.colorName(WHITE), -score)) : t.moveNumber(moveNumber(position));
-  const cursor = history.cursor;
+  return score === 0 ? t.draw : score > 0 ? t.winsBy(t.colorName(BLACK), score) : t.winsBy(t.colorName(WHITE), -score);
+}
+
+/** 検討中の表示と定石名。 */
+function renderRecordNotes(app: App): Child[] {
+  const t = s();
+  const c = app.controller;
+  const history = c.history;
   const initial = history.position(0).toString() === Position.initial().toString();
-  const opening = initial ? openingName(history.actions.slice(0, cursor)) : null;
+  const opening = initial ? openingName(history.actions.slice(0, history.cursor)) : null;
+  return [
+    c.studying ? div({ class: 'study-banner' }, div({ class: 'study-text' }, t.studying), div(null, link(t.backToMain, () => app.run({ type: 'setStudy', on: false })))) : null,
+    opening ? div({ class: 'opening' }, heading(t.openingHeading), div({ class: 'opening-name' }, opening)) : null,
+  ];
+}
+
+/** 棋譜の一覧。手を押すとその局面に移る。 */
+export function renderRecordCard(app: App): HTMLElement {
+  const t = s();
+  const c = app.controller;
+  const history = c.history;
+  const cursor = history.cursor;
   const threshold = app.settings.analysis.lossThreshold;
   const marked = cursor < history.actions.length ? cursor : cursor - 1;
   const entries = history.actions.map((move, i) => {
@@ -67,17 +92,20 @@ export function renderRecord(app: App): HTMLElement {
       loss !== null && loss >= threshold ? span({ class: 'record-loss' }, `−${loss}`) : null,
     );
   });
+  return card(
+    { class: 'record-card' },
+    div({ class: 'record-header' }, heading(t.recordHeading, { class: 'grow' }), link(app.recordCopied ? t.recordCopied : t.copy, () => app.copyRecord(), { class: 'small' })),
+    div({ class: 'record-list' }, entries),
+  );
+}
+
+export function renderRecord(app: App): HTMLElement {
   return div(
     { class: 'record-panel' },
-    div({ class: 'players' }, row(BLACK), row(WHITE)),
-    div({ class: 'game-state' }, state),
-    c.studying ? div({ class: 'study-banner' }, div({ class: 'study-text' }, t.studying), div(null, link(t.backToMain, () => app.run({ type: 'setStudy', on: false })))) : null,
-    opening ? div({ class: 'opening' }, heading(t.openingHeading), div({ class: 'opening-name' }, opening)) : null,
-    card(
-      { class: 'record-card' },
-      div({ class: 'record-header' }, heading(t.recordHeading, { class: 'grow' }), link(app.recordCopied ? t.recordCopied : t.copy, () => app.copyRecord(), { class: 'small' })),
-      div({ class: 'record-list' }, entries),
-    ),
+    renderPlayers(app),
+    div({ class: 'game-state' }, gameStateText(app)),
+    renderRecordNotes(app),
+    renderRecordCard(app),
   );
 }
 
@@ -103,6 +131,12 @@ function reportText(report: Report): string {
 }
 
 export function renderAi(app: App): HTMLElement {
+  const c = app.controller;
+  return div({ class: 'ai-panel' }, c.analyzing ? renderAnalysis(app) : null, div({ class: 'grow' }), aiStatus(app));
+}
+
+/** エンジンの状態、知らせ、AI の思考中と解析中の行。 */
+function aiStatus(app: App): Child[] {
   const t = s();
   const c = app.controller;
   const muted = (text: Child) => caption(text);
@@ -113,7 +147,9 @@ export function renderAi(app: App): HTMLElement {
       detail ? muted(detail) : null,
     );
   const lines: Child[] = [];
-  if (c.engine.state === 'loading') lines.push(muted(t.aiLoading));
+  if (c.engine.state === 'loading' && app.downloadRequest) {
+    lines.push(muted(t.aiNeedsDownload), div(null, link(t.download, () => app.startDownload())));
+  } else if (c.engine.state === 'loading') lines.push(muted(t.aiLoading));
   else if (c.engine.state === 'unavailable') lines.push(muted(`${t.aiFailed}: ${c.engine.error}`));
   for (const notice of [c.notice, app.notice]) if (notice) lines.push(div({ class: 'notice' }, notice));
   if (c.thinking) {
@@ -131,7 +167,7 @@ export function renderAi(app: App): HTMLElement {
     const detail = readingLine && progress ? `${readingLine} · ${progress}` : (readingLine ?? progress);
     lines.push(activity(t.analyzing, detail, t.stop, () => app.run({ type: 'stopAnalysis' })));
   }
-  return div({ class: 'ai-panel' }, c.analyzing ? renderAnalysis(app) : null, div({ class: 'grow' }), lines);
+  return lines;
 }
 
 function renderAnalysis(app: App): HTMLElement {
@@ -198,7 +234,8 @@ function renderAnalysis(app: App): HTMLElement {
 
 // ---- グラフ ----
 
-export function renderGraph(app: App, width: number): HTMLElement {
+/** height を省くと、設定のグラフの高さを使う。 */
+export function renderGraph(app: App, width: number, height = app.graphHeight()): HTMLElement {
   const t = s();
   const c = app.controller;
   const history = c.history;
@@ -215,7 +252,6 @@ export function renderGraph(app: App, width: number): HTMLElement {
   }
   const count = Math.max(shownValues.length, main?.values.length ?? 0);
   const slots = Math.max(count, 61);
-  const height = app.graphHeight();
   const plot = width - 26 - GRAPH_SCALE;
   const slot = plot / slots;
   const shownCount = shownValues.length;

@@ -13,6 +13,7 @@ use crate::Board;
 use pattern::definition::{
     FEATURE_COORD, PATTERN_TABLE_SIZES, SQUARE_TO_FEATURES, TOTAL_PATTERN_WEIGHTS,
 };
+pub(crate) use pen::PEN1_INPUTS;
 #[allow(unused_imports)]
 pub use pen::{PEN_DIM, PEN_GLOBALS, PEN_HIDDEN, PEN_INPUTS, PenPhase, global_inputs};
 use std::{

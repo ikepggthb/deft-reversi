@@ -56,6 +56,7 @@ export interface EngineInfo {
   gitRevision: string;
   searchRevision: number;
   modelFormat: number;
+  /** 取得したモデルのファイルの大きさ（圧縮したままの大きさ）。 */
   modelBytes: number;
   calibrated: boolean;
   ttMib: number;
@@ -63,23 +64,29 @@ export interface EngineInfo {
   threads: number;
   /** マルチスレッド版の wasm で動いているか（スレッド数を変えられるか）。 */
   threaded: boolean;
+  /** Relaxed SIMD 版の wasm で動いているか。 */
+  relaxedSimd: boolean;
 }
 
 /** 読み込みの段階。download の間は loaded と total（不明なら null）で進み具合を知らせる。 */
 export type LoadPhase =
   | { phase: 'wasm' }
   | { phase: 'download'; loaded: number; total: number | null; cached: boolean }
-  | { phase: 'inflate' }
   | { phase: 'build' };
 
 export type ToWorker =
-  | { type: 'init'; modelUrl: string; ttMib: number; threads: number; stopFlag: SharedArrayBuffer | null }
+  /** allowDownload が false なら、モデルがキャッシュになければ confirmDownload で尋ねて download を待つ。 */
+  | { type: 'init'; modelUrl: string; ttMib: number; threads: number; stopFlag: SharedArrayBuffer | null; allowDownload: boolean }
+  /** モデルのダウンロードを許す（confirmDownload への答え）。 */
+  | { type: 'download' }
   | { type: 'search'; id: number; black: bigint; white: bigint; blackToMove: boolean; spec: SearchSpec }
   | { type: 'clear' }
   | { type: 'configure'; ttMib: number; threads: number };
 
 export type FromWorker =
   | { type: 'phase'; load: LoadPhase }
+  /** モデルがキャッシュにないので、ダウンロードしてよいかを尋ねる。bytes はダウンロードする大きさ（不明なら null）。 */
+  | { type: 'confirmDownload'; bytes: number | null }
   | { type: 'ready'; info: EngineInfo; levels: LevelPhase[][]; initMs: number }
   | { type: 'progress'; id: number; report: Report }
   | { type: 'result'; id: number; report: Report }

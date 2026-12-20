@@ -20,17 +20,20 @@ deft-reversi-web
         ├── engine/     # Worker（worker.ts）、探索スレッドのWorker（thread.ts）、メインスレッド側のサービス（service.ts）、メッセージの型
         ├── game/       # ルール、手順と待った、強さ、定石名、棋譜ファイル、局面編集
         ├── app/        # コマンドを受けて状態を変えるコントローラと局面解析（desktop の app/ に当たる）
+        ├── bench/      # FFOベンチのページ（bench.html）
         └── ui/         # 画面。盤・グラフはcanvas、それ以外はDOM。文言（日本語／英語）、テーマ、効果音
 ```
 
 - 画面の構成と操作はデスクトップ版に合わせた。コントローラ（`app/controller.ts`）はコマンドを受けて状態を変え、エンジンの開始・中止や効果音を `Effect` として返す。
 - 盤面はエンジンと同じく `index = y * 8 + x`（A1 = 0、H8 = 63）。エンジンへは黒石・白石のビットボードを `bigint` で渡す。
 - 棋譜ファイル（`.dreversi`）はデスクトップ版と同じ形式。読み込みと書き出しはファイルの選択とダウンロードで行う。対局中の棋譜と設定は `localStorage` に自動で保存する。
-- 評価関数はv4（`deft-eval-v4.dpr2`、179 MB）をgzipで圧縮して配る（約68 MB）。展開はwasmの中で行う。取得したファイルはCache APIに保存し、次からは読み込まない。
+- 評価関数はv4（`deft-eval-v4.dpr2`、179 MB）を、鏡像の重複を省いたDPRM形式（約93 MB、`engine/src/mirrored.rs`）にしてgzipで圧縮して配る（約38 MB）。学習でパターンとその左右反転は重みを共有するので、表の半分は鏡像の行と同じ値で、省いても評価は変わらない。gzipの展開とDPR2の並びへの復元は、wasmの中でモデルを読みながら行う。取得したファイルはCache APIに保存し、次からは読み込まない。
 
 ### 読み込み画面
 
-起動するとwasmの読み込み、評価関数のダウンロード（進み具合とMB）、展開、エンジンの作成を順に表示する。失敗したときは理由を出し、読み直すか、AIなしで続ける（人間同士の対局と棋譜の閲覧）かを選べる。
+起動するとwasmの読み込み、評価関数のダウンロード（進み具合とMB）、評価関数の読み込みを順に表示する。失敗したときは理由を出し、読み直すか、AIなしで続ける（人間同士の対局と棋譜の閲覧）かを選べる。
+
+評価関数がまだCache APIに保存されていなければ、ダウンロードする前に大きさを見せて尋ねる（大きさはHEADで調べる）。AIなしで続けることもでき、そのときはAIの欄の「ダウンロード」からあとで始められる。一度許せば、Workerを作り直しても尋ねない。FFOベンチのページは尋ねずにダウンロードする。
 
 ### 探索の中断
 
@@ -50,6 +53,26 @@ deft-reversi-web
 - スレッド数は設定で1から論理CPUの数まで選べる。既定はデスクトップ版と同じく、論理CPUの数 − 1（1〜8）。
 - 共有メモリの上限は2 GiB。
 
+### Relaxed SIMD
+
+どちらの版も、Relaxed SIMDを使う版（`src/wasm-relaxed/`、`src/wasm-mt-relaxed/`）を別にビルドする。評価関数の積和を `i8` のまま1命令で行うので、中盤の探索が約1.4倍速い（[engine/README.md](engine/README.md#wasm向けの最適化)）。
+
+- Workerは、Relaxed SIMDの命令を1つ含む小さなwasmを `WebAssembly.validate` で検証できるかで、ブラウザの対応を調べる。
+- 対応していればRelaxed SIMD版を読み込み、読み込めなければ通常の版を使う。
+- 探索スレッドのWorkerには、エンジンのWorkerと同じ版を読み込ませる（`src/engine/bindings.ts`）。
+- 対応しているのはChrome・Edge 114以降とFirefox（[caniuse](https://caniuse.com/wf-wasm-simd-relaxed)）。Safariは通常の版になる。
+
+### FFOベンチ
+
+`bench.html`（`src/bench/`）は、FFO 40〜59 を完全読みで解いて、ブラウザでの速さを測るページ。開発サーバでは http://localhost:5173/bench.html、公開先ではアプリと同じ場所の `bench.html` で開く。
+
+- スレッド数・置換表の大きさ・問題（`40-49,55` のように書く）・回数を選んで始める。
+- 1問ごとに置換表を空にしてから解く。石差と手は正解と照らし合わせ、違えばそこで止まる。
+- 時間はエンジンが測った探索の時間。問題ごとの秒・ノード数・Mnpsと、その合計を出す。回数が2以上なら問題ごとの中央値と、回ごとの合計を出す。
+- 「TSVをコピー」で、エンジンの版・スレッド数・ブラウザを書いた行と、1回ごとの結果（`round position empties move score seconds nodes`）をコピーする。
+- 画面の下に、エンジンの版、スレッド数、Relaxed SIMD版かどうか、ブラウザを出す。
+- URLの引数でも指定できる（`bench.html?threads=4&tt=256&only=40-49&rounds=3&run=1`）。`run=1` なら開くとすぐ始める。終わると `document.title` が `FFO done` で始まり、`window.ffoResult` に結果が入る（ヘッドレスのブラウザから読むため）。
+
 ### 制限
 
 - Bookは使わない。
@@ -63,17 +86,25 @@ rustup target add wasm32-unknown-unknown
 rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
 cd deft-reversi-web/web
 pnpm install
-pnpm run wasm        # scripts/wasm.sh：1スレッド版を src/wasm/、マルチスレッド版を src/wasm-mt/ に出力
+pnpm run wasm        # scripts/wasm.sh：1スレッド版を src/wasm/、マルチスレッド版を src/wasm-mt/、それぞれのRelaxed SIMD版を -relaxed に出力
 pnpm run dev         # 開発サーバ（http://localhost:5173/）
 ```
 
-評価関数は `web/public/models/deft-eval-v4.dpr2.gz` から読む。v4のモデルをgzipで圧縮して置く。
+wasmだけで使うSIMDの実装は、ネイティブの `cargo test` では動かない。`pnpm run wasm:test`（`scripts/wasm-test.sh`）は、エンジンのテストを `wasm32-wasip1` にビルドし、NodeのWASIで動かす。SIMD版とRelaxed SIMD版の2通りを動かす。WASIではスレッドとファイルのパスが使えないので、それを使うテストは飛ばす。
 
 ```sh
-gzip -9 -c /path/to/deft-eval-v4.dpr2 > public/models/deft-eval-v4.dpr2.gz
+rustup target add wasm32-wasip1
+pnpm run wasm:test
 ```
 
-ビルド時に環境変数 `VITE_MODEL_URL` を指定すれば、別のURLから読む（ページからの相対URLか絶対URL）。gzipでないDPR2もそのまま読める。モデルを差し替えるときはURLを変える。Cache APIのキャッシュはURLで引くので、同じURLのままだと古いモデルが使われる。
+評価関数は `web/public/models/deft-eval-v4.dprm.gz` から読む。v4のモデルを、鏡像の重複を省いたDPRM形式にしてgzipで圧縮して置く。変換は書き出したものを読み直し、元のモデルと同じになることを確かめる。
+
+```sh
+cargo run --release -p deft_reversi_web_engine --example compact-model -- /path/to/deft-eval-v4.dpr2 /tmp/deft-eval-v4.dprm
+gzip -9 -c /tmp/deft-eval-v4.dprm > public/models/deft-eval-v4.dprm.gz
+```
+
+ビルド時に環境変数 `VITE_MODEL_URL` を指定すれば、別のURLから読む（ページからの相対URLか絶対URL）。DPR2もDPRMも、gzipで圧縮していなくてもそのまま読める。モデルを差し替えるときはURLを変える。Cache APIのキャッシュはURLで引くので、同じURLのままだと古いモデルが使われる。
 
 ## 公開用のビルド
 

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="robots" content="noindex" />
+    <title>Deft Reversi — FFO ベンチ</title>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <style>
+      body { margin: 0; padding: 16px; font: 14px/1.5 system-ui, sans-serif; }
+      h1 { margin: 0 0 12px; font-size: 18px; }
+      form { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; margin-bottom: 12px; }
+      label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; opacity: 0.85; }
+      input, select, button { font: inherit; padding: 4px 8px; }
+      input[type='number'] { width: 5em; }
+      input[name='only'] { width: 9em; }
+      button { min-width: 6em; }
+      #status { min-height: 1.5em; margin: 8px 0; }
+      #status.error { color: #d33; }
+      table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+      th, td { padding: 2px 10px; text-align: right; border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent); }
+      th { font-weight: 600; font-size: 12px; }
+      tr.running td { background: color-mix(in srgb, #85b7eb 20%, transparent); }
+      tr.wrong td { color: #d33; }
+      tfoot td { font-weight: 600; border-bottom: none; }
+      #info { margin-top: 12px; font-size: 12px; opacity: 0.8; white-space: pre-wrap; font-family: ui-monospace, monospace; }
+    </style>
+  </head>
+  <body>
+    <h1>FFO ベンチ（完全読み）</h1>
+    <form id="form">
+      <label>スレッド <select name="threads"></select></label>
+      <label>置換表 (MiB) <select name="tt"></select></label>
+      <label>問題 <input name="only" value="40-59" /></label>
+      <label>回数 <input name="rounds" type="number" min="1" max="20" value="1" /></label>
+      <button id="run" type="submit">開始</button>
+      <button id="copy" type="button" disabled>TSVをコピー</button>
+    </form>
+    <div id="status"></div>
+    <table>
+      <thead>
+        <tr><th>No.</th><th>空き</th><th>手</th><th>石差</th><th>正解</th><th>秒</th><th>ノード</th><th>Mnps</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+      <tfoot id="total"></tfoot>
+    </table>
+    <div id="info"></div>
+    <script type="module" src="/src/bench/main.ts"></script>
+  </body>
+</html>

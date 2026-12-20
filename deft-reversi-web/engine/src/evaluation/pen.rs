@@ -41,6 +41,15 @@ const PEN_BIAS_LIMIT: u32 = 1 << 24;
 const PEN_INPUTS_PADDED: usize = PEN_INPUTS.next_multiple_of(4);
 /// 4 入力単位のグループ数です。
 const GROUPS: usize = PEN_INPUTS_PADDED / 4;
+/// wasm の SIMD 版でネットワーク入力（0..=127）を置く型です。Relaxed SIMD では `u8` のまま積和します。
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+type Input = i16;
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+type Input = u8;
 
 /// 1 フェーズ分の補助ニューラルネットワークパラメータです。
 #[derive(Clone)]
@@ -53,7 +62,12 @@ pub struct PenPhase {
     hidden: Box<[[i8; 4 * PEN_HIDDEN]; GROUPS]>,
     /// `hidden` を `i16` に広げたものです（wasm の SIMD 版で使います）。
     /// wasm の SIMD 命令には `u8` と `i8` の積和がないため、`i16` の積和（`i32x4_dot_i16x8`）で計算します。
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    /// Relaxed SIMD が使えれば `i8` のまま積和できるので持ちません。
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(target_feature = "relaxed-simd")
+    ))]
     hidden16: Box<[[i16; 4 * PEN_HIDDEN]; GROUPS]>,
     hidden_bias: [i32; PEN_HIDDEN],
     output: [i32; PEN_HIDDEN],
@@ -118,12 +132,20 @@ impl PenPhase {
                 padded[k / 4][4 * j + k % 4] = w;
             }
         }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            not(target_feature = "relaxed-simd")
+        ))]
         let hidden16 = Box::new(padded.map(|g| g.map(i16::from)));
         Ok(Self {
             embeddings: embeddings.into_boxed_slice(),
             hidden: padded,
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            #[cfg(all(
+                target_arch = "wasm32",
+                target_feature = "simd128",
+                not(target_feature = "relaxed-simd")
+            ))]
             hidden16,
             hidden_bias,
             output,
@@ -187,7 +209,7 @@ impl PenPhase {
         opponent_moves: u32,
     ) -> i32 {
         use std::arch::wasm32::*;
-        let mut input = [0i16; PEN_INPUTS_PADDED];
+        let mut input = [Input::default(); PEN_INPUTS_PADDED];
         let zero = i16x8_splat(0);
         let max = i16x8_splat(127);
         let mut offset = 0;
@@ -199,40 +221,37 @@ impl PenPhase {
                 sum = i16x8_add(sum, unsafe { i16x8_load_extend_i8x8(e.as_ptr()) });
             }
             let clamped = i16x8_min(i16x8_max(sum, zero), max);
-            let dst: &mut [i16; PEN_DIM] =
+            let dst: &mut [Input; PEN_DIM] =
                 (&mut input[p * PEN_DIM..][..PEN_DIM]).try_into().unwrap();
             // SAFETY: `dst` は `i16` 8 個（16 バイト）で、その範囲だけに書きます。
-            unsafe { v128_store(dst.as_mut_ptr().cast(), clamped) };
+            #[cfg(not(target_feature = "relaxed-simd"))]
+            unsafe {
+                v128_store(dst.as_mut_ptr().cast(), clamped)
+            };
+            // SAFETY: `dst` は `u8` 8 個（8 バイト）で、その範囲だけに書きます。値は 0..=127 なので詰めても変わりません。
+            #[cfg(target_feature = "relaxed-simd")]
+            unsafe {
+                v128_store64_lane::<0>(
+                    u8x16_narrow_i16x8(clamped, clamped),
+                    dst.as_mut_ptr().cast(),
+                )
+            };
             offset += size;
         }
         let globals = PATTERN_COUNT * PEN_DIM;
-        input[globals] = mobility_input(moves).into();
-        input[globals + 1] = mobility_input(opponent_moves).into();
-        input[globals + 2] = count_input(board.player_bits().count_ones()).into();
-
-        // `acc[q]` の 4 要素は、ユニット 2q の入力前半・後半、ユニット 2q+1 の入力前半・後半の部分和です。
-        let mut acc = [i32x4_splat(0); PEN_HIDDEN / 2];
-        for (g, w) in self.hidden16.iter().enumerate() {
-            let x: &[i16; 4] = input[4 * g..][..4].try_into().unwrap();
-            // SAFETY: `x` は `i16` 4 個（8 バイト）で、その範囲だけを読みます。
-            let x = unsafe { v128_load64_splat(x.as_ptr().cast()) };
-            for (q, a) in acc.iter_mut().enumerate() {
-                let wv: &[i16; 8] = w[8 * q..][..8].try_into().unwrap();
-                // SAFETY: `wv` は `i16` 8 個（16 バイト）で、その範囲だけを読みます。
-                let wv = unsafe { v128_load(wv.as_ptr().cast()) };
-                *a = i32x4_add(*a, i32x4_dot_i16x8(x, wv));
-            }
+        // `Input` は Relaxed SIMD では `u8` なので、変換が要らないこともあります。
+        #[allow(clippy::useless_conversion)]
+        {
+            input[globals] = mobility_input(moves).into();
+            input[globals + 1] = mobility_input(opponent_moves).into();
+            input[globals + 2] = count_input(board.player_bits().count_ones()).into();
         }
+
         let round = i32x4_splat(32);
         let hmax = i32x4_splat(127);
         let hzero = i32x4_splat(0);
         let mut out = i32x4_splat(0);
-        for k in 0..PEN_HIDDEN / 4 {
-            let (a, b) = (acc[2 * k], acc[2 * k + 1]);
-            let sums = i32x4_add(
-                i32x4_shuffle::<0, 2, 4, 6>(a, b),
-                i32x4_shuffle::<1, 3, 5, 7>(a, b),
-            );
+        for (k, sums) in self.hidden_sums(&input).into_iter().enumerate() {
             let bias: &[i32; 4] = self.hidden_bias[4 * k..][..4].try_into().unwrap();
             let weight: &[i32; 4] = self.output[4 * k..][..4].try_into().unwrap();
             // SAFETY: どちらも `i32` 4 個（16 バイト）で、その範囲だけを読みます。
@@ -251,6 +270,67 @@ impl PenPhase {
             + i32x4_extract_lane::<2>(out)
             + i32x4_extract_lane::<3>(out);
         (out >> 7) + self.output_bias
+    }
+
+    /// 隠れユニット 4 つずつの重み付き入力総和を計算します（wasm の SIMD 版）。
+    /// `i32x4_dot_i16x8` の 4 要素は、ユニット 2q の入力前半・後半、ユニット 2q+1 の入力前半・後半の部分和です。
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(target_feature = "relaxed-simd")
+    ))]
+    #[inline(always)]
+    fn hidden_sums(
+        &self,
+        input: &[i16; PEN_INPUTS_PADDED],
+    ) -> [std::arch::wasm32::v128; PEN_HIDDEN / 4] {
+        use std::arch::wasm32::*;
+        let mut acc = [i32x4_splat(0); PEN_HIDDEN / 2];
+        for (g, w) in self.hidden16.iter().enumerate() {
+            let x: &[i16; 4] = input[4 * g..][..4].try_into().unwrap();
+            // SAFETY: `x` は `i16` 4 個（8 バイト）で、その範囲だけを読みます。
+            let x = unsafe { v128_load64_splat(x.as_ptr().cast()) };
+            for (q, a) in acc.iter_mut().enumerate() {
+                let wv: &[i16; 8] = w[8 * q..][..8].try_into().unwrap();
+                // SAFETY: `wv` は `i16` 8 個（16 バイト）で、その範囲だけを読みます。
+                let wv = unsafe { v128_load(wv.as_ptr().cast()) };
+                *a = i32x4_add(*a, i32x4_dot_i16x8(x, wv));
+            }
+        }
+        std::array::from_fn(|k| {
+            let (a, b) = (acc[2 * k], acc[2 * k + 1]);
+            i32x4_add(
+                i32x4_shuffle::<0, 2, 4, 6>(a, b),
+                i32x4_shuffle::<1, 3, 5, 7>(a, b),
+            )
+        })
+    }
+
+    /// 隠れユニット 4 つずつの重み付き入力総和を計算します（wasm の Relaxed SIMD 版）。
+    ///
+    /// `i32x4_relaxed_dot_i8x16_i7x16_add` は `i8` の重みと 0..=127 の入力の 4 つずつの積和で、AVX2 版の
+    /// `_mm256_maddubs_epi16` と同じく 1 命令で 16 個の積を足します。入力が 0..=127 なので、どの実装でも結果は同じです
+    /// （2 つの積の和は `i16` に収まります）。
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    #[inline(always)]
+    fn hidden_sums(
+        &self,
+        input: &[u8; PEN_INPUTS_PADDED],
+    ) -> [std::arch::wasm32::v128; PEN_HIDDEN / 4] {
+        use std::arch::wasm32::*;
+        let mut acc = [i32x4_splat(0); PEN_HIDDEN / 4];
+        for (g, w) in self.hidden.iter().enumerate() {
+            let x: &[u8; 4] = input[4 * g..][..4].try_into().unwrap();
+            // SAFETY: `x` は 4 バイトで、その範囲だけを読みます。
+            let x = unsafe { v128_load32_splat(x.as_ptr().cast()) };
+            for (q, a) in acc.iter_mut().enumerate() {
+                let wv: &[i8; 16] = w[16 * q..][..16].try_into().unwrap();
+                // SAFETY: `wv` は 16 バイトで、その範囲だけを読みます。
+                let wv = unsafe { v128_load(wv.as_ptr().cast()) };
+                *a = i32x4_relaxed_dot_i8x16_i7x16_add(wv, x, *a);
+            }
+        }
+        acc
     }
 
     fn hidden_row(&self, j: usize) -> [i8; PEN_INPUTS] {
@@ -359,4 +439,90 @@ fn hidden_sums(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{random_board, xorshift};
+
+    /// 量子化したネットワークの計算を、そのまま 1 つずつ書いたものです。
+    fn reference(
+        embeddings: &[[i8; PEN_DIM]],
+        hidden: &[[i8; PEN_INPUTS]; PEN_HIDDEN],
+        hidden_bias: &[i32; PEN_HIDDEN],
+        output: &[i32; PEN_HIDDEN],
+        output_bias: i32,
+        board: &Board,
+        state: &EvalState,
+    ) -> i32 {
+        let mut input = [0i32; PEN_INPUTS];
+        let mut offset = 0;
+        for (p, size) in PATTERN_TABLE_SIZES.iter().enumerate() {
+            for d in 0..PEN_DIM {
+                let sum: i32 = (0..4)
+                    .map(|r| i32::from(embeddings[offset + state.current[p * 4 + r] as usize][d]))
+                    .sum();
+                input[p * PEN_DIM + d] = sum.clamp(0, 127);
+            }
+            offset += size;
+        }
+        let globals = PATTERN_COUNT * PEN_DIM;
+        input[globals] = (4 * board.get_moves().count_ones() as i32).min(127);
+        input[globals + 1] = (4 * board.get_opponent_moves().count_ones() as i32).min(127);
+        input[globals + 2] = (2 * board.player_bits().count_ones() as i32).min(127);
+        let mut out = 0;
+        for j in 0..PEN_HIDDEN {
+            let sum: i32 = (0..PEN_INPUTS)
+                .map(|k| input[k] * i32::from(hidden[j][k]))
+                .sum();
+            out += ((sum + hidden_bias[j] + 32) >> 6).clamp(0, 127) * output[j];
+        }
+        (out >> 7) + output_bias
+    }
+
+    /// 重みを `i8` の全範囲から選んだネットワークで、SIMD などを使った [`PenPhase::evaluate`] が
+    /// 素直な計算と同じ値になることを確かめます（wasm 版は scripts/wasm-test.sh で動かします）。
+    #[test]
+    fn evaluate_matches_the_reference() {
+        let mut random = 0x5eed_1234_9876_abcdu64;
+        let mut next = || xorshift(&mut random);
+        let embeddings: Vec<[i8; PEN_DIM]> = (0..TOTAL_PATTERN_WEIGHTS)
+            .map(|_| next().to_le_bytes().map(|b| b as i8))
+            .collect();
+        let hidden: [[i8; PEN_INPUTS]; PEN_HIDDEN] =
+            std::array::from_fn(|_| std::array::from_fn(|_| next() as i8));
+        let hidden_bias: [i32; PEN_HIDDEN] =
+            std::array::from_fn(|_| (next() % 400_001) as i32 - 200_000);
+        let output: [i32; PEN_HIDDEN] = std::array::from_fn(|_| (next() % 131_073) as i32 - 65_536);
+        let output_bias = -1234;
+        let pen = PenPhase::new(
+            embeddings.clone(),
+            &hidden,
+            hidden_bias,
+            output,
+            output_bias,
+        )
+        .unwrap();
+        for seed in 1..=200u64 {
+            let board = random_board(seed, (seed % 56) as u8 + 4);
+            let state = EvalState::from_board(board);
+            let expected = reference(
+                &embeddings,
+                &hidden,
+                &hidden_bias,
+                &output,
+                output_bias,
+                &board,
+                &state,
+            );
+            let actual = pen.evaluate(
+                &board,
+                &state,
+                board.get_moves().count_ones(),
+                board.get_opponent_moves().count_ones(),
+            );
+            assert_eq!(actual, expected, "board={board:?}");
+        }
+    }
 }

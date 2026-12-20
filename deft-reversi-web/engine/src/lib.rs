@@ -37,6 +37,7 @@ mod diagnostics;
 #[cfg_attr(not(feature = "tuning"), allow(dead_code))]
 mod evaluation;
 pub mod interrupt;
+mod mirrored;
 mod model;
 #[cfg_attr(not(feature = "tuning"), allow(dead_code))]
 mod mpc;
@@ -51,6 +52,7 @@ mod types;
 mod worker;
 pub use board::bitboard::{Board, MoveError};
 pub use diagnostics::perft;
+pub use mirrored::compact as compact_mirrored;
 pub use model::Model;
 pub use position::{Color, ParsePositionError, Position};
 pub use search::{

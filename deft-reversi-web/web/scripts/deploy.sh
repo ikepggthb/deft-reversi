@@ -22,8 +22,8 @@ fi
 : "${DEPLOY_HOST:?DEPLOY_HOST を設定してください}"
 : "${DEPLOY_DIR:?DEPLOY_DIR を設定してください}"
 
-if [ ! -f "$web/public/models/deft-eval-v4.dpr2.gz" ]; then
-  echo "評価関数がありません: public/models/deft-eval-v4.dpr2.gz（README の手順で置く）" >&2
+if [ ! -f "$web/public/models/deft-eval-v4.dprm.gz" ]; then
+  echo "評価関数がありません: public/models/deft-eval-v4.dprm.gz（README の手順で置く）" >&2
   exit 1
 fi
 

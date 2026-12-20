@@ -5,13 +5,23 @@
 //! AVX2 版は、[Edax](https://github.com/abulmo/edax-reversi)（Richard Delorme・奥原俊彦、GPL-3.0）の `flip_avx_acepck.c`（奥原俊彦氏作、acepck 氏の最適化
 //! <https://github.com/Nyanyan/Egaroucid/pull/293>）を Rust に移植したものです。
 //! `LR_MASK` は Edax の `MASK_LR` 表と同じ内容です。
+//!
+//! wasm SIMD 版（Web 版の wasm 用）は、Edax の `flip_carry_64.c`（Richard Delorme・奥原俊彦、GPL-3.0）と同じく、
+//! 加算の桁上がりで返る石を求めます。
 
 #[cfg(target_feature = "avx2")]
 pub use avx2::flip;
-#[cfg(all(not(target_feature = "avx2"), target_arch = "wasm32"))]
-pub use carry::flip;
-#[cfg(not(any(target_feature = "avx2", target_arch = "wasm32")))]
+#[cfg(not(any(
+    target_feature = "avx2",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
 pub use generic::flip;
+#[cfg(all(
+    not(target_feature = "avx2"),
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+pub use simd128::flip;
 
 #[cfg(target_feature = "avx2")]
 mod avx2 {
@@ -758,7 +768,13 @@ mod avx2 {
     }
 }
 
-#[cfg(not(any(target_feature = "avx2", target_arch = "wasm32")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_feature = "avx2",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))
+))]
 mod generic {
     /// 単一ビット `move_bit` に手番石 `p` を置いたときに裏返る相手石 `o` のビットマスクを返します（汎用版）。
     #[inline(always)]
@@ -877,69 +893,114 @@ mod generic {
     }
 }
 
-/// 方向ごとの光線マスクと桁上がり・先頭ビット検索で裏返る石を求める版です（Web 版の wasm 用）。
+/// 128 ビット SIMD（wasm の simd128）で裏返る石を求める版です（Web 版の wasm 用）。
 ///
-/// wasm には 64 ビットの `clz`・`ctz` 命令があり、8 方向を倍々シフトで伝播させる汎用版より命令数が少なくなります。
-/// 手法は Edax の `flip_carry_64.c`（Richard Delorme・奥原俊彦、GPL-3.0）と同じです。
-#[cfg(any(test, target_arch = "wasm32"))]
-mod carry {
-    /// 各マスから見た 8 方向の光線（そのマス自身を含まない）です。
-    /// 先頭 4 つはビット番号が増える向き（右・下・右下・左下）、残り 4 つは減る向きです。
-    static RAYS: [[u64; 8]; 64] = {
-        const STEPS: [(i32, i32); 8] = [
-            (1, 0),
-            (0, 1),
-            (1, 1),
-            (-1, 1),
-            (-1, 0),
-            (0, -1),
-            (-1, -1),
-            (1, -1),
-        ];
-        let mut table = [[0u64; 8]; 64];
-        let mut sq = 0;
-        while sq < 64 {
-            let mut d = 0;
-            while d < 8 {
-                let (dx, dy) = STEPS[d];
-                let (mut x, mut y) = ((sq % 8) as i32 + dx, (sq / 8) as i32 + dy);
-                while x >= 0 && x < 8 && y >= 0 && y < 8 {
-                    table[sq][d] |= 1 << (y * 8 + x);
-                    x += dx;
-                    y += dy;
-                }
-                d += 1;
-            }
-            sq += 1;
+/// 2 つのレーンに盤面と上下反転した盤面を入れると、縦・斜めの下向き 3 方向（ビット番号が増える向き）が
+/// 元の盤面では上向きの 3 方向にも当たります。どれも、光線上で手前から続く相手石の上を加算の桁上がりが進むことで求めます。
+/// 横の 2 方向はスカラーで求めます。
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd128 {
+    use std::arch::wasm32::*;
+
+    /// 1 マスから見た光線です。`vertical` は下・右下・左下の 3 方向で、
+    /// 下のレーンがそのマス、上のレーンが上下反転したマスの光線です。
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct Rays {
+        vertical: [[u64; 2]; 3],
+        right: u64,
+        left: u64,
+    }
+
+    /// マス `square` から `(dx, dy)` の向きに伸びる光線（そのマス自身を含まない）を返します。
+    const fn ray(square: i32, dx: i32, dy: i32) -> u64 {
+        let (mut x, mut y) = (square % 8 + dx, square / 8 + dy);
+        let mut ray = 0;
+        while x >= 0 && x < 8 && y >= 0 && y < 8 {
+            ray |= 1 << (y * 8 + x);
+            x += dx;
+            y += dy;
+        }
+        ray
+    }
+
+    /// パス（着手マスなし、`trailing_zeros` が 64）には、光線のない 65 番目を引きます。
+    static RAYS: [Rays; 65] = {
+        let mut table = [Rays {
+            vertical: [[0; 2]; 3],
+            right: 0,
+            left: 0,
+        }; 65];
+        let mut square = 0;
+        while square < 64 {
+            let mirrored = square ^ 56;
+            table[square as usize] = Rays {
+                vertical: [
+                    [ray(square, 0, 1), ray(mirrored, 0, 1)],
+                    [ray(square, 1, 1), ray(mirrored, 1, 1)],
+                    [ray(square, -1, 1), ray(mirrored, -1, 1)],
+                ],
+                right: ray(square, 1, 0),
+                left: ray(square, -1, 0),
+            };
+            square += 1;
         }
         table
     };
+
+    /// 下のレーンに `x`、上のレーンに `x` を上下反転（バイト順を逆に）したものを入れます。
+    #[inline(always)]
+    fn with_mirror(x: u64) -> v128 {
+        let v = u64x2_splat(x);
+        i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 15, 14, 13, 12, 11, 10, 9, 8>(v, v)
+    }
+
+    /// 光線 `ray` の上で返る石を、両レーンについて求めます。
+    #[inline(always)]
+    fn along(p: v128, o: v128, ray: v128) -> v128 {
+        // 光線上の相手石でないマスの最下位ビットだけが、符号反転しても残ります。そこが手番石なら間の石が返ります。
+        let outflank = v128_and(v128_and(i64x2_neg(v128_andnot(ray, o)), ray), p);
+        // 相手石を挟めたときだけ 1 を引いて、間のマスを得ます。
+        let found = i64x2_ne(outflank, u64x2_splat(0));
+        v128_and(i64x2_add(outflank, found), ray)
+    }
 
     /// 単一ビット `move_bit` に手番石 `p` を置いたときに裏返る相手石 `o` のビットマスクを返します。
     #[inline(always)]
     pub fn flip(move_bit: u64, p: u64, o: u64) -> u64 {
         let rays = &RAYS[move_bit.trailing_zeros() as usize];
-        let mut flipped = 0;
-        for &ray in &rays[..4] {
-            // 光線の外を 1 で埋めて 1 を足すと、手前から続く相手石の上を桁上がりが進み、最初の相手石でないマスで止まります。
-            let outflank = (o | !ray).wrapping_add(1) & ray & p;
-            flipped |= outflank.wrapping_sub(u64::from(outflank != 0)) & ray;
-        }
-        for &ray in &rays[4..] {
-            // 光線上で相手石でない最も手前（上位）のマスを探し、そこが手番石なら間の石が返ります。
-            let outflank = (1u64 << 63)
-                .checked_shr((!o & ray).leading_zeros())
-                .unwrap_or(0)
-                & p;
-            flipped |= outflank.wrapping_neg().wrapping_mul(2) & ray;
-        }
-        flipped
+        let (pp, oo) = (with_mirror(p), with_mirror(o));
+        // SAFETY: `vertical` は 16 バイト境界に揃えた 48 バイトで、`v128` 3 つ分です。
+        let vertical = unsafe { std::ptr::read(rays.vertical.as_ptr().cast::<[v128; 3]>()) };
+        let flipped = v128_or(
+            v128_or(along(pp, oo, vertical[0]), along(pp, oo, vertical[1])),
+            along(pp, oo, vertical[2]),
+        );
+        // 上のレーンを上下反転して戻し、下のレーンと合わせます。
+        let flipped = v128_or(
+            flipped,
+            i8x16_shuffle::<15, 14, 13, 12, 11, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7>(flipped, flipped),
+        );
+        let mut result = u64x2_extract_lane::<0>(flipped);
+
+        // 右向きは下向きと同じく桁上がりで求めます。
+        let ray = rays.right;
+        let outflank = (ray & !o).wrapping_neg() & ray & p;
+        result |= outflank.wrapping_sub(u64::from(outflank != 0)) & ray;
+        // 左向きは、光線上で相手石でない最も手前（上位）のマスを探し、そこが手番石なら間の石が返ります。
+        let ray = rays.left;
+        let outflank = (1u64 << 63)
+            .checked_shr((!o & ray).leading_zeros())
+            .unwrap_or(0)
+            & p;
+        result |= outflank.wrapping_neg().wrapping_mul(2) & ray;
+        result
     }
 
     #[cfg(test)]
     mod tests {
         #[test]
-        fn matches_the_selected_flip() {
+        fn matches_the_generic_flip() {
             let mut state = 0x9e37_79b9_7f4a_7c15u64;
             let mut next = || {
                 state ^= state << 13;
@@ -961,7 +1022,7 @@ mod carry {
                 }
                 assert_eq!(
                     super::flip(bit, p, o),
-                    super::super::flip(bit, p, o),
+                    super::super::generic::flip(bit, p, o),
                     "{p:#x} {o:#x} {sq}"
                 );
             }

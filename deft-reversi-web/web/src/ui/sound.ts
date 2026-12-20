@@ -9,6 +9,17 @@ const RATE = 44100;
 let context: AudioContext | null = null;
 const buffers = new Map<Sound, AudioBuffer>();
 
+/** 前の音を止めるときのフェードアウトの秒数。急に切るとクリック音が出る。 */
+const FADE = 0.005;
+/**
+ * 石を置く音がこれより短い間に続けて呼ばれたら、あとの音は鳴らさない（AI 同士の対局ですぐ手が続くとき）。
+ * パスと対局終了の音は知らせなので、間が短くても必ず鳴らす。
+ */
+const MIN_INTERVAL = 0.03;
+
+/** 鳴っている音。音を重ねると振幅が足し合わされて割れるので、一度に一つだけ鳴らす。 */
+let voice: { source: AudioBufferSourceNode; gain: GainNode; startedAt: number } | null = null;
+
 /** 指数減衰するサイン波。decay は振幅が約 1/3 になるまでの秒数。 */
 function tone(frequency: number, length: number, decay: number, amplitude: number): F32 {
   const out = new Float32Array(Math.floor(length * RATE));
@@ -55,12 +66,27 @@ export function play(sound: Sound, volume: number): void {
       buffer.copyToChannel(data, 0);
       buffers.set(sound, buffer);
     }
+    const now = context.currentTime;
+    if (voice) {
+      if (sound === 'place' && now - voice.startedAt < MIN_INTERVAL) return;
+      const { source, gain } = voice;
+      gain.gain.setValueAtTime(gain.gain.value, now);
+      gain.gain.linearRampToValueAtTime(0, now + FADE);
+      source.stop(now + FADE);
+    }
     const source = context.createBufferSource();
     const gain = context.createGain();
     gain.gain.value = Math.max(0, Math.min(1, volume));
     source.buffer = buffer;
     source.connect(gain).connect(context.destination);
-    source.start();
+    source.start(now);
+    const current = { source, gain, startedAt: now };
+    voice = current;
+    source.onended = () => {
+      source.disconnect();
+      gain.disconnect();
+      if (voice === current) voice = null;
+    };
   } catch {
     // 音を出せない環境では黙って続ける。
   }
