@@ -138,7 +138,8 @@ export class Analyzer {
       case 'exact':
         return null;
       case 'level':
-        if (analysis.movesDepth.level >= target || isExact(analysis)) return null;
+        // 局面の値が（全棋譜の解析で）完全読みでも、候補手の値はまだ浅いことがある。候補手が読み切れたかで止める。
+        if (analysis.movesDepth.level >= target || analysis.moves.every((v) => isExactReading(v.reading))) return null;
         read = analysis.movesDepth.level;
         break;
       case 'none':
