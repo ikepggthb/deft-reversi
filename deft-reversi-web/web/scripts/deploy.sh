@@ -1,7 +1,8 @@
 #!/bin/sh
 # wasmと本番ビルドを作り直し、dist/ をサーバへrsyncで送る。
 #
-# 公開先はリポジトリの local/web-deploy.env（Git対象外）に書く。別のファイルを使うときは DEPLOY_ENV で指定する。
+# 公開先はリポジトリの local/web-deploy.env（Git対象外）に書く。引数に名前を渡すと local/web-deploy-<名前>.env を読む
+# （pnpm run deploy:prod は prod）。別のファイルを使うときは DEPLOY_ENV で指定する。
 #   DEPLOY_HOST  SSHの接続先
 #   DEPLOY_PORT  SSHのポート（省略時は22）
 #   DEPLOY_KEY   SSHの鍵（省略時はSSHの既定）
@@ -13,7 +14,7 @@
 set -eu
 
 web=$(cd "$(dirname "$0")/.." && pwd)
-env_file=${DEPLOY_ENV:-$web/../../local/web-deploy.env}
+env_file=${DEPLOY_ENV:-$web/../../local/web-deploy${1:+-$1}.env}
 if [ ! -f "$env_file" ]; then
   echo "公開先の設定がありません: $env_file" >&2
   exit 1

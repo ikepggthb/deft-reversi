@@ -119,6 +119,8 @@ pnpm run build       # 型チェックの後、dist/ に出力
 
 `pnpm run deploy`（`scripts/deploy.sh`）は、wasmと本番ビルドを作り直し、`dist/` をSSHのrsyncでサーバへ送る。公開先はリポジトリの `local/web-deploy.env`（Git対象外）に書く。項目はスクリプトの先頭にある。
 
+公開先は2つある。`pnpm run deploy` は開発用（`local/web-deploy.env`）、`pnpm run deploy:prod` は本番用（`local/web-deploy-prod.env`）へ送る。鍵はそれぞれの置き場所だけに絞るので、別の鍵を使う。
+
 サーバ側では、最初に一度だけ次を用意する。
 
 - 置き場所のディレクトリを、デプロイに使うユーザーの持ち物で作る（例：`sudo install -d -o <user> -g <user> /var/www/html/<dir>`）。
