@@ -764,16 +764,24 @@ impl Context {
             } else {
                 MIDGAME_TT_PRIORITY
             };
+            let hist_side = usize::from(empties & 1);
             if !exact {
                 if !cut_node && depth <= 5 {
-                    score_fast_ordering(board, rem, second, tt_priority);
+                    score_fast_ordering(
+                        board,
+                        rem,
+                        second,
+                        tt_priority,
+                        &self.end_cache.history[hist_side],
+                    );
                 } else {
                     let st: &EvalState = ensure_state!();
                     for cand in rem.iter_mut() {
                         let bit = cand.square.bit();
                         let child = board.after_known_move(bit, cand.flips);
-                        let mut ord =
-                            self.midgame_ordering(st, child, bit, cand.flips, alpha, depth)?;
+                        let mut ord = self
+                            .midgame_ordering(st, child, bit, cand.flips, alpha, depth)?
+                            + (self.end_cache.history_score(hist_side, cand.square.index()) >> 4);
                         if cand.square.index() == second {
                             ord += tt_priority / 2;
                         }
@@ -782,7 +790,13 @@ impl Context {
                 }
             } else if empties <= super::endgame::LOCAL_END_MAX + 1 && (!cut_node || !selective) {
                 // 空き 13 マスの狭域完全読み／All-node は高速なモビリティ＋隅確定石オーダリングのみ用います。
-                score_fast_ordering(board, rem, second, tt_priority);
+                score_fast_ordering(
+                    board,
+                    rem,
+                    second,
+                    tt_priority,
+                    &self.end_cache.history[hist_side],
+                );
             } else {
                 // All-node（`!cut_node`）では全手を探索する可能性が高いため、
                 // 浅い空きマス域（22 空き以下）、TT 手が fail-low 済み、または静的評価が alpha を下回る場合は
@@ -793,7 +807,13 @@ impl Context {
                         self.evaluate(board, st) + 4 < alpha
                     });
                 if skip_eval_ordering {
-                    score_fast_ordering(board, rem, second, tt_priority);
+                    score_fast_ordering(
+                        board,
+                        rem,
+                        second,
+                        tt_priority,
+                        &self.end_cache.history[hist_side],
+                    );
                 } else {
                     let st: &EvalState = ensure_state!();
                     for cand in rem.iter_mut() {
@@ -801,6 +821,10 @@ impl Context {
                         let child = board.after_known_move(bit, cand.flips);
                         let mut ord = self
                             .narrow_endgame_ordering(st, child, bit, cand.flips, empties, alpha)?;
+                        if selective {
+                            ord +=
+                                self.end_cache.history_score(hist_side, cand.square.index()) >> 4;
+                        }
                         if cand.square.index() == second {
                             ord += tt_priority / 2;
                         }
@@ -882,6 +906,12 @@ impl Context {
                 if score >= beta {
                     self.stats.beta_cuts += 1;
                     best_sq = cand.square.index();
+                    self.end_cache.record_cutoff(
+                        usize::from(empties & 1),
+                        best_sq,
+                        i32::from(depth.min(20)) * 24,
+                        rem[..index - 1].iter().map(|c| c.square.index()),
+                    );
                     break;
                 }
             }
@@ -1827,7 +1857,6 @@ impl Context {
         if beta - alpha > 1 {
             return Ok(None);
         }
-        let sigma = self.runtime.sigmas.get(exact, quality);
         let empties = board.empty_count();
         let Some(rule) = self
             .runtime
@@ -1839,16 +1868,52 @@ impl Context {
             return Ok(None);
         };
         self.stats.probcut_tries += 1;
-        let high =
-            ((f64::from(beta) - rule.intercept + sigma * rule.deviation) / rule.slope).ceil();
-        let low =
-            ((f64::from(alpha) - rule.intercept - sigma * rule.deviation) / rule.slope).floor();
+        let use_sm = self.runtime.sigma_mult.as_ref().is_some_and(|sm| {
+            if exact {
+                sm.apply_exact
+            } else {
+                sm.apply_midgame
+            }
+        });
+        let (sigma, eff_dev, eval_opt) = if use_sm {
+            let eval = self.evaluate_with_moves(board, state, moves);
+            let sm = self.runtime.sigma_mult.as_ref().unwrap();
+            let mob1 = (moves.count_ones() as usize).min(21);
+            let mob2 = (board.get_opponent_moves().count_ones() as usize).min(21);
+            let mult = sm.multiplier(
+                empties,
+                mob1,
+                mob2,
+                eval,
+                state.current_indices(),
+                exact,
+                depth,
+                rule.shallow_depth,
+            );
+            let base_sigma = if sm.use_recal_sigmas {
+                sm.sigmas.get(exact, quality)
+            } else {
+                self.runtime.sigmas.get(exact, quality)
+            };
+            (base_sigma * sm.scale, rule.deviation * mult, Some(eval))
+        } else {
+            (
+                self.runtime.sigmas.get(exact, quality),
+                rule.deviation,
+                None,
+            )
+        };
+        let high = ((f64::from(beta) - rule.intercept + sigma * eff_dev) / rule.slope).ceil();
+        let low = ((f64::from(alpha) - rule.intercept - sigma * eff_dev) / rule.slope).floor();
         let try_high = high < 64.0;
         let try_low = low > -64.0;
         if !try_high && !try_low {
             return Ok(None);
         }
-        let eval = self.evaluate_with_moves(board, state, moves);
+        let eval = match eval_opt {
+            Some(v) => v,
+            None => self.evaluate_with_moves(board, state, moves),
+        };
         let predicted = rule.slope * f64::from(eval) + rule.intercept;
         let upper_margin = if exact {
             PROBCUT_EXACT_UPPER_MARGIN
@@ -2072,11 +2137,15 @@ impl Context {
         let candidates = unsafe {
             std::slice::from_raw_parts_mut(raw_candidates.as_mut_ptr() as *mut Candidate, count)
         };
+        let hist_side = usize::from(board.empty_count() & 1);
         if count > 1 {
             for candidate in candidates.iter_mut() {
                 let bit = candidate.square.bit();
                 let child = board.after_known_move(bit, candidate.flips);
-                candidate.ordering = fast_endgame_ordering(child, child.get_moves(), bit, 0);
+                candidate.ordering = fast_endgame_ordering(child, child.get_moves(), bit, 0)
+                    + self
+                        .end_cache
+                        .history_score(hist_side, candidate.square.index());
             }
         }
         for index in 0..count {
@@ -2097,6 +2166,12 @@ impl Context {
             )?;
             if score >= beta {
                 self.stats.beta_cuts += 1;
+                self.end_cache.record_cutoff(
+                    hist_side,
+                    cand.square.index(),
+                    i32::from(depth) * 16,
+                    candidates[..index].iter().map(|c| c.square.index()),
+                );
                 let final_score = score.max(known_lower);
                 if let Some(ms) = mid_slot {
                     self.end_cache.mid.store(
@@ -2152,11 +2227,18 @@ struct ChildBounds {
 
 /// `candidates` に高速なモビリティ＋隅確定石ベースのオーダリングスコアを付与します。
 #[inline(always)]
-fn score_fast_ordering(board: Board, candidates: &mut [Candidate], second: u8, tt_priority: i32) {
+fn score_fast_ordering(
+    board: Board,
+    candidates: &mut [Candidate],
+    second: u8,
+    tt_priority: i32,
+    history: &[i32; 64],
+) {
     for cand in candidates.iter_mut() {
         let bit = cand.square.bit();
         let child = board.after_known_move(bit, cand.flips);
-        let mut ord = fast_endgame_ordering(child, child.get_moves(), bit, 0);
+        let mut ord = fast_endgame_ordering(child, child.get_moves(), bit, 0)
+            + history[usize::from(cand.square.index())];
         if cand.square.index() == second {
             ord += tt_priority / 2;
         }

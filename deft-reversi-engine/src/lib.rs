@@ -41,6 +41,7 @@ mod mpc;
 mod parallel;
 mod position;
 mod search;
+mod sigma_mult;
 #[cfg(test)]
 mod test_util;
 mod transposition;
@@ -55,6 +56,7 @@ pub use search::{
     SEARCH_SEMANTICS_REVISION, SearchPlan, SearchRequest, SearchResult, SearchStats, Selectivity,
     StopHandle, StopReason, level_reading,
 };
+pub use sigma_mult::SigmaMultModel;
 pub use types::{Action, Moves, Square};
 pub use worker::{EngineWorker, SearchHandle};
 

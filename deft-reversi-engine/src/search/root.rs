@@ -502,6 +502,7 @@ fn score_parallel(
                 let mut context = Context::new(worker.clone(), Vec::new(), Vec::new());
                 let epoch = worker.cache_epoch;
                 context.end_cache = EndgameCache::take_thread(epoch);
+                context.end_cache.sync_history_epoch(worker.history_epoch);
                 context.stats.helper_jobs += 1;
                 let _ = batch.run(&mut context, None);
                 std::mem::take(&mut context.end_cache).put_thread(epoch);

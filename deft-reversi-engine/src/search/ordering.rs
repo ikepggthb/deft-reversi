@@ -397,6 +397,7 @@ impl Context {
             child: Board,
             ordering: i32,
         }
+        let hist_side = usize::from(board.empty_count() & 1);
         let mut cands = [const { MaybeUninit::<ShallowCand>::uninit() }; 64];
         let mut count = 0usize;
         while rem_moves != 0 {
@@ -411,7 +412,8 @@ impl Context {
                 return Ok(64);
             }
             let child = board.after_known_move(bit, flips);
-            let ordering = fast_endgame_ordering(child, child.get_moves(), bit, 0);
+            let ordering = fast_endgame_ordering(child, child.get_moves(), bit, 0)
+                + self.end_cache.history_score(hist_side, sq as u8);
             // SAFETY: 合法手数は最大 64 です。
             unsafe {
                 cands.get_unchecked_mut(count).write(ShallowCand {
@@ -447,6 +449,12 @@ impl Context {
                 best = score;
                 best_sq = m.sq;
                 if score >= beta {
+                    self.end_cache.record_cutoff(
+                        hist_side,
+                        m.sq,
+                        i32::from(depth) * 16,
+                        cands[..i].iter().map(|c| c.sq),
+                    );
                     let final_score = best.max(known_lower);
                     self.end_cache.mid.store(
                         mid_slot,

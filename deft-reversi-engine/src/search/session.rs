@@ -71,6 +71,8 @@ pub(super) struct Runtime {
     pub(super) rules: Arc<[Option<ProbCutRule>]>,
     /// 各選択率ステージにおける偏差倍率（σ 倍率）です。
     pub(super) sigmas: ProbCutSigmas,
+    /// 任意: Ymatioun 式の局面依存 MPC 倍率モデルです。
+    pub(super) sigma_mult: Option<Arc<crate::SigmaMultModel>>,
     /// ローカル終盤ソルバが ProbCut を試みる最小空きマス数です。
     pub(super) endgame_probcut_min: u8,
     /// 較正データに中盤 ProbCut ルールが存在する最小深さです（存在しない場合は `u8::MAX`）。
@@ -79,6 +81,8 @@ pub(super) struct Runtime {
     pub(super) exact_preparation: bool,
     /// スレッドローカル終盤キャッシュを再利用できるエポック番号です。
     pub(super) cache_epoch: u64,
+    /// このルート探索の History 減衰エポック番号です（各スレッド初回利用時に 1 回だけ `/= 8` 減衰します）。
+    pub(super) history_epoch: u64,
 }
 impl Runtime {
     /// 実行中のイテレーションで ProbCut 枝刈りを行うかを返します。
@@ -230,10 +234,12 @@ pub(super) fn test_context() -> Context {
         quality: AtomicU8::new(0),
         rules: Arc::from([]),
         sigmas: ProbCutSigmas::NORMAL,
+        sigma_mult: None,
         endgame_probcut_min: super::endgame::PROBCUT_MIN_EMPTIES,
         midgame_probcut_min: u8::MAX,
         exact_preparation: false,
         cache_epoch: 0,
+        history_epoch: 0,
     });
     Context::new(runtime, Vec::new(), Vec::new())
 }

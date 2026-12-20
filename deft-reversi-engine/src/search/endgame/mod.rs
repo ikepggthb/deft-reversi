@@ -14,7 +14,7 @@ pub(super) mod parity;
 mod shallow;
 mod small;
 pub(in crate::search) use local_tt::board_hash;
-pub(super) use local_tt::{EndgameCache, new_cache_epoch};
+pub(super) use local_tt::{EndgameCache, new_cache_epoch, new_history_epoch};
 pub(super) use ordered::endgame_ordering;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(super) use ordered::{endgame_ordering_sq, ordered_fast};

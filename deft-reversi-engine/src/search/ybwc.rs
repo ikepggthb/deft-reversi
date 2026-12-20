@@ -128,6 +128,7 @@ impl Context {
                 point.active.load(Ordering::SeqCst) == 0
             });
             self.end_cache = EndgameCache::take_thread(epoch);
+            self.end_cache.sync_history_epoch(self.runtime.history_epoch);
             self.stats.join_time += join_start.elapsed();
         }
         self.ancestors = old_ancestors;
@@ -269,6 +270,9 @@ impl SplitWork for Split {
                 self.cuts.clone(),
             );
             context.end_cache = EndgameCache::take_thread(self.runtime.cache_epoch);
+            context
+                .end_cache
+                .sync_history_epoch(self.runtime.history_epoch);
             context.stats.helper_jobs += 1;
             context.split_loop(self);
             std::mem::take(&mut context.end_cache).put_thread(self.runtime.cache_epoch);

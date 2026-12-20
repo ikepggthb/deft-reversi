@@ -590,16 +590,33 @@ impl MidCache {
     }
 }
 
-/// Deep（空き 7〜12 マス）・Shallow（空き 5〜6 マス）・評価キャッシュ・全幅中盤キャッシュを束ねたスレッド専有キャッシュです。
-#[derive(Default)]
+/// Deep（空き 7〜12 マス）・Shallow（空き 5〜6 マス）・評価キャッシュ・全幅中盤キャッシュ・History テーブルを束ねたスレッド専有キャッシュです。
 pub(in crate::search) struct EndgameCache {
     pub(super) deep: DeepCache,
     pub(super) shallow: ShallowCache,
     pub(in crate::search) eval: EvalCache,
     pub(in crate::search) mid: MidCache,
+    /// 手番パリティ（`empties & 1`）× マス番号の History Heuristic スコア（`[-4096, 4096]`）。
+    pub(in crate::search) history: [[i32; 64]; 2],
+    /// 最後に History を同期（減衰）したルート探索のエポック番号です。
+    history_epoch: u64,
+}
+
+impl Default for EndgameCache {
+    fn default() -> Self {
+        Self {
+            deep: DeepCache::default(),
+            shallow: ShallowCache::default(),
+            eval: EvalCache::default(),
+            mid: MidCache::default(),
+            history: [[0; 64]; 2],
+            history_epoch: 0,
+        }
+    }
 }
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+static NEXT_HISTORY_EPOCH: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     /// スレッド上のどのコンテキストも保持していない間（ヘルパージョブ間や、マスターが合流待ちで
     /// 子孫ジョブを実行している間）に一時退避されるキャッシュと、その生成エポック番号です。
@@ -612,10 +629,77 @@ pub(in crate::search) fn new_cache_epoch() -> u64 {
     NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
+/// 1 回のルート探索ごとに一意な History 減衰エポック番号を発行します。
+pub(in crate::search) fn new_history_epoch() -> u64 {
+    NEXT_HISTORY_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
 impl EndgameCache {
     /// キャッシュ内容をすべてクリアします。
     pub(in crate::search) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// 次探索に向けて History テーブルを 1/8 へ減衰させます（Ymatioun 式 `/= 8` 減衰、ゼロ方向切り捨て）。
+    #[inline]
+    pub(in crate::search) fn decay_history(&mut self) {
+        for side in &mut self.history {
+            for v in side.iter_mut() {
+                *v /= 8;
+            }
+        }
+    }
+
+    /// ルート探索エポックが変わった初回のみ History テーブルを 1 回減衰させます。
+    #[inline]
+    pub(in crate::search) fn sync_history_epoch(&mut self, history_epoch: u64) {
+        if self.history_epoch != history_epoch {
+            if self.history_epoch != 0 {
+                self.decay_history();
+            }
+            self.history_epoch = history_epoch;
+        }
+    }
+
+    /// 指定手番・マスの History スコアを返します。
+    #[inline(always)]
+    pub(in crate::search) fn history_score(&self, side: usize, sq: u8) -> i32 {
+        // SAFETY: `side < 2` かつ `sq < 64` です。
+        unsafe {
+            *self
+                .history
+                .get_unchecked(side)
+                .get_unchecked(usize::from(sq))
+        }
+    }
+
+    /// Gravity 方式で History スコアを `[-4096, 4096]` 範囲に収めながら更新します。
+    #[inline(always)]
+    pub(in crate::search) fn update_history(&mut self, side: usize, sq: u8, delta: i32) {
+        const MAX_HIST: i32 = 4096;
+        let d = delta.clamp(-MAX_HIST, MAX_HIST);
+        // SAFETY: `side < 2` かつ `sq < 64` です。
+        let slot = unsafe {
+            self.history
+                .get_unchecked_mut(side)
+                .get_unchecked_mut(usize::from(sq))
+        };
+        *slot += d - (*slot * d.abs()) / MAX_HIST;
+    }
+
+    /// ベータカットを起こした手に正のボーナス、先行して不発だった手に負のペナルティを与えます。
+    #[inline]
+    pub(in crate::search) fn record_cutoff(
+        &mut self,
+        side: usize,
+        best_sq: u8,
+        bonus: i32,
+        failed: impl Iterator<Item = u8>,
+    ) {
+        self.update_history(side, best_sq, bonus);
+        for sq in failed {
+            self.update_history(side, sq, -bonus);
+        }
     }
 
     /// 必要時にスレッド数に応じた容量で両キャッシュを確保します。
@@ -734,5 +818,39 @@ mod tests {
         let (_, bounds, best) = mid.probe(board, 4);
         assert_eq!(bounds, Some((2, 2)));
         assert_eq!(best, 19);
+    }
+
+    #[test]
+    fn history_gravity_bounds_and_decay() {
+        let mut cache = EndgameCache::default();
+        for _ in 0..200 {
+            cache.record_cutoff(0, 10, 512, [20u8, 21].into_iter());
+        }
+        let pos = cache.history_score(0, 10);
+        let neg = cache.history_score(0, 20);
+        assert!((1..=4096).contains(&pos), "pos={pos}");
+        assert!((-4096..0).contains(&neg), "neg={neg}");
+        assert_eq!(cache.history_score(1, 10), 0);
+        cache.decay_history();
+        assert_eq!(cache.history_score(0, 10), pos / 8);
+        assert_eq!(cache.history_score(0, 20), neg / 8);
+        for _ in 0..8 {
+            cache.decay_history();
+        }
+        assert_eq!(cache.history_score(0, 10), 0);
+        assert_eq!(cache.history_score(0, 20), 0);
+
+        // sync_history_epoch は同一ルート探索内では再減衰せず、新エポックで 1 回だけ減衰する。
+        let (e1, e2) = (new_history_epoch(), new_history_epoch());
+        cache.sync_history_epoch(e1);
+        cache.record_cutoff(0, 10, 512, [20u8].into_iter());
+        let p1 = cache.history_score(0, 10);
+        let n1 = cache.history_score(0, 20);
+        cache.sync_history_epoch(e1);
+        assert_eq!(cache.history_score(0, 10), p1);
+        assert_eq!(cache.history_score(0, 20), n1);
+        cache.sync_history_epoch(e2);
+        assert_eq!(cache.history_score(0, 10), p1 / 8);
+        assert_eq!(cache.history_score(0, 20), n1 / 8);
     }
 }

@@ -20,7 +20,7 @@ pub use api::*;
 mod session;
 use session::*;
 mod endgame;
-use endgame::{EndgameCache, new_cache_epoch};
+use endgame::{EndgameCache, new_cache_epoch, new_history_epoch};
 mod level;
 pub use level::level_reading;
 mod ordering;
@@ -40,6 +40,7 @@ pub struct Engine {
     generation: u8,
     calibration: Arc<[Option<ProbCutRule>]>,
     sigmas: ProbCutSigmas,
+    sigma_mult: Option<Arc<crate::SigmaMultModel>>,
     end_cache: EndgameCache,
     /// 現在のモデル・較正・置換表状態に対して有効なローカル終盤キャッシュを識別するエポック番号です。
     cache_epoch: u64,
@@ -57,6 +58,7 @@ impl Engine {
             model: Arc::new(model.pattern),
             calibration: indexed_rules(rules),
             sigmas,
+            sigma_mult: None,
             table,
             pv_table,
             workers,
@@ -77,6 +79,7 @@ impl Engine {
             model: self.model.clone(),
             calibration: self.calibration.clone(),
             sigmas: self.sigmas,
+            sigma_mult: self.sigma_mult.clone(),
             table,
             pv_table,
             workers: Workers::new(options.threads - 1).map_err(EngineError::Thread)?,
@@ -110,10 +113,28 @@ impl Engine {
         self.options
     }
     /// 評価モデルと ProbCut 較正データを差し替え、すべての置換表をクリアします。
+    /// 併せて旧モデルに紐づく `sigma_mult` 設定もリセットします。
     pub fn set_model(&mut self, model: Model) -> Result<(), EngineError> {
         let (rules, sigmas) = split_calibration(model.calibration);
         self.set_rules(rules, sigmas)?;
         self.model = Arc::new(model.pattern);
+        self.sigma_mult = None;
+        Ok(())
+    }
+    /// 局面依存 MPC 倍率モデル（Ymatioun 式 `sigma_mult`）を設定し、置換表をクリアします。
+    pub fn set_sigma_mult(
+        &mut self,
+        sigma_mult: Option<Arc<crate::SigmaMultModel>>,
+    ) -> Result<(), EngineError> {
+        if let Some(sm) = &sigma_mult
+            && !sm.is_valid()
+        {
+            return Err(EngineError::InvalidCalibration(
+                "sigma_mult scale or sigmas are invalid",
+            ));
+        }
+        self.clear_tt()?;
+        self.sigma_mult = sigma_mult;
         Ok(())
     }
     /// すべての置換表とローカル終盤キャッシュをクリアします（新規対局の開始時など）。
@@ -391,6 +412,7 @@ impl Engine {
         let mut context = Context::new(runtime.clone(), Vec::new(), Vec::new());
         // 探索中はこのコンテキストが `end_cache` を所有し、リクエスト終了後に Engine へ戻します。
         context.end_cache = std::mem::take(&mut self.end_cache);
+        context.end_cache.sync_history_epoch(runtime.history_epoch);
         context.end_cache.prepare_eval(self.options.threads);
         let mut last = None;
         let plan = self.plan(&job);
@@ -605,9 +627,11 @@ impl Engine {
             quality: AtomicU8::new(0),
             rules: self.calibration.clone(),
             sigmas: self.sigmas,
+            sigma_mult: self.sigma_mult.clone(),
             // 時間制限付きレベル（timed_levels）では、選択ステージをそれ自体が目標レベルとして扱い
             // 通常の ProbCut 範囲を使います。固定の完全読み探索では準備段階として扱います。
             cache_epoch: self.cache_epoch,
+            history_epoch: new_history_epoch(),
             exact_preparation: job.mode == SearchMode::Exact && !job.timed_levels,
             endgame_probcut_min: if (job.mode == SearchMode::Exact && !job.timed_levels)
                 || self
@@ -997,6 +1021,10 @@ impl Engine {
                 out.write_all(&value.to_bits().to_le_bytes())?;
             }
         }
+        if let Some(sm) = &self.sigma_mult {
+            out.write_all(b"sigma_mult")?;
+            sm.write_settings(&mut out)?;
+        }
         Ok(())
     }
 }
@@ -1035,7 +1063,14 @@ mod timed_level_tests {
             (7, 60, 1, 0, false, &[Full][..]),
             (14, 1, 1, 1, false, &[]),
             (14, 60, 2, 4, false, &[Percent85, Full]),
-            (24, 60, 6, 18, false, &[Percent85, Percent98, Percent99, Full]),
+            (
+                24,
+                60,
+                6,
+                18,
+                false,
+                &[Percent85, Percent98, Percent99, Full],
+            ),
             (28, 21, 5, 21, false, &[]),
             (28, 22, 6, 10, true, &[Percent85]),
             (

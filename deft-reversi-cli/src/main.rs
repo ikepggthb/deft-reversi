@@ -76,6 +76,13 @@ fn bundled_model() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(BUNDLED_MODEL))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SigmaMultMode {
+    Both,
+    Mid,
+    Exact,
+}
+
 /// 探索を行うコマンドで共通に使うモデルとエンジン設定。
 #[derive(Args, Debug, Clone)]
 struct EngineArgs {
@@ -88,6 +95,18 @@ struct EngineArgs {
     /// 置換表（過去の探索結果を保持するハッシュ表）のサイズ（MiB）。
     #[arg(long, default_value_t = 256)]
     tt_mib: usize,
+    /// 任意: Ymatioun 式の局面依存 MPC 倍率モデルファイル（`.sm1`）。
+    #[arg(long, env = "DEFT_SIGMA_MULT")]
+    sigma_mult: Option<PathBuf>,
+    /// `sigma_mult` の適用対象（`both` / `mid` / `exact`）。
+    #[arg(long, env = "DEFT_SIGMA_MULT_MODE", value_enum, default_value_t = SigmaMultMode::Both)]
+    sigma_mult_mode: SigmaMultMode,
+    /// `sigma_mult` の追加スケーリング係数（既定 1.0）。
+    #[arg(long, env = "DEFT_SIGMA_MULT_SCALE", default_value_t = 1.0)]
+    sigma_mult_scale: f64,
+    /// `.sm1` 側の再校正 σ ではなく、モデル元の σ 倍率をそのまま使う。
+    #[arg(long, env = "DEFT_SIGMA_MULT_RAW_SIGMAS", default_value_t = false)]
+    sigma_mult_raw_sigmas: bool,
 }
 
 impl EngineArgs {
@@ -109,7 +128,30 @@ impl EngineArgs {
         let options = EngineOptions::default()
             .threads(self.resolved_threads())
             .tt_mib(self.tt_mib);
-        Ok(Engine::new(model, options)?)
+        let mut engine = Engine::new(model, options)?;
+        if let Some(path) = &self.sigma_mult {
+            if !self.sigma_mult_scale.is_finite() || self.sigma_mult_scale <= 0.0 {
+                return Err(format!(
+                    "invalid --sigma-mult-scale `{}` (must be a finite positive number)",
+                    self.sigma_mult_scale
+                )
+                .into());
+            }
+            let mut sm = deft_reversi_engine::SigmaMultModel::from_file(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            sm.apply_midgame = matches!(
+                self.sigma_mult_mode,
+                SigmaMultMode::Both | SigmaMultMode::Mid
+            );
+            sm.apply_exact = matches!(
+                self.sigma_mult_mode,
+                SigmaMultMode::Both | SigmaMultMode::Exact
+            );
+            sm.scale = self.sigma_mult_scale;
+            sm.use_recal_sigmas = !self.sigma_mult_raw_sigmas;
+            engine.set_sigma_mult(Some(std::sync::Arc::new(sm)))?;
+        }
+        Ok(engine)
     }
 }
 
