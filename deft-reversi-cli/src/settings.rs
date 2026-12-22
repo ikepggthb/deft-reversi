@@ -187,11 +187,16 @@ pub fn report(
     eprintln!("{}", versions());
     eprintln!("Search: {}", summary(goal, time));
     eprintln!(
-        "Engine: threads {}; main TT {} MiB (requested {}); model {}",
+        "Engine: threads {}; main TT {} MiB (requested {}); model {}{}",
         o.threads,
         // エンジンの主置換表は指定値以下の最大の 2 のべき乗 MiB で確保される。
         1usize << o.tt_mib.ilog2(),
         o.tt_mib,
-        args.model.display()
+        args.model.display(),
+        if engine.has_sigma_mult() {
+            "; sigma_mult"
+        } else {
+            ""
+        }
     );
 }

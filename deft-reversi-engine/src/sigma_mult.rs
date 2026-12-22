@@ -7,7 +7,7 @@
 use crate::{evaluation::pattern_table_sizes, search::ProbCutSigmas};
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -43,8 +43,6 @@ pub struct SigmaMultModel {
     patterns: Vec<PatternSpec>,
     emb: Vec<Row16>,
     head_w: Vec<Head16>,
-    /// 重みバイト列の FNV-1a 64bit ダイジェスト（解析設定の識別用）。
-    weights_hash: u64,
     /// 局面倍率適用後に再校正された各選択率ステージの σ 倍率。
     pub sigmas: ProbCutSigmas,
     /// 中盤 ProbCut に適用するか。
@@ -112,10 +110,6 @@ impl SigmaMultModel {
 
     /// バイト列から `.sm1` モデルを復元します。
     pub fn from_bytes(mut bytes: &[u8]) -> io::Result<Self> {
-        let mut weights_hash = 0xcbf2_9ce4_8422_2325u64;
-        for &b in bytes {
-            weights_hash = (weights_hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
         let mut magic = [0u8; 4];
         bytes.read_exact(&mut magic)?;
         if &magic != b"SM1\0" {
@@ -237,7 +231,6 @@ impl SigmaMultModel {
             patterns,
             emb,
             head_w,
-            weights_hash,
             sigmas,
             apply_midgame: true,
             apply_exact: true,
@@ -257,7 +250,87 @@ impl SigmaMultModel {
             })
     }
 
-    /// 解析設定の識別子向けに、`sigma_mult` の構成と重みダイジェストを安定した順序で書き出します。
+    /// 実行時オーバーライド（適用対象・再校正 σ 利用・追加スケール）が `.sm1` 既定値のままかを返します。
+    pub fn has_default_runtime_config(&self) -> bool {
+        self.apply_midgame
+            && self.apply_exact
+            && self.use_recal_sigmas
+            && self.scale.to_bits() == 1.0f64.to_bits()
+    }
+
+    /// `.sm1` ペイロード本体（ヘッダ＋`sigmas`＋埋め込み＋ヘッド重み）を書き出します。
+    fn write_sm1_payload(&self, mut out: impl Write) -> io::Result<()> {
+        let n_heads = u32::try_from(self.head_w.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many SM1 heads"))?;
+        let total_rows = u32::try_from(self.emb.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many SM1 rows"))?;
+        out.write_all(b"SM1\0")?;
+        out.write_all(&[
+            self.feature_set,
+            self.head_mode,
+            u8::from(self.use_eval),
+            HIDDEN as u8,
+        ])?;
+        out.write_all(&n_heads.to_le_bytes())?;
+        out.write_all(&total_rows.to_le_bytes())?;
+        for s in self
+            .sigmas
+            .midgame
+            .iter()
+            .chain(self.sigmas.exact.iter())
+        {
+            out.write_all(&s.to_le_bytes())?;
+        }
+        for row in &self.emb {
+            for v in row.0 {
+                out.write_all(&v.to_le_bytes())?;
+            }
+        }
+        for head in &self.head_w {
+            for v in head.0 {
+                out.write_all(&v.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// モデルを `.sm1` バイナリ形式で書き出します（DPR2 への同梱にも使用します）。
+    pub fn write_to(&self, out: impl Write) -> io::Result<()> {
+        if !self.is_valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sigma_mult model is invalid",
+            ));
+        }
+        if !self.has_default_runtime_config() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SM1 serialization requires default runtime config (both, recal sigmas, scale=1.0)",
+            ));
+        }
+        self.write_sm1_payload(out)
+    }
+
+    /// 現在のモデル内容から `.sm1` 全体の FNV-1a 64bit ダイジェストを算出します。
+    fn serialized_hash(&self) -> io::Result<u64> {
+        struct FnvWriter(u64);
+        impl Write for FnvWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                for &b in buf {
+                    self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut hasher = FnvWriter(0xcbf2_9ce4_8422_2325);
+        self.write_sm1_payload(&mut hasher)?;
+        Ok(hasher.0)
+    }
+
+    /// 解析設定の識別子向けに、`sigma_mult` の構成と `.sm1` ダイジェストを安定した順序で書き出します。
     pub(crate) fn write_settings(&self, out: &mut impl std::io::Write) -> io::Result<()> {
         out.write_all(&[
             self.feature_set,
@@ -268,7 +341,7 @@ impl SigmaMultModel {
             u8::from(self.use_recal_sigmas),
         ])?;
         out.write_all(&self.scale.to_bits().to_le_bytes())?;
-        out.write_all(&self.weights_hash.to_le_bytes())?;
+        out.write_all(&self.serialized_hash()?.to_le_bytes())?;
         for value in self.sigmas.midgame.iter().chain(&self.sigmas.exact) {
             out.write_all(&value.to_bits().to_le_bytes())?;
         }
@@ -526,7 +599,6 @@ mod tests {
             patterns,
             emb,
             head_w,
-            weights_hash: 0,
             sigmas: ProbCutSigmas::NORMAL,
             apply_midgame: true,
             apply_exact: true,
@@ -557,7 +629,6 @@ mod tests {
             patterns: Vec::new(),
             emb: vec![Row16([0; HIDDEN]); GLOBALS_ROWS],
             head_w: vec![Head16([0.0; HIDDEN]); 9],
-            weights_hash: 0,
             sigmas: ProbCutSigmas::NORMAL,
             apply_midgame: true,
             apply_exact: true,
@@ -601,7 +672,15 @@ mod tests {
             }
             raw
         };
-        assert!(SigmaMultModel::from_bytes(&build(0.0, 0.0)).is_ok());
+        let valid_bytes = build(0.0, 0.0);
+        let parsed = SigmaMultModel::from_bytes(&valid_bytes).unwrap();
+        let mut roundtrip = Vec::new();
+        parsed.write_to(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip, valid_bytes);
+        // 実行時オーバーライド変更済みのモデルは黙って切り捨てず書き出しを拒否する。
+        let mut scaled = parsed.clone();
+        scaled.scale = 1.05;
+        assert!(scaled.write_to(&mut Vec::new()).is_err());
         // +1e36 and -1e36 would overflow i16::MAX * w into (+inf) + (-inf) = NaN.
         assert!(SigmaMultModel::from_bytes(&build(1.0e36, -1.0e36)).is_err());
     }

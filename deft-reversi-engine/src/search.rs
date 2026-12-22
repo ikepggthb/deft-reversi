@@ -41,6 +41,8 @@ pub struct Engine {
     calibration: Arc<[Option<ProbCutRule>]>,
     sigmas: ProbCutSigmas,
     sigma_mult: Option<Arc<crate::SigmaMultModel>>,
+    /// 現在の `sigma_mult` が読み込んだ [`Model`] 由来か（明示的な `set_sigma_mult` 上書きなら `false`）。
+    sigma_mult_from_model: bool,
     end_cache: EndgameCache,
     /// 現在のモデル・較正・置換表状態に対して有効なローカル終盤キャッシュを識別するエポック番号です。
     cache_epoch: u64,
@@ -51,6 +53,13 @@ impl Engine {
         if options.threads == 0 || options.threads > 256 {
             return Err(EngineError::InvalidOptions("threads must be 1..=256"));
         }
+        if let Some(sm) = &model.sigma_mult
+            && !sm.is_valid()
+        {
+            return Err(EngineError::InvalidCalibration(
+                "sigma_mult scale or sigmas are invalid",
+            ));
+        }
         let (table, pv_table) = new_tables(options.tt_mib)?;
         let workers = Workers::new(options.threads - 1).map_err(EngineError::Thread)?;
         let (rules, sigmas) = split_calibration(model.calibration);
@@ -58,7 +67,8 @@ impl Engine {
             model: Arc::new(model.pattern),
             calibration: indexed_rules(rules),
             sigmas,
-            sigma_mult: None,
+            sigma_mult_from_model: model.sigma_mult.is_some(),
+            sigma_mult: model.sigma_mult,
             table,
             pv_table,
             workers,
@@ -80,6 +90,7 @@ impl Engine {
             calibration: self.calibration.clone(),
             sigmas: self.sigmas,
             sigma_mult: self.sigma_mult.clone(),
+            sigma_mult_from_model: self.sigma_mult_from_model,
             table,
             pv_table,
             workers: Workers::new(options.threads - 1).map_err(EngineError::Thread)?,
@@ -112,14 +123,29 @@ impl Engine {
     pub fn options(&self) -> EngineOptions {
         self.options
     }
-    /// 評価モデルと ProbCut 較正データを差し替え、すべての置換表をクリアします。
-    /// 併せて旧モデルに紐づく `sigma_mult` 設定もリセットします。
+    /// 評価モデル・ProbCut 較正データ・同梱 `sigma_mult` を差し替え、すべての置換表をクリアします。
     pub fn set_model(&mut self, model: Model) -> Result<(), EngineError> {
+        if let Some(sm) = &model.sigma_mult
+            && !sm.is_valid()
+        {
+            return Err(EngineError::InvalidCalibration(
+                "sigma_mult scale or sigmas are invalid",
+            ));
+        }
         let (rules, sigmas) = split_calibration(model.calibration);
         self.set_rules(rules, sigmas)?;
         self.model = Arc::new(model.pattern);
-        self.sigma_mult = None;
+        self.sigma_mult_from_model = model.sigma_mult.is_some();
+        self.sigma_mult = model.sigma_mult;
         Ok(())
+    }
+    /// 現在のエンジンが局面依存 MPC 倍率モデル（`sigma_mult`）を有効にしているかを返します。
+    pub fn has_sigma_mult(&self) -> bool {
+        self.sigma_mult.is_some()
+    }
+    /// 現在のエンジンに設定されている局面依存 MPC 倍率モデルへの参照を返します。
+    pub fn sigma_mult(&self) -> Option<&Arc<crate::SigmaMultModel>> {
+        self.sigma_mult.as_ref()
     }
     /// 局面依存 MPC 倍率モデル（Ymatioun 式 `sigma_mult`）を設定し、置換表をクリアします。
     pub fn set_sigma_mult(
@@ -135,6 +161,7 @@ impl Engine {
         }
         self.clear_tt()?;
         self.sigma_mult = sigma_mult;
+        self.sigma_mult_from_model = false;
         Ok(())
     }
     /// すべての置換表とローカル終盤キャッシュをクリアします（新規対局の開始時など）。
@@ -221,6 +248,10 @@ impl Engine {
         self.clear_tt()?;
         self.calibration = indexed_rules(rules);
         self.sigmas = sigmas;
+        if self.sigma_mult_from_model {
+            self.sigma_mult = None;
+            self.sigma_mult_from_model = false;
+        }
         Ok(())
     }
     /// メインスレッドのローカル終盤キャッシュを破棄し、新しいエポック番号を発行して全ワーカーのキャッシュも無効化します。

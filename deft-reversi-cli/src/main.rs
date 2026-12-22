@@ -95,9 +95,12 @@ struct EngineArgs {
     /// 置換表（過去の探索結果を保持するハッシュ表）のサイズ（MiB）。
     #[arg(long, default_value_t = 256)]
     tt_mib: usize,
-    /// 任意: Ymatioun 式の局面依存 MPC 倍率モデルファイル（`.sm1`）。
+    /// 任意: Ymatioun 式の局面依存 MPC 倍率モデルファイル（`.sm1`）。モデル同梱版を上書きします。
     #[arg(long, env = "DEFT_SIGMA_MULT")]
     sigma_mult: Option<PathBuf>,
+    /// モデルに同梱されている `sigma_mult` を無効化して従来の固定 σ のみで探索します。
+    #[arg(long, conflicts_with = "sigma_mult", default_value_t = false)]
+    no_sigma_mult: bool,
     /// `sigma_mult` の適用対象（`both` / `mid` / `exact`）。
     #[arg(long, env = "DEFT_SIGMA_MULT_MODE", value_enum, default_value_t = SigmaMultMode::Both)]
     sigma_mult_mode: SigmaMultMode,
@@ -129,7 +132,16 @@ impl EngineArgs {
             .threads(self.resolved_threads())
             .tt_mib(self.tt_mib);
         let mut engine = Engine::new(model, options)?;
-        if let Some(path) = &self.sigma_mult {
+        if self.no_sigma_mult {
+            if engine.has_sigma_mult() {
+                engine.set_sigma_mult(None)?;
+            }
+            return Ok(engine);
+        }
+        let has_overrides = self.sigma_mult_mode != SigmaMultMode::Both
+            || self.sigma_mult_scale.to_bits() != 1.0f64.to_bits()
+            || self.sigma_mult_raw_sigmas;
+        if self.sigma_mult.is_some() || (has_overrides && engine.has_sigma_mult()) {
             if !self.sigma_mult_scale.is_finite() || self.sigma_mult_scale <= 0.0 {
                 return Err(format!(
                     "invalid --sigma-mult-scale `{}` (must be a finite positive number)",
@@ -137,8 +149,12 @@ impl EngineArgs {
                 )
                 .into());
             }
-            let mut sm = deft_reversi_engine::SigmaMultModel::from_file(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut sm = if let Some(path) = &self.sigma_mult {
+                deft_reversi_engine::SigmaMultModel::from_file(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+            } else {
+                (**engine.sigma_mult().unwrap()).clone()
+            };
             sm.apply_midgame = matches!(
                 self.sigma_mult_mode,
                 SigmaMultMode::Both | SigmaMultMode::Mid

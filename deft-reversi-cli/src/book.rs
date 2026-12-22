@@ -94,6 +94,7 @@ pub fn run(args: BookArgs) -> crate::Result<()> {
         "nodes",
         "checkpoint-seconds",
         "legacy-main-mpc",
+        "no-sigma-mult",
     ];
     let mut flags = BTreeMap::new();
     while let Some(flag) = args.next() {
@@ -105,7 +106,7 @@ pub fn run(args: BookArgs) -> crate::Result<()> {
             return Err(format!("unknown option --{k}").into());
         }
         let k = if k == "level" { "levels".into() } else { k };
-        let v = if k == "legacy-main-mpc" {
+        let v = if matches!(k.as_str(), "legacy-main-mpc" | "no-sigma-mult") {
             "true".to_string()
         } else {
             args.next().ok_or("option value required")?
@@ -256,6 +257,9 @@ pub fn run(args: BookArgs) -> crate::Result<()> {
     )?;
     if flags.contains_key("legacy-main-mpc") {
         engine.set_legacy_main_mpc()?;
+    }
+    if flags.contains_key("no-sigma-mult") && engine.has_sigma_mult() {
+        engine.set_sigma_mult(None)?;
     }
     let mut editor = if command == "build" {
         if Path::new(work).exists() {
@@ -584,7 +588,7 @@ fn destination(path: &str) -> std::io::Result<std::path::PathBuf> {
 fn help() {
     println!(
         "deft-reversi-cli book build|extend|reanalyze|leaves|resume --model MODEL --work FILE [--book FILE]\n  --seconds N --nodes N  (optional; otherwise until done or Ctrl+C)\n  --level 22 | --levels 4,8,12 (alternative to --stages/--selectivity)\n  --record MOVES (build/extend: link the record and train from its endpoint)\n  --positions OBF --stages 12,16,20 --selectivity 95 --loss 2 --max-plies 24\n  --legacy-values reject|recorded\n  --line-plies 8 --jobs 0 (automatic, about three threads per job)\n  --schedule breadth|frontier\n  --cumulative-loss N|none --leaf-loss N|none\n  --black-loss N --white-loss N --new-weight 3 --deepen-weight 1
-  --threads 1 --tt-mib 256 --memory-mib 512 --checkpoint-seconds 60\n  --memory-mib limits estimated book data and job storage; engine/TT and temporary I/O memory are separate\n  --legacy-main-mpc\nbook repair --work FILE [--book FILE]\nbook export --work FILE --book FILE\nbook inspect|verify --work FILE | --book FILE\n  inspect --positions OBF (candidate evidence and completed modes)\n  --read-mib 512 --read-positions 2000000 --read-candidates 32000000
+  --threads 1 --tt-mib 256 --memory-mib 512 --checkpoint-seconds 60\n  --memory-mib limits estimated book data and job storage; engine/TT and temporary I/O memory are separate\n  --legacy-main-mpc --no-sigma-mult\nbook repair --work FILE [--book FILE]\nbook export --work FILE --book FILE\nbook inspect|verify --work FILE | --book FILE\n  inspect --positions OBF (candidate evidence and completed modes)\n  --read-mib 512 --read-positions 2000000 --read-candidates 32000000
   (read/allocation bounds; resume retains stored generation settings)"
     );
 }

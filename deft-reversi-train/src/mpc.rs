@@ -205,7 +205,7 @@ impl From<Rule> for ProbCutRule {
 /// `pack` サブコマンドの CLI 引数。
 #[derive(Args, Debug)]
 pub struct PackArgs {
-    /// 重みを保持する入力モデル（任意の DPR2 バージョン）。
+    /// 重み（または較正済みデータ）を保持する入力モデル（任意の DPR2 バージョン）。
     #[arg(short, long)]
     model: PathBuf,
     /// `mpc` サブコマンドが生成した校正ファイル（`rules.json`）。
@@ -214,16 +214,19 @@ pub struct PackArgs {
     /// main ブランチ由来のレガシールールを埋め込む（旧モデル変換用）。
     #[arg(long)]
     legacy_main: bool,
-    /// 校正パラメータ付きモデルの出力パス（DPR2 version 2）。
+    /// 任意: 同梱する局面依存 MPC 倍率モデル（`.sm1`）。
+    #[arg(long)]
+    sigma_mult: Option<PathBuf>,
+    /// 校正パラメータ付きモデルの出力パス（DPR2 形式）。
     #[arg(short, long)]
     out: PathBuf,
 }
 
-/// モデルと ProbCut 校正パラメータを 1 ファイルに統合して書き出す。
+/// モデル・ProbCut 校正パラメータ・任意の `sigma_mult` を 1 ファイルに統合して書き出す。
 pub fn pack(args: PackArgs) -> Result<()> {
-    let model = Model::weights_from_file(&args.model)?;
-    let model = match (&args.rules, args.legacy_main) {
-        (Some(path), false) => {
+    let model = match (&args.rules, args.legacy_main, &args.sigma_mult) {
+        (Some(path), false, _) => {
+            let model = Model::weights_from_file(&args.model)?;
             let c: Calibration = serde_json::from_slice(&fs::read(path)?).map_err(|e| {
                 format!(
                     "{}: {e}; refit it with `train mpc --fit-only`",
@@ -245,16 +248,41 @@ pub fn pack(args: PackArgs) -> Result<()> {
                 c.sigmas.into(),
             )?
         }
-        (None, true) => model.with_calibration(
+        (None, true, _) => Model::weights_from_file(&args.model)?.with_calibration(
             deft_reversi_engine::legacy_main_rules(),
             ProbCutSigmas::NORMAL,
         )?,
-        _ => return Err("give --rules or --legacy-main".into()),
+        (None, false, Some(_)) => {
+            let model = Model::from_file(&args.model)?;
+            if !model.has_calibration() {
+                return Err(format!(
+                    "{}: input model has no ProbCut calibration; also pass --rules or --legacy-main",
+                    args.model.display()
+                )
+                .into());
+            }
+            model
+        }
+        _ => return Err("give --rules, --legacy-main, or --sigma-mult".into()),
+    };
+    let model = if let Some(sm_path) = &args.sigma_mult {
+        let sm = deft_reversi_engine::SigmaMultModel::from_file(sm_path)
+            .map_err(|e| format!("{}: {e}", sm_path.display()))?;
+        model.with_sigma_mult(sm)?
+    } else {
+        model
     };
     let mut bytes = Vec::new();
     model.write_to(&mut bytes)?;
     fs::write(&args.out, bytes)?;
-    println!("{} written with its calibration", args.out.display());
+    if model.has_sigma_mult() {
+        println!(
+            "{} written with calibration and sigma_mult",
+            args.out.display()
+        );
+    } else {
+        println!("{} written with its calibration", args.out.display());
+    }
     Ok(())
 }
 

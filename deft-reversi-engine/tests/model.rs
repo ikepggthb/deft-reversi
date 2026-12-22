@@ -210,3 +210,120 @@ fn global_inputs_count_moves_and_discs() {
     let full = Board::from_bits(u64::MAX >> 24, !(u64::MAX >> 24)).unwrap();
     assert_eq!(global_inputs(&full), [0, 0, 80]);
 }
+
+#[test]
+fn sigma_mult_travels_with_the_model_and_matches_manual_installation() {
+    let sm_bytes = {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"SM1\0");
+        raw.push(0); // feature_set = Globals only (137 rows)
+        raw.push(3); // head_mode = Single (1 head)
+        raw.push(1); // use_eval = 1
+        raw.push(16); // HIDDEN
+        raw.extend_from_slice(&1u32.to_le_bytes()); // n_heads
+        raw.extend_from_slice(&137u32.to_le_bytes()); // total_rows
+        let mut recal = ProbCutSigmas::NORMAL;
+        recal.midgame[0] = 1.25;
+        recal.exact[4] = 2.85;
+        for s in recal.midgame.iter().chain(recal.exact.iter()) {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        for i in 0..(137 * 16) {
+            raw.extend_from_slice(&(((i % 19) as i16) - 9).to_le_bytes());
+        }
+        for k in 0..16 {
+            let w = if k % 2 == 0 { 0.001f32 } else { -0.0005f32 };
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        raw
+    };
+    let sm = SigmaMultModel::from_bytes(&sm_bytes).unwrap();
+    let plain = Model::from_pattern(PatternModel::zero());
+    // Uncalibrated model rejects embedding sigma_mult.
+    assert!(plain.clone().with_sigma_mult(sm.clone()).is_err());
+
+    let calibrated = plain
+        .clone()
+        .with_calibration(legacy_main_rules(), ProbCutSigmas::NORMAL)
+        .unwrap();
+    assert!(!calibrated.has_sigma_mult());
+
+    // Non-default runtime config is rejected for embedding.
+    let mut non_default = sm.clone();
+    non_default.scale = 1.05;
+    assert!(calibrated.clone().with_sigma_mult(non_default).is_err());
+
+    let packed = calibrated.clone().with_sigma_mult(sm.clone()).unwrap();
+    assert!(packed.has_sigma_mult());
+    let mut bytes = Vec::new();
+    packed.write_to(&mut bytes).unwrap();
+    let read = Model::from_bytes(&bytes).unwrap();
+    assert!(read.has_calibration());
+    assert!(read.has_sigma_mult());
+    let mut again = Vec::new();
+    read.write_to(&mut again).unwrap();
+    assert_eq!(again, bytes);
+
+    // Trailing bytes after SM1 are rejected.
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(Model::from_bytes(&trailing).is_err());
+
+    // Engine::new(read) matches Engine::new(calibrated) + set_sigma_mult(sm) identically.
+    let options = EngineOptions::default().tt_mib(1);
+    let from_file = Engine::new(read.clone(), options).unwrap();
+    assert!(from_file.has_sigma_mult());
+    let mut by_hand = Engine::new(calibrated.clone(), options).unwrap();
+    assert!(!by_hand.has_sigma_mult());
+    by_hand
+        .set_sigma_mult(Some(std::sync::Arc::new(sm)))
+        .unwrap();
+    let settings = |e: &Engine| {
+        let mut out = Vec::new();
+        e.write_analysis_settings(&mut out).unwrap();
+        out
+    };
+    assert_eq!(settings(&from_file), settings(&by_hand));
+
+    // Mutating public `sigmas` before embedding preserves the exact analysis fingerprint across round trips.
+    let mut updated_sm = SigmaMultModel::from_bytes(&sm_bytes).unwrap();
+    updated_sm.sigmas.midgame[0] = 1.4;
+    let updated_packed = calibrated
+        .clone()
+        .with_sigma_mult(updated_sm.clone())
+        .unwrap();
+    let mut updated_bytes = Vec::new();
+    updated_packed.write_to(&mut updated_bytes).unwrap();
+    let updated_read = Model::from_bytes(&updated_bytes).unwrap();
+    let in_memory = Engine::new(updated_packed, options).unwrap();
+    let from_reloaded = Engine::new(updated_read, options).unwrap();
+    assert_eq!(settings(&in_memory), settings(&from_reloaded));
+
+    // Replacing ProbCut rules clears a model-inherited sigma_mult, but preserves an explicit override.
+    let mut from_model_rules = Engine::new(read.clone(), options).unwrap();
+    from_model_rules
+        .set_probcut_calibration(legacy_main_rules(), ProbCutSigmas::NORMAL)
+        .unwrap();
+    assert!(!from_model_rules.has_sigma_mult());
+    by_hand
+        .set_probcut_calibration(legacy_main_rules(), ProbCutSigmas::NORMAL)
+        .unwrap();
+    assert!(by_hand.has_sigma_mult());
+
+    // set_model installs and clears embedded sigma_mult cleanly.
+    let mut switched = Engine::new(plain, options).unwrap();
+    assert!(!switched.has_sigma_mult());
+    switched.set_model(read).unwrap();
+    assert!(switched.has_sigma_mult());
+    assert_eq!(settings(&switched), settings(&from_file));
+    switched.set_model(calibrated).unwrap();
+    assert!(!switched.has_sigma_mult());
+
+    // weights_from_file strips both MPC2 and SM1.
+    let path = std::env::temp_dir().join(format!("deft-sm1-{}.dpr2", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let weights = Model::weights_from_file(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(!weights.has_calibration());
+    assert!(!weights.has_sigma_mult());
+}

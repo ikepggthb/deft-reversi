@@ -18,13 +18,17 @@
 //!   （隠れユニットあたり `PEN_INPUTS` 個の重み）を格納します。
 //! - バージョン 5：60 フェーズの線形重みに `OPN1` と共有状態埋め込み・60 個の方向共有ヘッドを続けます。
 //!   レイアウトは `evaluation/oriented.rs`、実験条件は学習器の `docs/oriented-pen.md` を参照してください。
+//! - 任意で `MPC2` ブロックの直後に `SM1\0` ブロック（[`SigmaMultModel`] のバイナリ形式そのまま）を
+//!   連結できます。評価関数・ProbCut 較正・局面依存 MPC 倍率モデルを 1 ファイルで配布・読み込みできます。
 use crate::{
+    SigmaMultModel,
     evaluation::PatternModel,
     search::{ProbCutRule, ProbCutSigmas, validate_calibration},
 };
 use std::{
     io::{self, Read, Write},
     path::Path,
+    sync::Arc,
 };
 
 /// `InvalidData` 種別の `io::Error` を生成するヘルパー関数です。
@@ -41,7 +45,7 @@ pub(crate) struct Calibration {
     pub sigmas: ProbCutSigmas,
 }
 
-/// 評価関数の重みと、含まれる場合は ProbCut 較正データを保持するモデルです。
+/// 評価関数の重みと、含まれる場合は ProbCut 較正データ・局面依存 MPC 倍率モデルを保持するモデルです。
 ///
 /// 較正データを持たないモデルでは、そのままでは枝刈りなしの全幅探索のみが動作します。
 /// 選択探索（ProbCut による枝刈り）を有効にするには、較正済みモデルを使うか、
@@ -50,6 +54,7 @@ pub(crate) struct Calibration {
 pub struct Model {
     pub(crate) pattern: PatternModel,
     pub(crate) calibration: Option<Calibration>,
+    pub(crate) sigma_mult: Option<Arc<SigmaMultModel>>,
 }
 impl Model {
     /// 指定パスの DPR2 モデルファイルを読み込みます。
@@ -64,15 +69,23 @@ impl Model {
         } else {
             None
         };
+        let sigma_mult = if calibration.is_some() && rest.starts_with(b"SM1\0") {
+            let sm = SigmaMultModel::from_bytes(rest)?;
+            rest = &[];
+            Some(Arc::new(sm))
+        } else {
+            None
+        };
         if !rest.is_empty() {
             return Err(invalid_data("trailing model data"));
         }
         Ok(Self {
             pattern,
             calibration,
+            sigma_mult,
         })
     }
-    /// モデルファイルから ProbCut 較正部分を無視して評価重みだけを読み込みます。
+    /// モデルファイルから ProbCut 較正部分（および同梱 `sigma_mult`）を無視して評価重みだけを読み込みます。
     /// 旧エンジンの較正を含むモデルに対して、新しいルールで較正をやり直す用途で使います。
     #[cfg(feature = "tuning")]
     pub fn weights_from_file(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -84,10 +97,24 @@ impl Model {
     pub fn has_calibration(&self) -> bool {
         self.calibration.is_some()
     }
+    /// モデルが局面依存 MPC 倍率モデル（`sigma_mult`）を同梱しているかを返します。
+    pub fn has_sigma_mult(&self) -> bool {
+        self.sigma_mult.is_some()
+    }
+    /// 同梱されている局面依存 MPC 倍率モデルへの参照を返します。
+    pub fn sigma_mult(&self) -> Option<&Arc<SigmaMultModel>> {
+        self.sigma_mult.as_ref()
+    }
     /// モデルを DPR2 形式で書き出します。
     /// 補助ニューラルネットを持つ場合はバージョン 3 または 4（`PatternModel::version` に準拠）として、
     /// 方向共有 PEN を持つ場合は版5、ネットワークを持たない場合は較正の有無に応じてバージョン 2 または 1 として書き出します。
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
+        if self.sigma_mult.is_some() && self.calibration.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sigma_mult requires ProbCut calibration",
+            ));
+        }
         let version = match self.pattern.version() {
             1 if self.calibration.is_some() => 2,
             v => v,
@@ -114,6 +141,9 @@ impl Model {
                 }
             }
         }
+        if let Some(sm) = &self.sigma_mult {
+            sm.write_to(&mut out)?;
+        }
         Ok(())
     }
     /// 較正データを持たない評価パターンモデルだけから [`Model`] を構築します。
@@ -122,6 +152,7 @@ impl Model {
         Self {
             pattern,
             calibration: None,
+            sigma_mult: None,
         }
     }
     /// 内部の [`PatternModel`] への参照を返します。
@@ -130,6 +161,7 @@ impl Model {
         &self.pattern
     }
     /// 指定した ProbCut 較正データを検証のうえモデルへ組み込みます（[`Engine`](crate::Engine) と同じ検証を行います）。
+    /// 較正を差し替えると既存の `sigma_mult` との対応が崩れるため、既存の同梱 `sigma_mult` はリセットします。
     #[cfg(feature = "tuning")]
     pub fn with_calibration(
         mut self,
@@ -138,7 +170,38 @@ impl Model {
     ) -> Result<Self, crate::EngineError> {
         validate_calibration(&rules, &sigmas)?;
         self.calibration = Some(Calibration { rules, sigmas });
+        self.sigma_mult = None;
         Ok(self)
+    }
+    /// 較正済みモデルへ局面依存 MPC 倍率モデル（`sigma_mult`）を検証のうえ同梱します。
+    #[cfg(feature = "tuning")]
+    pub fn with_sigma_mult(
+        mut self,
+        sigma_mult: SigmaMultModel,
+    ) -> Result<Self, crate::EngineError> {
+        if self.calibration.is_none() {
+            return Err(crate::EngineError::InvalidCalibration(
+                "sigma_mult requires ProbCut calibration",
+            ));
+        }
+        if !sigma_mult.is_valid() {
+            return Err(crate::EngineError::InvalidCalibration(
+                "sigma_mult scale or sigmas are invalid",
+            ));
+        }
+        if !sigma_mult.has_default_runtime_config() {
+            return Err(crate::EngineError::InvalidCalibration(
+                "embedded sigma_mult requires default runtime config",
+            ));
+        }
+        self.sigma_mult = Some(Arc::new(sigma_mult));
+        Ok(self)
+    }
+    /// 同梱されている `sigma_mult` を取り除いたモデルを返します。
+    #[cfg(feature = "tuning")]
+    pub fn without_sigma_mult(mut self) -> Self {
+        self.sigma_mult = None;
+        self
     }
     /// モデルが持つ ProbCut ルールと偏差倍率を返します（未較正なら `None`）。
     #[cfg(feature = "tuning")]
@@ -257,6 +320,7 @@ mod tests {
         let plain = Model {
             pattern: pattern.clone(),
             calibration: None,
+            sigma_mult: None,
         };
         let mut v1 = Vec::new();
         plain.write_to(&mut v1).unwrap();
@@ -276,6 +340,7 @@ mod tests {
                 rules: rules.clone(),
                 sigmas,
             }),
+            sigma_mult: None,
         };
         let mut v2 = Vec::new();
         calibrated.write_to(&mut v2).unwrap();
