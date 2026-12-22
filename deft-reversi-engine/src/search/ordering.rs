@@ -40,7 +40,13 @@ impl Context {
         if beta - alpha == 1 {
             return self.narrow_endgame_ordering(&parent.state, child, bit, flips, empties, alpha);
         }
-        let depth = (empties >> 3).max(1);
+        let selective = self.runtime.selective();
+        let has_cal = !self.runtime.rules.is_empty();
+        let depth = if empties >= 25 && selective && has_cal {
+            (((empties / 3) & !1) | (empties & 1)).clamp(4, 12)
+        } else {
+            (empties >> 3).max(1)
+        };
         let (low, high) = ((-beta - 8).max(-64), (-alpha + 12).min(64));
         let value_weight = 269 + 94 * i32::from(depth);
         let mobility_weight = 35;
@@ -58,7 +64,11 @@ impl Context {
             (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
         } else {
             let state = parent.state.played(bit, flips);
-            let value = self.ordering_search(child, &state, low, high, depth - 1)?;
+            let value = if depth >= 5 && has_cal {
+                self.ordering_mpc_search(child, state, low, high, depth - 1)?
+            } else {
+                self.ordering_search(child, &state, low, high, depth - 1)?
+            };
             (value, child.get_moves())
         };
         let mobility = -2 * moves.count_ones() as i32 - (moves & CORNERS).count_ones() as i32;
@@ -117,8 +127,20 @@ impl Context {
         } else {
             let state = parent_state.played(bit, flips);
             let (low, high) = ((-alpha - 6).max(-64), (-alpha + 16).min(64));
-            let value = self.ordering_search(child, &state, low, high, 2)?;
+            let value = if empties <= 31 {
+                self.ordering_search(child, &state, low, high, 2)?
+            } else if empties <= 35 || self.runtime.rules.is_empty() {
+                self.ordering_search(child, &state, low, high, 3)?
+            } else {
+                let ord_depth = if empties >= 42 { 6 } else { 4 };
+                self.ordering_mpc_search(child, state, low, high, ord_depth)?
+            };
             (value * 128, child.get_moves())
+        };
+        let tt_bonus = if empties > d1_max && self.runtime.table.get(child).is_some() {
+            256
+        } else {
+            0
         };
         let mover = child.opponent_bits();
         let empty = !(mover | child.player_bits());
@@ -126,7 +148,8 @@ impl Context {
         Ok(-value
             - weighted(moves) * MOBILITY
             - weighted(potential_moves(mover, empty)) * POTENTIAL
-            + corner_stability(mover) * CORNER)
+            + corner_stability(mover) * CORNER
+            + tt_bonus)
     }
 
     /// 1 手先までの丸めなしミニマックス評価値（1/128 石単位）を返します（終盤オーダリング用）。
@@ -210,7 +233,7 @@ impl Context {
             0..=4 => 0,
             5..=14 => 1,
             15..=23 => 2,
-            _ => 3,
+            _ => 5,
         };
         let (raw_value, legal) = if ordering_depth <= 1 {
             if ordering_depth == 1 {
@@ -231,17 +254,45 @@ impl Context {
             }
         } else {
             let state = parent_state.played(bit, flips);
-            let value = self.ordering_search(
-                child,
-                &state,
-                (-alpha - 6).max(-64),
-                (-alpha + 16).min(64),
-                ordering_depth - 1,
-            )?;
+            let (low, high) = ((-alpha - 6).max(-64), (-alpha + 16).min(64));
+            let value = if ordering_depth >= 5 && !self.runtime.rules.is_empty() {
+                self.ordering_mpc_search(child, state, low, high, ordering_depth - 1)?
+            } else {
+                self.ordering_search(child, &state, low, high, ordering_depth - 1)?
+            };
             (value * 128, child.get_moves())
         };
         Ok(-raw_value
             - (2 * legal.count_ones() as i32 + (legal & CORNERS).count_ones() as i32) * 128)
+    }
+
+    /// ムーブオーダリング専用の 83% MPC＋共有 TT 探索です（本探索エントリ非上書き・並列分割なし）。
+    fn ordering_mpc_search(
+        &mut self,
+        board: Board,
+        state: EvalState,
+        alpha: i32,
+        beta: i32,
+        depth: u8,
+    ) -> Result<i32, Aborted> {
+        if self.runtime.rules.is_empty() || depth < 4 {
+            return self.ordering_search(board, &state, alpha, beta, depth);
+        }
+        let prev = self.quality_override;
+        self.quality_override = Selectivity::Percent83.quality();
+        let res = self.node(
+            Position { board, state },
+            alpha,
+            beta,
+            SearchSpec {
+                depth,
+                exact: false,
+                probcut: true,
+                strict_probcut: false,
+            },
+        );
+        self.quality_override = prev;
+        res.map(|line| line.score)
     }
 
     /// オーダリング専用の軽量な Alpha-Beta 探索です（置換表への書き込みや ProbCut 枝刈りを行いません）。

@@ -71,6 +71,7 @@ impl Context {
     ) -> Self {
         Self {
             node_limited: runtime.control.node_limit.is_some(),
+            quality_override: 0,
             runtime,
             stats: SearchStats::default(),
             ancestors,
@@ -86,6 +87,17 @@ impl Context {
             (super::endgame::LOCAL_END_MAX + 2).max(SPLIT_EMPTIES)
         } else {
             self.runtime.split_empties
+        }
+    }
+    /// 現在のノードで適用する ProbCut 選択率品質を返します（`quality_override` はスレッド専有）。
+    #[inline(always)]
+    pub(super) fn active_quality(&self, strict_probcut: bool) -> u8 {
+        if strict_probcut {
+            Selectivity::Percent99.quality()
+        } else if self.quality_override != 0 {
+            self.quality_override
+        } else {
+            self.runtime.quality.load(Ordering::Relaxed)
         }
     }
     /// 全体の停止条件または祖先分割点でのベータカットが発生しているかを返します。
@@ -364,11 +376,7 @@ impl Context {
         }
 
         let quality = if allow_probcut {
-            if strict_probcut {
-                Selectivity::Percent99.quality()
-            } else {
-                self.runtime.quality.load(Ordering::Relaxed)
-            }
+            self.active_quality(strict_probcut)
         } else {
             0
         };
@@ -630,7 +638,11 @@ impl Context {
             }};
         }
 
-        if allow_probcut && selective && (!exact || empties >= self.runtime.endgame_probcut_min) {
+        let probcut_selective = self.quality_override != 0 || selective;
+        if allow_probcut
+            && probcut_selective
+            && (!exact || empties >= self.runtime.endgame_probcut_min)
+        {
             let st = ensure_state!();
             if let Some(score) =
                 self.probcut(board, st, depth, alpha, beta, exact, moves, strict_probcut)?
@@ -799,9 +811,11 @@ impl Context {
                 );
             } else {
                 // All-node（`!cut_node`）では全手を探索する可能性が高いため、
-                // 浅い空きマス域（22 空き以下）、TT 手が fail-low 済み、または静的評価が alpha を下回る場合は
-                // 重い評価関数オーダリングを省きます。
+                // 空き 26 マス以下で浅い空きマス域（22 空き以下）、TT 手が fail-low 済み、
+                // または静的評価が alpha を下回る場合は重い評価関数オーダリングを省きます。
+                // 空き 27 マス以上では 1 手の順序ミスが高コストなため評価オーダリングを維持します。
                 let skip_eval_ordering = !cut_node
+                    && empties <= 26
                     && (empties <= 22 || tt_move_tried || {
                         let st: &EvalState = ensure_state!();
                         self.evaluate(board, st) + 4 < alpha
@@ -835,6 +849,7 @@ impl Context {
         }
 
         let can_split = self.runtime.parallel
+            && self.quality_override == 0
             && if exact {
                 child_spec.probcut && empties >= self.exact_split_empties()
             } else if strict_probcut {
@@ -1372,7 +1387,13 @@ impl Context {
             generation: self.runtime.generation,
             exact_mode: spec.exact,
         };
-        self.runtime.table.store_slot(tt_idx, tt_sig, entry);
+        if self.quality_override != 0 {
+            self.runtime
+                .table
+                .store_ordering_slot(tt_idx, tt_sig, entry);
+        } else {
+            self.runtime.table.store_slot(tt_idx, tt_sig, entry);
+        }
     }
 
     /// 汎用探索ノード（PVS / Alpha-Beta）のエントリポイントです。
@@ -1427,11 +1448,7 @@ impl Context {
             return self.one_ply(position, alpha, beta, allow_probcut);
         }
         let quality = if allow_probcut {
-            if strict_probcut {
-                Selectivity::Percent99.quality()
-            } else {
-                self.runtime.quality.load(Ordering::Relaxed)
-            }
+            self.active_quality(strict_probcut)
         } else {
             0
         };
@@ -1712,6 +1729,7 @@ impl Context {
         let count = candidates.len();
         let depth = child_spec.depth + 1;
         let can_split = self.runtime.parallel
+            && self.quality_override == 0
             && child_spec.probcut
             && if child_spec.exact {
                 position.board.empty_count() >= self.exact_split_empties()
@@ -1787,7 +1805,12 @@ impl Context {
             generation: self.runtime.generation,
             exact_mode: spec.exact,
         };
-        self.runtime.table.store(board, entry);
+        if self.quality_override != 0 {
+            let (idx, sig) = self.runtime.table.slot(board);
+            self.runtime.table.store_ordering_slot(idx, sig, entry);
+        } else {
+            self.runtime.table.store(board, entry);
+        }
         if spec.exact && beta - alpha > 1 {
             self.runtime.pv_table.store(board, entry);
         }
@@ -1846,11 +1869,7 @@ impl Context {
         moves: u64,
         strict_probcut: bool,
     ) -> Result<Option<i32>, Aborted> {
-        let quality = if strict_probcut {
-            Selectivity::Percent99.quality()
-        } else {
-            self.runtime.quality.load(Ordering::Relaxed)
-        };
+        let quality = self.active_quality(strict_probcut);
         if quality == 0 {
             return Ok(None);
         }
@@ -1915,10 +1934,18 @@ impl Context {
             None => self.evaluate_with_moves(board, state, moves),
         };
         let predicted = rule.slope * f64::from(eval) + rule.intercept;
-        let upper_margin = if exact {
-            PROBCUT_EXACT_UPPER_MARGIN
+        let (upper_margin, lower_margin) = if exact {
+            if empties >= 34 {
+                (12.0, 12.0)
+            } else if empties >= 28 {
+                (8.0, 8.0)
+            } else if empties >= 25 {
+                (4.0, 5.0)
+            } else {
+                (PROBCUT_EXACT_UPPER_MARGIN, PROBCUT_LOWER_MARGIN)
+            }
         } else {
-            PROBCUT_MIDGAME_UPPER_MARGIN
+            (PROBCUT_MIDGAME_UPPER_MARGIN, PROBCUT_LOWER_MARGIN)
         };
         if try_high && predicted >= high - upper_margin {
             let bound = high.max(-64.0) as i32;
@@ -1939,7 +1966,7 @@ impl Context {
                 return Ok(Some(if exact { beta + (beta & 1) } else { beta }));
             }
         }
-        if try_low && predicted <= low + PROBCUT_LOWER_MARGIN {
+        if try_low && predicted <= low + lower_margin {
             let bound = low.min(64.0) as i32;
             let score = if rule.shallow_depth == 0 {
                 eval
@@ -1976,7 +2003,7 @@ impl Context {
         if depth == 1 {
             return self.ordering_search(board, state, alpha, alpha + 1, 1);
         }
-        let (probcut, strict_probcut) = if depth < 4 {
+        let (probcut, strict_probcut) = if depth < 4 || self.quality_override != 0 {
             (false, false)
         } else if self.runtime.exact_preparation {
             // 終盤準備パスでは終盤ノード直下の 1 段のみ外側の選択率で再帰 ProbCut を許可する。
@@ -2027,8 +2054,9 @@ impl Context {
                 strict_probcut,
             )?);
         }
-        let can_probcut =
-            allow_probcut && self.runtime.selective() && depth >= self.runtime.midgame_probcut_min;
+        let can_probcut = allow_probcut
+            && (self.quality_override != 0 || self.runtime.selective())
+            && depth >= self.runtime.midgame_probcut_min;
         if can_probcut
             && let Some(score) = self.probcut(
                 board,

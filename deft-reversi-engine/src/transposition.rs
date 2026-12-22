@@ -349,6 +349,54 @@ impl Table {
         let (index, sig) = self.slot(board);
         self.store_slot(index, sig, value);
     }
+
+    /// ムーブオーダリング用の低優先度エントリを格納します。
+    /// 同一世代の本探索エントリ（完全読み・全幅・上位選択率）を上書き・追い出ししない範囲でのみ格納します。
+    #[inline(always)]
+    pub(crate) fn store_ordering_slot(&self, index: usize, sig: u64, value: Entry) {
+        debug_assert!(index <= self.mask);
+        // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
+        let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
+        let snapshots = [
+            slots[0].read(),
+            slots[1].read(),
+            slots[2].read(),
+            slots[3].read(),
+        ];
+        let replaceable = |e: Entry| {
+            e.generation != value.generation || (!e.exact_mode && e.quality == value.quality)
+        };
+        if let Some(i) = snapshots
+            .iter()
+            .position(|s| s.is_some_and(|(s_sig, _)| s_sig == sig))
+        {
+            let old = snapshots[i].unwrap().1;
+            if replaceable(old) {
+                self.store_slot(index, sig, value);
+            }
+            return;
+        }
+        if let Some(empty) = snapshots.iter().position(Option::is_none) {
+            slots[empty].write(sig, value);
+            return;
+        }
+        let mut best_victim: Option<(usize, (bool, u8))> = None;
+        for (i, snap) in snapshots.iter().enumerate() {
+            let e = snap.unwrap().1;
+            if !replaceable(e) {
+                continue;
+            }
+            let r = (e.generation == value.generation, e.depth);
+            if best_victim.is_none_or(|(_, br)| r < br) {
+                best_victim = Some((i, r));
+            }
+        }
+        if let Some((victim, (same_gen, old_depth))) = best_victim
+            && (!same_gen || old_depth <= value.depth)
+        {
+            slots[victim].write(sig, value);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -498,6 +546,56 @@ mod tests {
         assert_eq!((merged3.lower, merged3.upper), (6, 6));
         assert_eq!(merged3.best, 64);
         assert_eq!(merged3.second, 19);
+    }
+
+    #[test]
+    fn ordering_store_preserves_main_search_entries() {
+        let table = Table {
+            clusters: ClusterBuffer::new_zeroed(1).unwrap(),
+            mask: 0,
+        };
+        let b0 = Board::from_bits(1u64 << 0, 1u64 << 8).unwrap();
+        let b1 = Board::from_bits(1u64 << 1, 1u64 << 9).unwrap();
+        let b2 = Board::from_bits(1u64 << 2, 1u64 << 10).unwrap();
+        let b3 = Board::from_bits(1u64 << 3, 1u64 << 11).unwrap();
+        let b4 = Board::from_bits(1u64 << 4, 1u64 << 12).unwrap();
+        let main_entry = Entry {
+            lower: 4,
+            upper: 4,
+            depth: 4,
+            quality: 0,
+            best: 19,
+            second: 64,
+            generation: 1,
+            exact_mode: false,
+        };
+        table.store(b0, main_entry);
+        // A deeper quality-1 ordering entry for the same board must not replace the depth-4 full-width entry.
+        let ord_entry = Entry {
+            lower: 10,
+            upper: 10,
+            depth: 6,
+            quality: 1,
+            best: 26,
+            second: 64,
+            generation: 1,
+            exact_mode: false,
+        };
+        let (idx0, sig0) = table.slot(b0);
+        table.store_ordering_slot(idx0, sig0, ord_entry);
+        let kept = table.get(b0).unwrap();
+        assert_eq!((kept.depth, kept.quality, kept.lower), (4, 0, 4));
+
+        // Fill the remaining 3 slots of the cluster with main-search entries; a 5th board's ordering entry must not evict them.
+        for b in [b1, b2, b3] {
+            table.store(b, main_entry);
+        }
+        let (idx4, sig4) = table.slot(b4);
+        table.store_ordering_slot(idx4, sig4, ord_entry);
+        assert!(table.get(b4).is_none());
+        for b in [b0, b1, b2, b3] {
+            assert_eq!(table.get(b).unwrap().quality, 0);
+        }
     }
 }
 

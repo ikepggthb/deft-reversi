@@ -189,6 +189,8 @@ pub(super) struct Context {
     pub(super) end_cache: EndgameCache,
     /// ノード数上限が設定されているか（`enter` の高速経路用）。
     pub(super) node_limited: bool,
+    /// ムーブオーダリング専用 MPC 探索中の一時的な選択率品質上書き（0 なら `runtime.quality` を使用）。
+    pub(super) quality_override: u8,
     #[cfg(feature = "endgame-pattern-ordering")]
     pub(super) end_ordering: [Option<(Board, EvalState)>; 2],
 }
