@@ -363,6 +363,8 @@ impl EvalCache {
                 Self::SINGLE_THREAD_SLOTS
             } else if threads <= 4 {
                 32_768
+            } else if threads <= 16 {
+                16_384
             } else {
                 Self::MIN_SLOTS
             };

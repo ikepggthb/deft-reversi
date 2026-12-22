@@ -17,7 +17,8 @@ pub(in crate::search) use local_tt::board_hash;
 pub(super) use local_tt::{EndgameCache, new_cache_epoch, new_history_epoch};
 pub(super) use ordered::endgame_ordering;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
-pub(super) use ordered::{endgame_ordering_sq, ordered_fast};
+pub(in crate::search) use ordered::{endgame_ordering_sq, ordered_fast};
+pub(in crate::search) use ordered::E12EvalHints;
 use parity::{Empties, odd_quadrants, odd_regions, sort_last4};
 
 /// 浅い専用カーネル（5〜6 マス）の上限空きマス数です。
@@ -83,6 +84,45 @@ impl Context {
             }
         }
         Ok(best)
+    }
+
+    /// 空き 12 マスの選択的探索で `d=1` ProbCut 評価ヒントを引き継いで完全読みを実行します。
+    #[cfg_attr(feature = "endgame-pattern-ordering", allow(unused_variables))]
+    pub(super) fn tail_score_entered_with_moves_and_hints(
+        &mut self,
+        board: Board,
+        alpha: i32,
+        beta: i32,
+        moves: u64,
+        hints: &ordered::E12EvalHints,
+    ) -> Result<(i32, u64), Aborted> {
+        debug_assert_eq!(beta, alpha + 1);
+        #[cfg(not(feature = "endgame-pattern-ordering"))]
+        if !self.node_limited && hints.complete && hints.len > 0 {
+            let empty = !(board.player_bits() | board.opponent_bits());
+            let count = empty.count_ones() as u8;
+            if count == LOCAL_END_MAX {
+                self.end_cache.prepare(self.runtime.threads);
+                let empties = Empties::from_mask(empty);
+                let mut nodes = 0u64;
+                let score = ordered::ordered_fast_with_hints(
+                    board,
+                    alpha,
+                    moves,
+                    empties,
+                    hints,
+                    &mut self.end_cache,
+                    &mut nodes,
+                );
+                let prev_bucket = self.stats.nodes >> 8;
+                self.stats.nodes += nodes;
+                if (self.stats.nodes >> 8) != prev_bucket && self.aborted() {
+                    return Err(Aborted);
+                }
+                return Ok((score, nodes));
+            }
+        }
+        self.tail_score_entered_with_moves(board, alpha, beta, moves)
     }
 
     /// 既に計算済みの合法手 `moves` を受け取って空き 12 マス以下の Null-Window 終盤探索を実行し、

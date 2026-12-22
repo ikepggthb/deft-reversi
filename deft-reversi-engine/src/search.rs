@@ -712,7 +712,7 @@ impl Engine {
             // `Goal::Plan` の未使用な中盤深さ（例: CLI `--endgame` の既定値 10）で準備探索が切られないよう、
             // 較正済み終盤ステージでは目標空きマス数から直接ウォームアップ深さを決定します。
             if target >= 28 {
-                let mut warmup = target.saturating_sub(12).clamp(5, 24);
+                let mut warmup = target.saturating_sub(12).clamp(5, 30);
                 if (warmup & 1) != (target & 1) {
                     warmup -= 1;
                 }
@@ -739,7 +739,7 @@ impl Engine {
             .into_iter()
             .map(|depth| midgame(depth, warmup))
             .collect();
-        if prepare {
+        if prepare && job.selectivity > Selectivity::Percent85 {
             let mut stage = job.selectivity.min(Selectivity::Percent83);
             while stage < job.selectivity {
                 iterations.push(endgame(stage));
@@ -778,7 +778,7 @@ struct Job {
 }
 
 fn new_tables(tt_mib: usize) -> Result<(Arc<Table>, Arc<Table>), EngineError> {
-    let table = Table::new(tt_mib).map_err(EngineError::Memory)?;
+    let table = Table::new_phased(tt_mib).map_err(EngineError::Memory)?;
     let pv_table = Table::new((tt_mib / 16).max(1)).map_err(EngineError::Memory)?;
     Ok((Arc::new(table), Arc::new(pv_table)))
 }
@@ -1337,5 +1337,21 @@ mod warm_start_tests {
             .map(|s| s.depth)
             .collect();
         assert_eq!(mid_shallow, vec![2]);
+
+        let e48 = crate::test_util::random_board(11, 48);
+        assert_eq!(e48.empty_count(), 48);
+        let plan85 = SearchPlan::midgame(10, Selectivity::Full).endgame(Selectivity::Percent85, 48);
+        let job85 = engine
+            .resolve(e48, &SearchRequest::new(Goal::Plan(plan85)))
+            .unwrap();
+        let steps85 = engine.plan(&job85);
+        let mid85: Vec<u8> = steps85.iter().filter(|s| !s.exact).map(|s| s.depth).collect();
+        assert_eq!(mid85.last().copied(), Some(30));
+        let end85: Vec<Selectivity> = steps85
+            .iter()
+            .filter(|s| s.exact)
+            .map(|s| s.selectivity)
+            .collect();
+        assert_eq!(end85, vec![Selectivity::Percent85]);
     }
 }

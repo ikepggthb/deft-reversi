@@ -50,6 +50,11 @@ impl Context {
         let (low, high) = ((-beta - 8).max(-64), (-alpha + 12).min(64));
         let value_weight = 269 + 94 * i32::from(depth);
         let mobility_weight = 35;
+        let presence = if depth > 2 && self.runtime.table.get(child).is_some() {
+            1 << 15
+        } else {
+            0
+        };
         let (value, moves) = if depth <= 1 {
             if depth == 1 {
                 // depth == 0 の `ordering_search` と同様のノード訪問カウントとノード上限チェックを保ちます。
@@ -72,11 +77,6 @@ impl Context {
             (value, child.get_moves())
         };
         let mobility = -2 * moves.count_ones() as i32 - (moves & CORNERS).count_ones() as i32;
-        let presence = if depth > 2 && self.runtime.table.get(child).is_some() {
-            1 << 15
-        } else {
-            0
-        };
         Ok(-value * value_weight + mobility * mobility_weight + presence)
     }
 
@@ -103,6 +103,11 @@ impl Context {
         // 1 手先／2 手先オーダリングを前倒しする投資対効果が非常に高く、完全読み（FFO 等）では
         // 高速なビットボード探索の NPS を保つため従来のしきい値（22/28）を維持します。
         let (d1_min, d1_max) = if selective { (16, 26) } else { (22, 28) };
+        let tt_bonus = if empties > d1_max && self.runtime.table.get(child).is_some() {
+            256
+        } else {
+            0
+        };
         let (value, moves) = if empties < d1_min {
             let use_pen = selective || empties >= 15;
             self.stats.evaluations += 1;
@@ -136,11 +141,6 @@ impl Context {
                 self.ordering_mpc_search(child, state, low, high, ord_depth)?
             };
             (value * 128, child.get_moves())
-        };
-        let tt_bonus = if empties > d1_max && self.runtime.table.get(child).is_some() {
-            256
-        } else {
-            0
         };
         let mover = child.opponent_bits();
         let empty = !(mover | child.player_bits());
@@ -293,6 +293,76 @@ impl Context {
         );
         self.quality_override = prev;
         res.map(|line| line.score)
+    }
+
+    /// `depth == 1` の ProbCut 検証を実行しつつ、評価した各合法手の 1/128 石スコアを `hints` へ記録します。
+    pub(super) fn ordering_search_d1_hints(
+        &mut self,
+        board: Board,
+        state: &EvalState,
+        moves: u64,
+        mut alpha: i32,
+        beta: i32,
+        hints: &mut super::endgame::E12EvalHints,
+    ) -> Result<i32, Aborted> {
+        self.enter()?;
+        let mut best = -65;
+        let opponent = board.opponent_bits();
+        let flip_ctx = crate::board::flip::BoardFlipCtx::new(board.player_bits(), opponent);
+        let record = !hints.complete;
+        if record {
+            hints.len = 0;
+        }
+        for &mask in &SHALLOW_MOVE_ORDER_MASKS {
+            let mut group = moves & mask;
+            while group != 0 {
+                let sq = group.trailing_zeros() as usize;
+                let bit = 1u64 << sq;
+                group &= group - 1;
+                let flips = flip_ctx.flip1(sq);
+                if flips == opponent {
+                    return Ok(64);
+                }
+                let child = board.after_known_move(bit, flips);
+                self.enter()?;
+                self.stats.evaluations += 1;
+                let (slot, cached) = self.end_cache.eval.probe(child, true);
+                let (raw, child_moves) = if let Some(raw) = cached {
+                    (raw, child.get_moves())
+                } else {
+                    let indices = state.played_current(bit, flips);
+                    let (raw, child_moves) = self
+                        .runtime
+                        .model
+                        .evaluate_raw_indices_and_moves(&child, &indices, true);
+                    self.end_cache.eval.store(slot, child, raw, true);
+                    (raw, child_moves)
+                };
+                let (child_val, raw_player) = if child_moves == 0 && child.get_opponent_moves() == 0
+                {
+                    let f = child.final_score();
+                    (f, (-f * 128).clamp(i16::MIN as i32, i16::MAX as i32) as i16)
+                } else {
+                    (
+                        ((raw + raw.signum() * 64) / 128).clamp(-64, 64),
+                        (-raw).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    )
+                };
+                if record {
+                    hints.push(sq as u8, raw_player);
+                }
+                let score = -child_val;
+                best = best.max(score);
+                if score >= beta {
+                    return Ok(best);
+                }
+                alpha = alpha.max(score);
+            }
+        }
+        if record {
+            hints.complete = true;
+        }
+        Ok(best)
     }
 
     /// オーダリング専用の軽量な Alpha-Beta 探索です（置換表への書き込みや ProbCut 枝刈りを行いません）。

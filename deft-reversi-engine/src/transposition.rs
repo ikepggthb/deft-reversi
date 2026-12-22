@@ -197,7 +197,10 @@ impl Drop for ClusterBuffer {
 /// 2 のべき乗個のクラスタからなる共有置換表です。
 pub(crate) struct Table {
     clusters: ClusterBuffer,
-    mask: usize,
+    /// `empties (0..=64)` ごとの `(band_base_cluster, band_mask)` ルックアップ表です（分岐なし O(1)）。
+    bands: [(usize, usize); 65],
+    #[cfg(debug_assertions)]
+    len: usize,
 }
 impl Table {
     /// 既存のバッファを再利用して全スロットをゼロクリアします。
@@ -207,15 +210,51 @@ impl Table {
 
     /// 指定サイズ（MiB）以下の最大の 2 のべき乗クラスタ数で置換表を確保します。
     pub(crate) fn new(mib: usize) -> Result<Self, &'static str> {
+        Self::new_with_layout(mib, false)
+    }
+
+    /// フェーズ（空きマス帯）分離を適用した主置換表を確保します。
+    pub(crate) fn new_phased(mib: usize) -> Result<Self, &'static str> {
+        Self::new_with_layout(mib, true)
+    }
+
+    fn new_with_layout(mib: usize, phased: bool) -> Result<Self, &'static str> {
         let bytes = mib.checked_mul(1024 * 1024).ok_or("TT size overflow")?;
         if bytes < 64 {
             return Err("TT must be at least 1 MiB");
         }
         let count = 1usize << (usize::BITS - 1 - (bytes / 64).leading_zeros());
         let clusters = ClusterBuffer::new_zeroed(count)?;
+        let mut bands = [(0usize, count - 1); 65];
+        if phased && count >= 8 {
+            // 終盤特化の 5 層フェーズ分離（総容量固定・すべて 2 のべき乗で端数ゼロ）：
+            // 根に近い層ほど上書きされたときの再探索被害が大きいため、浅い高頻度帯から段階的に物理隔離します。
+            //   e <= 15  : 1/4（高頻度・大量ストア帯を隔離）
+            //   e 16..19 : 1/4
+            //   e 20..23 : 1/4
+            //   e 24..29 : 1/8（上位保護帯）
+            //   e >= 30  : 1/8（根近傍・永久保護帯）
+            let s8 = count / 8;
+            let s4 = count / 4;
+            for (e, slot) in bands.iter_mut().enumerate() {
+                *slot = if e <= 15 {
+                    (0, s4 - 1)
+                } else if e <= 19 {
+                    (s4, s4 - 1)
+                } else if e <= 23 {
+                    (s4 * 2, s4 - 1)
+                } else if e <= 29 {
+                    (s4 * 3, s8 - 1)
+                } else {
+                    (s4 * 3 + s8, s8 - 1)
+                };
+            }
+        }
         Ok(Self {
             clusters,
-            mask: count - 1,
+            bands,
+            #[cfg(debug_assertions)]
+            len: count,
         })
     }
 
@@ -223,13 +262,17 @@ impl Table {
     #[inline(always)]
     pub(crate) fn slot(&self, board: Board) -> (usize, u64) {
         let (idx_hash, sig) = board_hash_pair(board);
-        ((idx_hash as usize) & self.mask, sig)
+        let empties = usize::from(board.empty_count());
+        // SAFETY: `board.empty_count()` は常に `0..=64` です。
+        let (base, mask) = unsafe { *self.bands.get_unchecked(empties) };
+        (base + ((idx_hash as usize) & mask), sig)
     }
 
     /// 指定クラスタを L1/L2 キャッシュへプリフェッチします。
     #[inline(always)]
     pub(crate) fn prefetch_index(&self, index: usize) {
-        debug_assert!(index <= self.mask);
+        #[cfg(debug_assertions)]
+        debug_assert!(index < self.len);
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `index <= self.mask` より範囲内ポインタへの読み取りヒント命令です。
         unsafe {
@@ -243,7 +286,8 @@ impl Table {
     /// 算出済み `(index, sig)` から盤面に一致するエントリを検索して返します。
     #[inline(always)]
     pub(crate) fn get_slot(&self, index: usize, sig: u64) -> Option<Entry> {
-        debug_assert!(index <= self.mask);
+        #[cfg(debug_assertions)]
+        debug_assert!(index < self.len);
         // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
         let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
         slots[0]
@@ -263,7 +307,8 @@ impl Table {
     /// 算出済み `(index, sig)` へエントリを格納します（4-way 置換＋XOR ロックレス書き込み）。
     #[inline(always)]
     pub(crate) fn store_slot(&self, index: usize, sig: u64, mut value: Entry) {
-        debug_assert!(index <= self.mask);
+        #[cfg(debug_assertions)]
+        debug_assert!(index < self.len);
         // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
         let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
         let snapshots = [
@@ -354,7 +399,8 @@ impl Table {
     /// 同一世代の本探索エントリ（完全読み・全幅・上位選択率）を上書き・追い出ししない範囲でのみ格納します。
     #[inline(always)]
     pub(crate) fn store_ordering_slot(&self, index: usize, sig: u64, value: Entry) {
-        debug_assert!(index <= self.mask);
+        #[cfg(debug_assertions)]
+        debug_assert!(index < self.len);
         // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
         let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
         let snapshots = [
@@ -429,6 +475,50 @@ mod tests {
         let value = table.get(board).unwrap();
         assert_eq!((value.lower, value.upper), (-10, 10));
         assert!(table.get(board.board_after_pass()).is_none());
+    }
+
+    #[test]
+    fn phased_table_isolates_shallow_and_deep_bands() {
+        let table = Table::new_phased(1).unwrap();
+        let len = table.clusters.len;
+        let q = len / 4;
+        let e8 = len / 8;
+        let expected_range = |empties: u8| -> std::ops::Range<usize> {
+            if empties <= 15 {
+                0..q
+            } else if empties <= 19 {
+                q..(q * 2)
+            } else if empties <= 23 {
+                (q * 2)..(q * 3)
+            } else if empties <= 29 {
+                (q * 3)..(q * 3 + e8)
+            } else {
+                (q * 3 + e8)..len
+            }
+        };
+        for seed in 1..=16u64 {
+            for empties in [14u8, 17, 21, 26, 36] {
+                let board = crate::test_util::random_board(seed, empties);
+                let (idx, _) = table.slot(board);
+                let range = expected_range(empties);
+                assert!(
+                    range.contains(&idx),
+                    "e={empties} mapped to {idx}, expected {range:?}"
+                );
+                let entry = Entry {
+                    lower: -4,
+                    upper: 4,
+                    depth: empties,
+                    quality: 2,
+                    best: 10,
+                    second: 64,
+                    generation: 1,
+                    exact_mode: true,
+                };
+                table.store(board, entry);
+                assert_eq!(table.get(board).unwrap().depth, empties);
+            }
+        }
     }
 
     #[test]
@@ -552,7 +642,9 @@ mod tests {
     fn ordering_store_preserves_main_search_entries() {
         let table = Table {
             clusters: ClusterBuffer::new_zeroed(1).unwrap(),
-            mask: 0,
+            bands: [(0, 0); 65],
+            #[cfg(debug_assertions)]
+            len: 1,
         };
         let b0 = Board::from_bits(1u64 << 0, 1u64 << 8).unwrap();
         let b1 = Board::from_bits(1u64 << 1, 1u64 << 9).unwrap();
@@ -607,7 +699,9 @@ mod concurrent_tests {
     fn concurrent_snapshots_match_their_board() {
         let table = Arc::new(Table {
             clusters: ClusterBuffer::new_zeroed(1).unwrap(),
-            mask: 0,
+            bands: [(0, 0); 65],
+            #[cfg(debug_assertions)]
+            len: 1,
         });
         let mut threads = Vec::new();
         for id in 0..4 {

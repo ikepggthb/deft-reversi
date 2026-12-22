@@ -18,6 +18,150 @@ use crate::board::CORNERS;
 use crate::board::flip::{BoardFlipCtx, flip_square};
 use std::mem::MaybeUninit;
 
+/// 空き 12 マスの `d=1` ProbCut 評価で得られた各候補手の 1/128 石単位スコア（手番側視点）です。
+#[derive(Clone, Copy)]
+pub(in crate::search) struct E12EvalHints {
+    pub entries: [(u8, i16); LOCAL_END_MAX as usize],
+    pub len: u8,
+    pub complete: bool,
+}
+
+impl E12EvalHints {
+    #[inline(always)]
+    pub(in crate::search) const fn new() -> Self {
+        Self {
+            entries: [(64, 0); LOCAL_END_MAX as usize],
+            len: 0,
+            complete: false,
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::search) fn push(&mut self, sq: u8, raw_score: i16) {
+        let idx = usize::from(self.len);
+        if idx < self.entries.len() {
+            self.entries[idx] = (sq, raw_score);
+            self.len += 1;
+        }
+    }
+
+    #[cfg(not(feature = "endgame-pattern-ordering"))]
+    #[inline(always)]
+    fn score_of(&self, sq: u8) -> Option<i32> {
+        let len = usize::from(self.len);
+        for &(s, v) in &self.entries[..len] {
+            if s == sq {
+                return Some(i32::from(v));
+            }
+        }
+        None
+    }
+}
+
+/// 空き 12 マスの選択的探索入口専用：`d=1` ProbCut で評価済みのスコアをオーダリングに再利用します。
+/// 子ノード（空き 11 マス以下）は既存の `ordered_fast` をそのまま呼ぶため、完全読みカーネルへの影響はゼロです。
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+pub(in crate::search) fn ordered_fast_with_hints(
+    board: Board,
+    alpha: i32,
+    moves: u64,
+    empties: Empties,
+    hints: &E12EvalHints,
+    cache: &mut EndgameCache,
+    nodes: &mut u64,
+) -> i32 {
+    let n_empties = empties.count();
+    debug_assert_eq!(n_empties, LOCAL_END_MAX);
+    let beta = alpha + 1;
+
+    let slot = cache.deep.slot(board_hash(board), n_empties);
+    if let Some(score) = cache.deep.probe(slot, board, alpha) {
+        return score;
+    }
+
+    if let Some(score) =
+        crate::board::stability::null_window_upper_with_empties(board, n_empties, alpha)
+    {
+        return score;
+    }
+
+    if moves.is_power_of_two() {
+        return ordered_fast(board, alpha, moves, empties, cache, nodes);
+    }
+
+    let mut list = SmallMoveList::new();
+    if !list.generate(board, moves) {
+        return 64;
+    }
+
+    let mut skipped_upper = -65;
+    let mut write = 0usize;
+    let len = list.len;
+    for i in 0..len {
+        let mv = unsafe { list.items.get_unchecked(i).assume_init() };
+        let child_slot = cache.deep.slot_hi(board_hash(mv.child));
+        if let Some(child_score) = cache.deep.probe(child_slot, mv.child, -beta) {
+            let score = -child_score;
+            if score >= beta {
+                cache.deep.store(slot, board, n_empties, alpha, score);
+                return score;
+            }
+            skipped_upper = skipped_upper.max(score);
+            continue;
+        }
+        if write != i {
+            unsafe {
+                list.items.get_unchecked_mut(write).write(mv);
+            }
+        }
+        write += 1;
+    }
+    list.len = write;
+    if write == 0 {
+        cache
+            .deep
+            .store(slot, board, n_empties, alpha, skipped_upper);
+        return skipped_upper;
+    }
+    if list.len == 1 {
+        let mut action = unsafe { list.items.get_unchecked(0).assume_init() };
+        action.next_moves = action.child.get_moves();
+        let score = search_ordered_child(action, n_empties, beta, empties, cache, nodes);
+        let final_score = score.max(skipped_upper);
+        cache.deep.store(slot, board, n_empties, alpha, final_score);
+        return final_score;
+    }
+
+    for mv in list.as_mut_slice() {
+        let next_moves = mv.child.get_moves();
+        mv.next_moves = next_moves;
+        let mut ord = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
+        if let Some(raw) = hints.score_of(mv.square) {
+            // raw は 1/128 石単位。* 32 により 1 石 = 4096（モビリティ 0.25 手相当）で合成。
+            ord += raw * 32;
+        }
+        mv.ordering = ord;
+    }
+
+    let mut best = skipped_upper;
+    for from in 0..list.len {
+        let action = if from + 1 < list.len {
+            list.take_best(from)
+        } else {
+            unsafe { list.items.get_unchecked(from).assume_init() }
+        };
+        let score = search_ordered_child(action, n_empties, beta, empties, cache, nodes);
+        if score >= beta {
+            best = score;
+            break;
+        }
+        best = best.max(score);
+    }
+
+    cache.deep.store(slot, board, n_empties, alpha, best);
+    best
+}
+
 /// ノード上限・分割カットなしの空き 7〜12 マス高速 Null-Window 探索です。
 /// `Result`・`Context` 参照・統計カウンタ更新を省き、直接 `i32` を返します。
 #[cfg(not(feature = "endgame-pattern-ordering"))]

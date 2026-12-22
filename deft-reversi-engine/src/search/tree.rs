@@ -444,9 +444,8 @@ impl Context {
                         entry.quality == 0
                     } else {
                         entry.quality == quality
-                            || (exact
-                                && (entry.quality == 0
-                                    || (quality != 0 && entry.quality > quality)))
+                            || entry.quality == 0
+                            || (quality != 0 && entry.quality > quality)
                     };
                     if usable {
                         if lower >= beta {
@@ -800,8 +799,10 @@ impl Context {
                         cand.ordering = ord;
                     }
                 }
-            } else if empties <= super::endgame::LOCAL_END_MAX + 1 && (!cut_node || !selective) {
-                // 空き 13 マスの狭域完全読み／All-node は高速なモビリティ＋隅確定石オーダリングのみ用います。
+            } else if empties <= super::endgame::LOCAL_END_MAX + 1
+                && (!selective || (self.runtime.exact_preparation && !cut_node))
+            {
+                // 空き 13 マスの狭域完全読み（および完全読み準備の All-node）は高速なモビリティ＋隅確定石オーダリングのみ用います。
                 score_fast_ordering(
                     board,
                     rem,
@@ -811,10 +812,12 @@ impl Context {
                 );
             } else {
                 // All-node（`!cut_node`）では全手を探索する可能性が高いため、
-                // 空き 26 マス以下で浅い空きマス域（22 空き以下）、TT 手が fail-low 済み、
-                // または静的評価が alpha を下回る場合は重い評価関数オーダリングを省きます。
-                // 空き 27 マス以上では 1 手の順序ミスが高コストなため評価オーダリングを維持します。
-                let skip_eval_ordering = !cut_node
+                // 完全読み（および完全読み準備ステージ）では 26 空き以下で浅い空きマス域（22 空き以下）・
+                // TT 手 fail-low 済み・低評価時に評価関数オーダリングを省きます。
+                // 単独の選択終盤（`selective && !exact_preparation`）では 1 手の順序ミスで
+                // 重い 12 空き末尾探索へ落ちる損失が大きいため、13〜26 空き全域で評価オーダリングを維持します。
+                let skip_eval_ordering = !(selective && !self.runtime.exact_preparation)
+                    && !cut_node
                     && empties <= 26
                     && (empties <= 22 || tt_move_tried || {
                         let st: &EvalState = ensure_state!();
@@ -1020,6 +1023,7 @@ impl Context {
                 known_lower = lower;
             }
         }
+        let mut hints = super::endgame::E12EvalHints::new();
         if spec.probcut {
             let owned;
             let st = match state {
@@ -1029,14 +1033,22 @@ impl Context {
                     &owned
                 }
             };
-            if let Some(score) =
-                self.probcut(board, st, spec.depth, alpha, beta, true, moves, false)?
-            {
+            if let Some(score) = self.probcut_with_hints(
+                board,
+                st,
+                spec.depth,
+                alpha,
+                beta,
+                true,
+                moves,
+                false,
+                Some(&mut hints),
+            )? {
                 return Ok(score);
             }
         }
         let (score, subtree_nodes) =
-            self.tail_score_entered_with_moves(board, alpha, beta, moves)?;
+            self.tail_score_entered_with_moves_and_hints(board, alpha, beta, moves, &hints)?;
         let final_score = score.max(known_lower);
         // 小規模サブツリーはローカル Deep キャッシュに任せて共有 TT のキャッシュライン競合・追い出しを防ぎます。
         if subtree_nodes >= 256 {
@@ -1475,6 +1487,14 @@ impl Context {
                 known_lower = lower;
             }
         }
+        if self.quality_override != 0
+            && allow_probcut
+            && (!exact || board.empty_count() >= self.runtime.endgame_probcut_min)
+            && let Some(score) =
+                self.probcut(board, &state, depth, alpha, beta, exact, moves, strict_probcut)?
+        {
+            return Ok(Line::leaf(score));
+        }
         let mut candidates = [Candidate {
             square: Square::lowest(1),
             flips: 0,
@@ -1635,7 +1655,9 @@ impl Context {
                 && let Some(entry) = self.runtime.table.get(board.after_known_move(bit, flips))
                 && entry.exact_mode == exact
                 && entry.depth == depth - 1
-                && (entry.quality == quality || (exact && entry.quality == 0))
+                && (entry.quality == quality
+                    || entry.quality == 0
+                    || (quality != 0 && entry.quality > quality))
             {
                 let lower = -i32::from(entry.upper);
                 let upper = -i32::from(entry.lower);
@@ -1835,6 +1857,20 @@ impl Context {
         };
         let score = -self.nws_node(child_board, child_state.as_ref(), -alpha - 1, spec, true)?;
         if score > alpha && score < beta {
+            if spec.exact
+                && self.runtime.selective()
+                && beta - alpha == 2
+                && (alpha & 1) != 0
+            {
+                let score2 =
+                    -self.nws_node(child_board, child_state.as_ref(), -beta, spec, true)?;
+                if score2 >= beta {
+                    let mut line = Line::leaf(score2);
+                    line.actions[0] = Some(candidate.action());
+                    line.len = 1;
+                    return Ok(line);
+                }
+            }
             let next_state = match child_state {
                 Some(s) => s,
                 None => position.state.played(bit, candidate.flips),
@@ -1869,11 +1905,37 @@ impl Context {
         moves: u64,
         strict_probcut: bool,
     ) -> Result<Option<i32>, Aborted> {
+        self.probcut_with_hints(
+            board,
+            state,
+            depth,
+            alpha,
+            beta,
+            exact,
+            moves,
+            strict_probcut,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probcut_with_hints(
+        &mut self,
+        board: Board,
+        state: &EvalState,
+        depth: u8,
+        alpha: i32,
+        beta: i32,
+        exact: bool,
+        moves: u64,
+        strict_probcut: bool,
+        mut hints: Option<&mut super::endgame::E12EvalHints>,
+    ) -> Result<Option<i32>, Aborted> {
         let quality = self.active_quality(strict_probcut);
         if quality == 0 {
             return Ok(None);
         }
-        if beta - alpha > 1 {
+        if beta - alpha > 1 && self.quality_override == 0 {
             return Ok(None);
         }
         let empties = board.empty_count();
@@ -1933,7 +1995,9 @@ impl Context {
             Some(v) => v,
             None => self.evaluate_with_moves(board, state, moves),
         };
-        let predicted = rule.slope * f64::from(eval) + rule.intercept;
+        // `high / low` は浅い探索（`shallow_depth`）側の尺度のため、0-ply 静的評価 `eval` も
+        // 回帰式の逆変換 `(eval - intercept) / slope` で浅い探索尺度へ揃えて比較します。
+        let expected_shallow = (f64::from(eval) - rule.intercept) / rule.slope;
         let (upper_margin, lower_margin) = if exact {
             if empties >= 34 {
                 (12.0, 12.0)
@@ -1941,16 +2005,22 @@ impl Context {
                 (8.0, 8.0)
             } else if empties >= 25 {
                 (4.0, 5.0)
+            } else if !self.runtime.exact_preparation {
+                (4.0, PROBCUT_LOWER_MARGIN)
             } else {
                 (PROBCUT_EXACT_UPPER_MARGIN, PROBCUT_LOWER_MARGIN)
             }
         } else {
             (PROBCUT_MIDGAME_UPPER_MARGIN, PROBCUT_LOWER_MARGIN)
         };
-        if try_high && predicted >= high - upper_margin {
+        if try_high && expected_shallow >= high - upper_margin {
             let bound = high.max(-64.0) as i32;
             let score = if rule.shallow_depth == 0 {
                 eval
+            } else if rule.shallow_depth == 1
+                && let Some(h) = hints.as_mut()
+            {
+                self.ordering_search_d1_hints(board, state, moves, bound - 1, bound, h)?
             } else {
                 self.probcut_shallow(
                     board,
@@ -1966,10 +2036,14 @@ impl Context {
                 return Ok(Some(if exact { beta + (beta & 1) } else { beta }));
             }
         }
-        if try_low && predicted <= low + lower_margin {
+        if try_low && expected_shallow <= low + lower_margin {
             let bound = low.min(64.0) as i32;
             let score = if rule.shallow_depth == 0 {
                 eval
+            } else if rule.shallow_depth == 1
+                && let Some(h) = hints.as_mut()
+            {
+                self.ordering_search_d1_hints(board, state, moves, bound, bound + 1, h)?
             } else {
                 self.probcut_shallow(
                     board,
@@ -2241,7 +2315,8 @@ fn fits(entry: Entry, spec: SearchSpec, quality: u8) -> bool {
     entry.depth == spec.depth
         && entry.exact_mode == spec.exact
         && (entry.quality == quality
-            || (spec.exact && (entry.quality == 0 || (quality != 0 && entry.quality > quality))))
+            || entry.quality == 0
+            || (quality != 0 && entry.quality > quality))
 }
 
 /// 子 TT パス（ETC）が読み取り・更新する境界値です。

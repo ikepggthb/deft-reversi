@@ -169,7 +169,11 @@ impl RootSearch {
             let center = prediction & !1;
             let mut alpha = (center - 1).max(-64);
             let mut beta = (center + 1).min(64);
-            let mut delta = 2;
+            let mut delta = if !exact_stable && spec.depth >= 36 {
+                4
+            } else {
+                2
+            };
             let mut lower_bound = -64;
             let mut upper_bound = 64;
             for _ in 0..8 {
@@ -379,7 +383,13 @@ impl RootSearch {
                     alpha = line.score;
                     best = line;
                     best_index = index;
+                } else if line.score > best.score {
+                    best = line;
+                    best_index = index;
                 }
+            } else if line.score > best.score {
+                best = line;
+                best_index = index;
             }
         }
         self.candidates.swap(0, best_index);
