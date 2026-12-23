@@ -68,9 +68,12 @@ pub use {
         FEATURE_COUNT, Features, MOBILITY_WEIGHT_COUNT, NN_FEATURE_COUNT, NN_PATTERN_COUNT,
         NN_WEIGHT_COUNT, PATTERN_COUNT, PATTERN_WEIGHT_COUNT, PEN_DIM, PEN_GLOBALS, PEN_HIDDEN,
         PEN_INPUTS, PHASE_COUNT, PatternModel, PatternPhase, PenPhase, global_inputs,
+        globals11::EndgameOrderingHead,
         mirror_weights, nn_table_sizes,
         oriented::{OrientedArchitecture, OrientedNetwork},
         pattern_table_sizes,
+        plan_a::{PA_BUCKETS, PA_EMB_DIM, PA_HEAD_LEN, PA_STATES, PlanANetwork},
+        plan_b::{PB_BUCKETS, PB_EMB_DIM, PB_HEAD_LEN, PB_STATES, PlanBNetwork},
     },
     search::{ProbCutRule, ProbCutSigmas},
 };

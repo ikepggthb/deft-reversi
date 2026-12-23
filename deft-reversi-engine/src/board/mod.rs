@@ -14,4 +14,4 @@ pub(crate) mod last;
 
 pub(crate) mod stability;
 
-mod edge_stability;
+pub(crate) mod edge_stability;

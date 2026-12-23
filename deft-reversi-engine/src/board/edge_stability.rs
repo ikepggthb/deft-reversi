@@ -165,7 +165,7 @@ fn lookup_edge(player_edge: u8, occ_edge: u8) -> u8 {
 /// 上下左右 4 辺の確定石を `EDGE_STABILITY` テーブルから引き、1 つのビットボードに合成して返します。
 /// `occ` は両者の石の論理和（`player | opponent`）を渡します。
 #[inline(always)]
-pub(super) fn get_stable_edge(player: u64, occ: u64) -> u64 {
+pub(crate) fn get_stable_edge(player: u64, occ: u64) -> u64 {
     u64::from(lookup_edge(player as u8, occ as u8))
         | (u64::from(lookup_edge((player >> 56) as u8, (occ >> 56) as u8)) << 56)
         | unpack_a2a7(lookup_edge(pack_a1a8(player), pack_a1a8(occ)))

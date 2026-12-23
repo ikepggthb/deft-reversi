@@ -7,9 +7,12 @@
 
 #[cfg(feature = "endgame-pattern-ordering")]
 mod end_ordering;
+pub mod globals11;
 pub mod oriented;
 mod pattern;
 mod pen;
+pub mod plan_a;
+pub mod plan_b;
 use crate::Board;
 use pattern::definition::{
     FEATURE_COORD, N_PATTERNS, NN_OFFSETS, NN_PATTERN_MAP, NN_TABLE_SIZES, PATTERN_OFFSETS,
@@ -278,6 +281,8 @@ pub struct PatternModel {
     /// 各フェーズの補助ニューラルネット（線形重みと埋め込みを同一キャッシュラインへ統合したスラブ）。
     pen: Option<Arc<FusedPen>>,
     oriented: Option<Arc<oriented::OrientedNetwork>>,
+    plan_a: Option<Arc<plan_a::PlanANetwork>>,
+    plan_b: Option<Arc<plan_b::PlanBNetwork>>,
 }
 /// 1 フェーズ分の線形評価パラメータ（パターン重み・モビリティ重み・バイアス）です。
 #[derive(Clone)]
@@ -384,6 +389,8 @@ impl PatternModel {
             has_linear,
             pen: None,
             oriented: None,
+            plan_a: None,
+            plan_b: None,
         })
     }
     /// 60 フェーズ分の補助ニューラルネットをモデルに付加します。
@@ -459,10 +466,77 @@ impl PatternModel {
     }
     /// 補助ニューラルネットを保持しているかを返します。
     pub fn has_pen(&self) -> bool {
-        self.pen.is_some() || self.oriented.is_some()
+        self.pen.is_some()
+            || self.oriented.is_some()
+            || self.plan_a.is_some()
+            || self.plan_b.is_some()
     }
     pub fn oriented(&self) -> Option<&oriented::OrientedNetwork> {
         self.oriented.as_deref()
+    }
+    pub fn plan_a(&self) -> Option<&plan_a::PlanANetwork> {
+        self.plan_a.as_deref()
+    }
+    pub fn plan_b(&self) -> Option<&plan_b::PlanBNetwork> {
+        self.plan_b.as_deref()
+    }
+    /// Plan A Final (`OPA4`) 純 NNUE モデルを構築します（60 フェーズ線形表なし・コンパクト v6）。
+    pub fn from_plan_a(
+        mobility: &[[i16; 128]],
+        bias: &[i16],
+        network: plan_a::PlanANetwork,
+    ) -> Result<Self, &'static str> {
+        if mobility.len() != PHASE_COUNT || bias.len() != PHASE_COUNT {
+            return Err("PlanA requires 60 phases");
+        }
+        let meta: Vec<PhaseMeta> = (0..PHASE_COUNT)
+            .map(|p| PhaseMeta {
+                mobility: mobility[p],
+                bias: bias[p],
+            })
+            .collect();
+        Ok(Self {
+            flat_weights: Arc::new(HugeSlice::empty()),
+            phase_meta: meta.into(),
+            has_linear: false,
+            pen: None,
+            oriented: None,
+            plan_a: Some(Arc::new(network)),
+            plan_b: None,
+        })
+    }
+    /// Plan B Final (`OPB5`) 純 NNUE モデルを構築します（60 フェーズ線形表なし・コンパクト v6）。
+    pub fn from_plan_b(
+        mobility: &[[i16; 128]],
+        bias: &[i16],
+        network: plan_b::PlanBNetwork,
+    ) -> Result<Self, &'static str> {
+        if mobility.len() != PHASE_COUNT || bias.len() != PHASE_COUNT {
+            return Err("PlanB requires 60 phases");
+        }
+        let meta: Vec<PhaseMeta> = (0..PHASE_COUNT)
+            .map(|p| PhaseMeta {
+                mobility: mobility[p],
+                bias: bias[p],
+            })
+            .collect();
+        Ok(Self {
+            flat_weights: Arc::new(HugeSlice::empty()),
+            phase_meta: meta.into(),
+            has_linear: false,
+            pen: None,
+            oriented: None,
+            plan_a: None,
+            plan_b: Some(Arc::new(network)),
+        })
+    }
+    pub fn with_ordering_head(mut self, head: globals11::EndgameOrderingHead) -> Self {
+        if let Some(pa) = &mut self.plan_a {
+            Arc::make_mut(pa).set_ordering_head(head);
+        } else if let Some(pb) = &mut self.plan_b {
+            Arc::make_mut(pb).set_ordering_head(head);
+        }
+        self
     }
     /// 線形テーブル（パターン重み・モビリティ重み・バイアス）を学習用 `f32`（石差単位）へ復元します。
     #[cfg(feature = "tuning")]
@@ -507,17 +581,44 @@ impl PatternModel {
             has_linear: false,
             pen: None,
             oriented: None,
+            plan_a: None,
+            plan_b: None,
         }
     }
     /// 手番側から見た `board` の静的評価値（石差単位、-64..=64）を返します。
     /// 終局局面でも通常と同じ評価式を適用します（探索の末端では終局スコアを別途使います）。
     pub fn evaluate(&self, board: &Board) -> i32 {
+        if self.plan_b.is_some() {
+            let (raw, _) = self.evaluate_raw_indices_and_moves(board, &[0u16; LANES], true);
+            return ((raw + raw.signum() * 64) / 128).clamp(-64, 64);
+        }
         self.evaluate_state(board, &EvalState::from_board(*board))
     }
     /// 丸め前の静的評価値（1/128 石精度の `f32`、`-64.0..=64.0`）を返します（蒸留・解析用）。
     pub fn evaluate_f32(&self, board: &Board) -> f32 {
-        let (raw, _) = self.evaluate_raw(board, &EvalState::from_board(*board), true);
+        let (raw, _) = if self.plan_b.is_some() {
+            self.evaluate_raw_indices_and_moves(board, &[0u16; LANES], true)
+        } else {
+            self.evaluate_raw(board, &EvalState::from_board(*board), true)
+        };
         (raw.clamp(-64 * 128, 64 * 128) as f32) / 128.0
+    }
+    /// 親の `EvalState` から着手後の子局面を 1/128 石単位で評価します（Plan B では `played_current` を省略します）。
+    #[inline(always)]
+    pub(crate) fn evaluate_raw_child(
+        &self,
+        parent: &EvalState,
+        child: &Board,
+        bit: u64,
+        flips: u64,
+        use_pen: bool,
+    ) -> (i32, u64) {
+        if self.plan_b.is_some() {
+            self.evaluate_raw_indices_and_moves(child, &[0u16; LANES], use_pen)
+        } else {
+            let indices = parent.played_current(bit, flips);
+            self.evaluate_raw_indices_and_moves(child, &indices, use_pen)
+        }
     }
     #[cfg(test)]
     pub(crate) fn nonzero_for_tests() -> Self {
@@ -590,6 +691,29 @@ impl PatternModel {
         let opp_m = opponent_moves.count_ones();
         let meta = &self.phase_meta[phase];
         let mob_idx = 64 + my_m as usize - opp_m as usize;
+        if let Some(net) = &self.plan_a {
+            // SAFETY: 合法手数は最大 33 のため `mob_idx` は常に `0..128` に収まります。
+            let base =
+                i32::from(meta.bias) + i32::from(unsafe { *meta.mobility.get_unchecked(mob_idx) });
+            let idx: &[u16; FEATURE_COUNT] = indices[..FEATURE_COUNT].try_into().unwrap();
+            return base
+                + if use_pen {
+                    net.evaluate(phase, board, idx, my_m, opp_m)
+                } else {
+                    net.evaluate_ordering(phase, board, idx, my_m, opp_m)
+                };
+        }
+        if let Some(net) = &self.plan_b {
+            // SAFETY: 合法手数は最大 33 のため `mob_idx` は常に `0..128` に収まります。
+            let base =
+                i32::from(meta.bias) + i32::from(unsafe { *meta.mobility.get_unchecked(mob_idx) });
+            return base
+                + if use_pen {
+                    net.evaluate(phase, board, my_m, opp_m)
+                } else {
+                    net.evaluate_ordering(phase, board, my_m, opp_m)
+                };
+        }
         // SAFETY: 合法手数は最大 33 のため `mob_idx` は常に `0..128` に収まります。
         let mut raw = if self.has_linear {
             i32::from(meta.bias) + i32::from(unsafe { *meta.mobility.get_unchecked(mob_idx) })
@@ -655,6 +779,9 @@ impl PatternModel {
     /// ネットワークを持たない場合は 1 です。[`Model::write_to`](crate::Model::write_to) で較正データを末尾に書くと
     /// バージョン 1 はバージョン 2 になります。
     pub(crate) fn version(&self) -> u32 {
+        if self.plan_a.is_some() || self.plan_b.is_some() {
+            return 6;
+        }
         if self.oriented.is_some() {
             return 5;
         }
@@ -664,11 +791,16 @@ impl PatternModel {
             None => 1,
         }
     }
-    /// 較正データを除いた評価モデル全体を書き出します（補助ニューラルネットを持つ場合は DPR2 バージョン 5・4・3、なければバージョン 1）。
+    /// 較正データを除いた評価モデル全体を書き出します（補助ニューラルネットを持つ場合は DPR2 バージョン 6・5・4・3、なければバージョン 1）。
     /// 較正データも含めた書き出しは [`Model::write_to`](crate::Model::write_to) を使用してください（レイアウトは `model.rs` 参照）。
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
         let version = self.version();
-        if version >= 3 {
+        if version == 6 {
+            out.write_all(b"DPR2")?;
+            out.write_all(&version.to_le_bytes())?;
+            self.write_phase_meta_only(&mut out)?;
+            self.write_pen(&mut out)
+        } else if version >= 3 {
             out.write_all(b"DPR2")?;
             out.write_all(&version.to_le_bytes())?;
             self.write_phases(&mut out)?;
@@ -725,8 +857,52 @@ impl PatternModel {
         }
         Ok(())
     }
-    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`、5 では `OPN1`）とネットワークのネットワークを書き出します（`pen.rs` 参照）。
+    /// DPR2 v6 用: 60 フェーズ分のモビリティ（128）とバイアス（1）だけを書き出します（15.5 KiB）。
+    pub(crate) fn write_phase_meta_only(&self, mut out: impl Write) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(129 * 2);
+        for p in 0..PHASE_COUNT {
+            bytes.clear();
+            let meta = &self.phase_meta[p];
+            for &value in meta.mobility.iter().chain(std::iter::once(&meta.bias)) {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            out.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+    /// DPR2 v6 用: 60 フェーズ分のモビリティ（128）とバイアス（1）だけを読み込みます。
+    pub(crate) fn read_phase_meta_only(mut input: impl Read) -> io::Result<Self> {
+        let mut meta = Vec::with_capacity(PHASE_COUNT);
+        let mut bytes = [0u8; 129 * 2];
+        for _ in 0..PHASE_COUNT {
+            input.read_exact(&mut bytes)?;
+            let mut values = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes([b[0], b[1]]));
+            let mobility = std::array::from_fn(|_| values.next().unwrap());
+            let bias = values.next().unwrap();
+            meta.push(PhaseMeta { mobility, bias });
+        }
+        Ok(Self {
+            flat_weights: Arc::new(HugeSlice::empty()),
+            phase_meta: meta.into(),
+            has_linear: false,
+            pen: None,
+            oriented: None,
+            plan_a: None,
+            plan_b: None,
+        })
+    }
+    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`、5 では `OPN1`、6 では `OPA4`/`OPB5`）とネットワークを書き出します。
     pub(crate) fn write_pen(&self, mut out: impl Write) -> io::Result<()> {
+        if let Some(net) = &self.plan_a {
+            return net.write(&mut out);
+        }
+        if let Some(net) = &self.plan_b {
+            return net.write(&mut out);
+        }
         if let Some(network) = &self.oriented {
             return network.write(&mut out);
         }
@@ -745,8 +921,24 @@ impl PatternModel {
         }
         Ok(())
     }
-    /// タグに続く 60 フェーズ分のネットワークを読み込みます（DPR2 バージョン 3 では `PEN1`、4 では `PEN2`、5 では共有表と `OPN1`）。
+    /// タグに続く 60 フェーズ分のネットワークを読み込みます（DPR2 v3: `PEN1`, v4: `PEN2`, v5: `OPN2/OPN3`, v6: `OPA4/OPB5`）。
     pub(crate) fn read_pen(mut self, mut input: impl Read, version: u32) -> io::Result<Self> {
+        if version == 6 {
+            let mut tag = [0u8; 4];
+            input.read_exact(&mut tag)?;
+            if &tag == plan_a::PA_TAG {
+                self.plan_a = Some(Arc::new(plan_a::PlanANetwork::read(&mut input)?));
+                return Ok(self);
+            }
+            if &tag == plan_b::PB_TAG {
+                self.plan_b = Some(Arc::new(plan_b::PlanBNetwork::read(&mut input)?));
+                return Ok(self);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported DPR2 v6 neural network tag (expected OPA4 or OPB5)",
+            ));
+        }
         if version == 5 {
             let network = oriented::OrientedNetwork::read(&mut input)?;
             self.install_oriented(network);
@@ -832,6 +1024,8 @@ impl PatternModel {
             has_linear,
             pen: None,
             oriented: None,
+            plan_a: None,
+            plan_b: None,
         })
     }
 }

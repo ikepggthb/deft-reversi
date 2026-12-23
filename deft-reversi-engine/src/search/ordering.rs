@@ -60,12 +60,11 @@ impl Context {
                 // depth == 0 の `ordering_search` と同様のノード訪問カウントとノード上限チェックを保ちます。
                 self.enter()?;
             }
-            let indices = parent.state.played_current(bit, flips);
             self.stats.evaluations += 1;
             let (raw, moves) = self
                 .runtime
                 .model
-                .evaluate_raw_indices_and_moves(&child, &indices, true);
+                .evaluate_raw_child(&parent.state, &child, bit, flips, true);
             (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
         } else {
             let state = parent.state.played(bit, flips);
@@ -121,11 +120,13 @@ impl Context {
             if let Some(raw) = cached {
                 (raw, child.get_moves())
             } else {
-                let indices = parent_state.played_current(bit, flips);
-                let (raw, moves) = self
-                    .runtime
-                    .model
-                    .evaluate_raw_indices_and_moves(&child, &indices, use_pen);
+                let (raw, moves) = self.runtime.model.evaluate_raw_child(
+                    parent_state,
+                    &child,
+                    bit,
+                    flips,
+                    use_pen,
+                );
                 self.end_cache.eval.store(slot, child, raw, use_pen);
                 (raw, moves)
             }
@@ -209,11 +210,10 @@ impl Context {
                 let child_val = if let Some(raw) = cached {
                     raw
                 } else {
-                    let indices = state.played_current(bit, flips);
                     let (raw, child_moves) = self
                         .runtime
                         .model
-                        .evaluate_raw_indices_and_moves(&child, &indices, true);
+                        .evaluate_raw_child(state, &child, bit, flips, true);
                     let val = if child_moves == 0 && child.get_opponent_moves() == 0 {
                         child.final_score() * 128
                     } else {
@@ -259,11 +259,13 @@ impl Context {
             if let Some(raw) = cached {
                 (raw, child.get_moves())
             } else {
-                let indices = parent_state.played_current(bit, flips);
-                let (raw, legal) = self
-                    .runtime
-                    .model
-                    .evaluate_raw_indices_and_moves(&child, &indices, true);
+                let (raw, legal) = self.runtime.model.evaluate_raw_child(
+                    parent_state,
+                    &child,
+                    bit,
+                    flips,
+                    true,
+                );
                 self.end_cache.eval.store(slot, child, raw, true);
                 (raw, legal)
             }
@@ -345,11 +347,10 @@ impl Context {
                 let (raw, child_moves) = if let Some(raw) = cached {
                     (raw, child.get_moves())
                 } else {
-                    let indices = state.played_current(bit, flips);
                     let (raw, child_moves) = self
                         .runtime
                         .model
-                        .evaluate_raw_indices_and_moves(&child, &indices, true);
+                        .evaluate_raw_child(state, &child, bit, flips, true);
                     self.end_cache.eval.store(slot, child, raw, true);
                     (raw, child_moves)
                 };

@@ -121,7 +121,11 @@ impl Model {
         };
         out.write_all(b"DPR2")?;
         out.write_all(&version.to_le_bytes())?;
-        self.pattern.write_phases(&mut out)?;
+        if version == 6 {
+            self.pattern.write_phase_meta_only(&mut out)?;
+        } else {
+            self.pattern.write_phases(&mut out)?;
+        }
         if self.pattern.has_pen() {
             self.pattern.write_pen(&mut out)?;
         }
@@ -218,10 +222,14 @@ fn read_weights(mut bytes: &[u8]) -> io::Result<(PatternModel, &[u8], bool)> {
         return Err(invalid_data("not a DPR2 model"));
     }
     let version = u32::from_le_bytes(header[4..].try_into().unwrap());
-    if !matches!(version, 1..=5) {
+    if !matches!(version, 1..=6) {
         return Err(invalid_data(format!("unsupported DPR2 version {version}")));
     }
-    let mut pattern = PatternModel::read_phases(&mut bytes)?;
+    let mut pattern = if version == 6 {
+        PatternModel::read_phase_meta_only(&mut bytes)?
+    } else {
+        PatternModel::read_phases(&mut bytes)?
+    };
     if version >= 3 {
         pattern = pattern.read_pen(&mut bytes, version)?;
     }
