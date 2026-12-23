@@ -2082,62 +2082,71 @@ impl Context {
         // 回帰式の逆変換 `(eval - intercept) / slope` で浅い探索尺度へ揃えて比較します。
         let expected_shallow = (f64::from(eval) - rule.intercept) / rule.slope;
         let (upper_margin, lower_margin) = if exact {
-            if empties >= 34 {
+            if !self.runtime.exact_preparation {
+                (128.0, 128.0)
+            } else if empties >= 34 {
                 (12.0, 12.0)
             } else if empties >= 28 {
                 (8.0, 8.0)
             } else if empties >= 25 {
                 (4.0, 5.0)
-            } else if !self.runtime.exact_preparation {
-                (4.0, PROBCUT_LOWER_MARGIN)
             } else {
                 (PROBCUT_EXACT_UPPER_MARGIN, PROBCUT_LOWER_MARGIN)
             }
         } else {
             (PROBCUT_MIDGAME_UPPER_MARGIN, PROBCUT_LOWER_MARGIN)
         };
+        let bound_hi = high.max(-64.0) as i32;
+        let bound_lo = low.min(64.0) as i32;
         if try_high && expected_shallow >= high - upper_margin {
-            let bound = high.max(-64.0) as i32;
             let score = if rule.shallow_depth == 0 {
                 eval
             } else if rule.shallow_depth == 1
                 && let Some(h) = hints.as_mut()
             {
-                self.ordering_search_d1_hints(board, state, moves, bound - 1, bound, h)?
+                self.ordering_search_d1_hints(board, state, moves, bound_hi - 1, bound_hi, h)?
             } else {
                 self.probcut_shallow(
                     board,
                     state,
-                    bound - 1,
+                    bound_hi - 1,
                     rule.shallow_depth,
                     exact,
                     strict_probcut,
                 )?
             };
-            if score >= bound {
+            if score >= bound_hi {
                 self.stats.probcut_cuts += 1;
                 return Ok(Some(if exact { beta + (beta & 1) } else { beta }));
             }
+            // `shallow_depth <= 1` で high 側が不成立なら全合法手を評価済みのため `score` は厳密な浅い評価値。
+            // 2 回目の `d = 1` 探索を省き、low 側のマージン条件を保ったまま 1 パスで判定を完結させます。
+            if rule.shallow_depth <= 1 {
+                if try_low && expected_shallow <= low + lower_margin && score <= bound_lo {
+                    self.stats.probcut_cuts += 1;
+                    return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
+                }
+                return Ok(None);
+            }
         }
         if try_low && expected_shallow <= low + lower_margin {
-            let bound = low.min(64.0) as i32;
             let score = if rule.shallow_depth == 0 {
                 eval
             } else if rule.shallow_depth == 1
                 && let Some(h) = hints.as_mut()
             {
-                self.ordering_search_d1_hints(board, state, moves, bound, bound + 1, h)?
+                self.ordering_search_d1_hints(board, state, moves, bound_lo, bound_lo + 1, h)?
             } else {
                 self.probcut_shallow(
                     board,
                     state,
-                    bound,
+                    bound_lo,
                     rule.shallow_depth,
                     exact,
                     strict_probcut,
                 )?
             };
-            if score <= bound {
+            if score <= bound_lo {
                 self.stats.probcut_cuts += 1;
                 return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
             }

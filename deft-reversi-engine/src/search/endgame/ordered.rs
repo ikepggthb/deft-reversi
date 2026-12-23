@@ -132,13 +132,14 @@ pub(in crate::search) fn ordered_fast_with_hints(
         return final_score;
     }
 
+    let use_hints = hints.complete;
     for mv in list.as_mut_slice() {
         let next_moves = mv.child.get_moves();
         mv.next_moves = next_moves;
         let mut ord = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
-        if let Some(raw) = hints.score_of(mv.square) {
-            // raw は 1/128 石単位。* 32 により 1 石 = 4096（モビリティ 0.25 手相当）で合成。
-            ord += raw * 32;
+        if use_hints && let Some(raw) = hints.score_of(mv.square) {
+            // raw は 1/128 石単位。* 96 により 1 石 = 12288（モビリティ 0.75 手相当）で合成。
+            ord += raw * 96;
         }
         mv.ordering = ord;
     }

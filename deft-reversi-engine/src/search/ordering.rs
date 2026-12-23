@@ -99,10 +99,16 @@ impl Context {
         const POTENTIAL: i32 = 128;
         const CORNER: i32 = 128;
         let selective = self.runtime.selective();
-        // 選択的終盤（MPC）では空き 16〜26 マスの各子ノードが ProbCut 浅探索（d=4〜8）を伴い重いため
-        // 1 手先／2 手先オーダリングを前倒しする投資対効果が非常に高く、完全読み（FFO 等）では
-        // 高速なビットボード探索の NPS を保つため従来のしきい値（22/28）を維持します。
-        let (d1_min, d1_max) = if selective { (16, 26) } else { (22, 28) };
+        let standalone_selective = selective && !self.runtime.exact_preparation;
+        // 単独選択終盤（MPC）では Cut/All を問わず先頭手カットを引く価値が極めて高いため
+        // 15 空きから段階的に深いオーダリングを前倒しします。完全読み（FFO 等）は従来値（22/28）を維持します。
+        let (d1_min, d1_max) = if standalone_selective {
+            (15, 19)
+        } else if selective {
+            (16, 26)
+        } else {
+            (22, 28)
+        };
         let tt_bonus = if empties > d1_max && self.runtime.table.get(child).is_some() {
             256
         } else {
@@ -132,7 +138,16 @@ impl Context {
         } else {
             let state = parent_state.played(bit, flips);
             let (low, high) = ((-alpha - 6).max(-64), (-alpha + 16).min(64));
-            let value = if empties <= 31 {
+            let value = if standalone_selective {
+                if empties <= 24 {
+                    self.ordering_search(child, &state, low, high, 2)?
+                } else if empties <= 29 || self.runtime.rules.is_empty() {
+                    self.ordering_search(child, &state, low, high, 3)?
+                } else {
+                    let ord_depth = if empties >= 36 { 6 } else { 4 };
+                    self.ordering_mpc_search(child, state, low, high, ord_depth)?
+                }
+            } else if empties <= 31 {
                 self.ordering_search(child, &state, low, high, 2)?
             } else if empties <= 35 || self.runtime.rules.is_empty() {
                 self.ordering_search(child, &state, low, high, 3)?
