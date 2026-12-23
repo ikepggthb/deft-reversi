@@ -355,17 +355,29 @@ impl PatternModel {
         let has_linear = phases.iter().any(|p| {
             p.bias != 0 || p.mobility.iter().any(|&x| x != 0) || p.weights.iter().any(|&x| x != 0)
         });
-        let mut flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
-        let mut meta = Vec::with_capacity(PHASE_COUNT);
-        for (p, phase) in phases.into_iter().enumerate() {
-            let start = p * TOTAL_PATTERN_WEIGHTS;
-            flat.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS]
-                .copy_from_slice(&phase.weights);
-            meta.push(PhaseMeta {
+        let flat = if has_linear {
+            let mut flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
+            for (p, phase) in phases.iter().enumerate() {
+                let start = p * TOTAL_PATTERN_WEIGHTS;
+                flat.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS]
+                    .copy_from_slice(&phase.weights);
+            }
+            flat
+        } else {
+            HugeSlice::empty()
+        };
+        let meta: Vec<PhaseMeta> = phases
+            .into_iter()
+            .map(|phase| PhaseMeta {
                 mobility: phase.mobility,
                 bias: phase.bias,
-            });
-        }
+            })
+            .collect();
+        let flat = if has_linear {
+            flat
+        } else {
+            HugeSlice::empty()
+        };
         Ok(Self {
             flat_weights: Arc::new(flat),
             phase_meta: meta.into(),
@@ -397,11 +409,17 @@ impl PatternModel {
         let mut metas = Vec::with_capacity(PHASE_COUNT);
         for (p, phase) in pen.into_iter().enumerate() {
             let (embeddings, meta) = phase.into_parts();
-            let linear = self.phase_weights(p);
             let start = p * TOTAL_PATTERN_WEIGHTS;
             let dst = &mut tables.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
-            for ((slot, &w), &emb) in dst.iter_mut().zip(linear.iter()).zip(embeddings.iter()) {
-                *slot = pen::FusedWeight { weight: w, emb };
+            if self.flat_weights.is_empty() {
+                for (slot, &emb) in dst.iter_mut().zip(embeddings.iter()) {
+                    *slot = pen::FusedWeight { weight: 0, emb };
+                }
+            } else {
+                let linear = self.phase_weights(p);
+                for ((slot, &w), &emb) in dst.iter_mut().zip(linear.iter()).zip(embeddings.iter()) {
+                    *slot = pen::FusedWeight { weight: w, emb };
+                }
             }
             metas.push(meta);
         }
@@ -477,7 +495,6 @@ impl PatternModel {
     }
     /// 全重みが 0 のダミーモデルを返します（ルール検証や探索テスト用であり、学習済み AI ではありません）。
     pub fn zero() -> Self {
-        let flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
         let meta: Vec<PhaseMeta> = (0..PHASE_COUNT)
             .map(|_| PhaseMeta {
                 mobility: [0; 128],
@@ -485,7 +502,7 @@ impl PatternModel {
             })
             .collect();
         Self {
-            flat_weights: Arc::new(flat),
+            flat_weights: Arc::new(HugeSlice::empty()),
             phase_meta: meta.into(),
             has_linear: false,
             pen: None,
@@ -496,6 +513,11 @@ impl PatternModel {
     /// 終局局面でも通常と同じ評価式を適用します（探索の末端では終局スコアを別途使います）。
     pub fn evaluate(&self, board: &Board) -> i32 {
         self.evaluate_state(board, &EvalState::from_board(*board))
+    }
+    /// 丸め前の静的評価値（1/128 石精度の `f32`、`-64.0..=64.0`）を返します（蒸留・解析用）。
+    pub fn evaluate_f32(&self, board: &Board) -> f32 {
+        let (raw, _) = self.evaluate_raw(board, &EvalState::from_board(*board), true);
+        (raw.clamp(-64 * 128, 64 * 128) as f32) / 128.0
     }
     #[cfg(test)]
     pub(crate) fn nonzero_for_tests() -> Self {
@@ -689,6 +711,8 @@ impl PatternModel {
                 for s in bucket_slab {
                     bytes.extend_from_slice(&s.linear[sub].to_le_bytes());
                 }
+            } else if self.flat_weights.is_empty() {
+                bytes.resize(TOTAL_PATTERN_WEIGHTS * 2, 0);
             } else {
                 for &value in self.phase_weights(p) {
                     bytes.extend_from_slice(&value.to_le_bytes());
@@ -749,9 +773,18 @@ impl PatternModel {
             },
         );
         let mut metas = Vec::with_capacity(PHASE_COUNT);
+        let zero_linear = if self.flat_weights.is_empty() {
+            vec![0i16; TOTAL_PATTERN_WEIGHTS]
+        } else {
+            Vec::new()
+        };
         for p in 0..PHASE_COUNT {
             let start = p * TOTAL_PATTERN_WEIGHTS;
-            let linear = self.phase_weights(p);
+            let linear = if self.flat_weights.is_empty() {
+                &zero_linear[..]
+            } else {
+                self.phase_weights(p)
+            };
             let dst = &mut tables.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
             metas.push(pen::PenMeta::read_into(&mut input, inputs, linear, dst)?);
         }
@@ -788,6 +821,11 @@ impl PatternModel {
             }
             meta.push(PhaseMeta { mobility, bias });
         }
+        let flat = if has_linear {
+            flat
+        } else {
+            HugeSlice::empty()
+        };
         Ok(Self {
             flat_weights: Arc::new(flat),
             phase_meta: meta.into(),

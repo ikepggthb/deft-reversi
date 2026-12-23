@@ -131,6 +131,31 @@ impl PhaseWeights {
         }
     }
 
+    /// すべての重みとバイアスを 0 で初期化する（`--no-linear` の純 NNUE 学習用）。
+    pub fn zero(mirror: bool) -> Self {
+        Self {
+            patterns: vec![Slot::default(); PATTERN_WEIGHT_COUNT],
+            mobility: vec![Slot::default(); MOBILITY_WEIGHT_COUNT],
+            bias: Slot::default(),
+            mirror,
+        }
+    }
+
+    /// 既存モデルの `f32` 重みからファインチューニング用の [`PhaseWeights`] を構築する。
+    pub fn from_exported(patterns: &[f32], mobility: &[f32], bias: f32, mirror: bool) -> Self {
+        let init_slot = |w: f32| Slot {
+            weight: w,
+            grad_squares: 0.0,
+            seen: if w != 0.0 { 1024 } else { 0 },
+        };
+        Self {
+            patterns: patterns.iter().map(|&w| init_slot(w)).collect(),
+            mobility: mobility.iter().map(|&w| init_slot(w)).collect(),
+            bias: init_slot(bias),
+            mirror,
+        }
+    }
+
     /// 他項（補助ニューラルネットの出力など）から移動してきた定数オフセット `x` 石分をバイアスに加算する。
     pub fn add_to_bias(&mut self, x: f32) {
         self.bias.weight += x;

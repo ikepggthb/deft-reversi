@@ -134,6 +134,18 @@ pub struct TrainArgs {
     /// Board-reflection augmentation strategy: `random` (50% coin-flip), `alternate` (orig/mirror per epoch), or `expand2x` (in-RAM 2x mirror expansion + shuffle).
     #[arg(long, value_enum, default_value_t = MirrorMode::Random)]
     mirror_mode: MirrorMode,
+    /// Optional existing `.dpr2` model to initialize weights for fine-tuning or distillation.
+    #[arg(long)]
+    init_model: Option<PathBuf>,
+    /// Optional teacher `.dpr2` model for distillation targets `(1 - w) * y + w * V_T`.
+    #[arg(long)]
+    teacher_model: Option<PathBuf>,
+    /// Blending weight `w in [0, 1]` for `--teacher-model` (0 = raw labels, 1 = pure teacher).
+    #[arg(long, default_value_t = 0.0)]
+    teacher_weight: f32,
+    /// Use mirror-averaged teacher target `0.5 * (V_T(s) + V_T(mirror(s)))` when `--teacher-model` is set.
+    #[arg(long)]
+    teacher_mirror_avg: bool,
     /// Number of worker threads for parallel mini-batch forward/backward.
     #[arg(short = 't', long, default_value_t = 1)]
     threads: usize,
@@ -314,15 +326,18 @@ struct State {
 }
 
 impl State {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         a: Architecture,
         records: &[(u8, Vec<rd::Record>)],
         seed: u64,
         mirror_linear: bool,
+        no_linear: bool,
         emb_opt: EmbOpt,
         zero_init_emb: bool,
+        init_model: Option<&Model>,
         identity: String,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut random = StdRng::seed_from_u64(seed);
         let l = a.layout();
         let mut base = vec![0.; l.len];
@@ -339,17 +354,67 @@ impl State {
         for x in &mut base[l.output..l.bias] {
             *x = random.gen_range(-0.25..0.25);
         }
-        let linear = (0..PHASE_COUNT)
+        let state_count = NN_WEIGHT_COUNT * M3_BUCKETS;
+        let emb_len = state_count * M3_CHUNKS;
+        let mut heads = vec![base; PHASE_COUNT];
+        let mut linear: Vec<Option<PhaseWeights>> = (0..PHASE_COUNT)
             .map(|p| {
                 records
                     .iter()
                     .find(|(s, _)| *s as usize - 4 == p)
-                    .map(|(_, r)| PhaseWeights::new(r, mirror_linear))
+                    .map(|(_, r)| {
+                        if no_linear {
+                            let mean = r.iter().map(|x| f64::from(x.value)).sum::<f64>()
+                                / r.len().max(1) as f64;
+                            heads[p][l.bias] = mean as f32;
+                            PhaseWeights::zero(mirror_linear)
+                        } else {
+                            PhaseWeights::new(r, mirror_linear)
+                        }
+                    })
             })
             .collect();
-        let state_count = NN_WEIGHT_COUNT * M3_BUCKETS;
-        let emb_len = state_count * M3_CHUNKS;
-        let embeddings = if zero_init_emb {
+        let mut seen = vec![0u32; state_count];
+        let embeddings = if let Some(model) = init_model {
+            let net = model
+                .pattern()
+                .oriented()
+                .ok_or("--init-model does not contain an oriented M3 network")?;
+            let (emb_flat, heads_flat) = net.to_f32();
+            if emb_flat.len() != emb_len * PEN_DIM || heads_flat.len() != PHASE_COUNT * l.len {
+                return Err("--init-model oriented network dimensions mismatch".into());
+            }
+            let mut emb = vec![[0.; PEN_DIM]; emb_len];
+            for (c_idx, chunk) in emb.iter_mut().enumerate() {
+                chunk.copy_from_slice(&emb_flat[c_idx * PEN_DIM..(c_idx + 1) * PEN_DIM]);
+            }
+            for s_idx in 0..state_count {
+                let nz = (0..M3_CHUNKS)
+                    .any(|c| emb[s_idx * M3_CHUNKS + c].iter().any(|&v| v != 0.0));
+                if nz {
+                    seen[s_idx] = 1024;
+                }
+            }
+            for (p, h) in heads.iter_mut().enumerate() {
+                h.copy_from_slice(&heads_flat[p * l.len..(p + 1) * l.len]);
+            }
+            if !no_linear {
+                let (lin_w, mob_w, bias_w) = model.pattern().export_linear_f32();
+                let pat_n = deft_reversi_engine::PATTERN_WEIGHT_COUNT;
+                let mob_n = deft_reversi_engine::MOBILITY_WEIGHT_COUNT;
+                for (p, slot) in linear.iter_mut().enumerate() {
+                    if slot.is_some() {
+                        *slot = Some(PhaseWeights::from_exported(
+                            &lin_w[p * pat_n..(p + 1) * pat_n],
+                            &mob_w[p * mob_n..(p + 1) * mob_n],
+                            bias_w[p],
+                            mirror_linear,
+                        ));
+                    }
+                }
+            }
+            emb
+        } else if zero_init_emb {
             let mut emb = vec![[0.; PEN_DIM]; emb_len];
             for row in &mut emb {
                 for x in row {
@@ -366,24 +431,24 @@ impl State {
             (Vec::new(), Vec::new())
         };
         let trained = records.iter().map(|(s, _)| *s as usize - 4).collect();
-        Self {
+        Ok(Self {
             version: 6,
             identity,
             epochs: 0,
             network: FloatNetwork {
                 architecture: a,
                 embeddings,
-                heads: vec![base; PHASE_COUNT],
+                heads,
             },
             squares: vec![[0.; PEN_DIM]; emb_len],
             moments,
             emb_steps,
-            seen: vec![0; state_count],
+            seen,
             linear,
             adam: (0..PHASE_COUNT).map(|_| Adam::new(l.len)).collect(),
             steps: vec![0; PHASE_COUNT],
             trained,
-        }
+        })
     }
 
     fn gradients(
@@ -565,6 +630,9 @@ impl Default for SampleOut {
 
 struct BatchJob {
     state: *const State,
+    teacher: *const PatternModel,
+    teacher_weight: f32,
+    teacher_mirror_avg: bool,
     boards: *const Board,
     values: *const i8,
     results: *mut SampleOut,
@@ -764,6 +832,11 @@ unsafe fn run_chunk(job: &BatchJob, tid: usize, threads: usize) {
     grads.fill(0.);
     let p = job.phase;
     let linear = state.linear[p].as_ref().unwrap();
+    let teacher = if job.teacher.is_null() {
+        None
+    } else {
+        Some(unsafe { &*job.teacher })
+    };
     let start = job.len * tid / threads;
     let end = job.len * (tid + 1) / threads;
     for i in start..end {
@@ -773,7 +846,18 @@ unsafe fn run_chunk(job: &BatchJob, tid: usize, threads: usize) {
         let globals = global_inputs(&board);
         let pass = state.network.forward(&f_pen, globals);
         let pred = linear.predict(&f_linear) + pass.output;
-        let error = pred - f32::from(values[i]);
+        let raw_y = f32::from(values[i]);
+        let target = if let Some(t) = teacher {
+            let tv = if job.teacher_mirror_avg {
+                0.5 * (t.evaluate_f32(&board) + t.evaluate_f32(&mirror_board(board)))
+            } else {
+                t.evaluate_f32(&board)
+            };
+            (1.0 - job.teacher_weight) * raw_y + job.teacher_weight * tv
+        } else {
+            raw_y
+        };
+        let error = pred - target;
         let grad = error.clamp(-job.huber_delta, job.huber_delta);
         let (g, d) = state.gradients(&f_pen, &pass, grad);
         for (sum, x) in grads.iter_mut().zip(g) {
@@ -909,9 +993,20 @@ pub fn run(args: TrainArgs) -> Result<()> {
         || !args.emb_decay.is_finite()
         || args.emb_decay < 0.
         || args.emb_decay * args.embedding_lr >= 1.
+        || !args.teacher_weight.is_finite()
+        || !(0. ..=1.).contains(&args.teacher_weight)
+        || (args.teacher_weight > 0. && args.teacher_model.is_none())
     {
         return Err("invalid training settings".into());
     }
+    let init_model = match &args.init_model {
+        Some(path) => Some(Model::weights_from_file(path)?),
+        None => None,
+    };
+    let teacher_model = match &args.teacher_model {
+        Some(path) => Some(Model::weights_from_file(path)?),
+        None => None,
+    };
     let mut records = Vec::new();
     let mut files = Vec::new();
     for s in args.stones.iter() {
@@ -953,6 +1048,10 @@ pub fn run(args: TrainArgs) -> Result<()> {
             args.mirror_mode,
             schedule_epochs,
             args.min_lr_ratio,
+            args.init_model.as_ref().map(|p| p.display().to_string()),
+            args.teacher_model.as_ref().map(|p| p.display().to_string()),
+            args.teacher_weight.to_bits(),
+            args.teacher_mirror_avg,
         ),
     ))?;
     let checkpoint = args.work.join("checkpoint.bin");
@@ -969,10 +1068,12 @@ pub fn run(args: TrainArgs) -> Result<()> {
             &records,
             args.seed,
             base_settings.mirror,
+            args.no_linear,
             args.emb_opt,
             args.zero_init_emb,
+            init_model.as_ref(),
             identity,
-        )
+        )?
     };
     drop(records);
     if args.epochs < state.epochs {
@@ -1072,6 +1173,12 @@ pub fn run(args: TrainArgs) -> Result<()> {
                 let len = samples.len();
                 let job = PoolJob::Forward(BatchJob {
                     state: &state,
+                    teacher: teacher_model
+                        .as_ref()
+                        .filter(|_| args.teacher_weight > 0.0)
+                        .map_or(std::ptr::null(), |m| m.pattern() as *const PatternModel),
+                    teacher_weight: args.teacher_weight,
+                    teacher_mirror_avg: args.teacher_mirror_avg,
                     boards: boards.as_ptr(),
                     values: values.as_ptr(),
                     results: results.as_mut_ptr(),
@@ -1258,10 +1365,13 @@ mod tests {
                 )],
                 3,
                 false,
+                false,
                 EmbOpt::Adagrad,
                 false,
+                None,
                 String::new(),
-            );
+            )
+            .unwrap();
             let mut f = Features::of(&board);
             f.phase = 0;
             let globals = global_inputs(&board);
@@ -1395,10 +1505,13 @@ mod tests {
             )],
             7,
             true,
+            false,
             EmbOpt::Adamw,
             true,
+            None,
             String::new(),
-        );
+        )
+        .unwrap();
         // Zero-init embeddings are bounded in [-0.02, 0.02].
         assert!(
             state
@@ -1417,6 +1530,9 @@ mod tests {
         let pool = BatchPool::new(2);
         let fjob = PoolJob::Forward(BatchJob {
             state: &state,
+            teacher: std::ptr::null(),
+            teacher_weight: 0.0,
+            teacher_mirror_avg: false,
             boards: boards.as_ptr(),
             values: values.as_ptr(),
             results: results.as_mut_ptr(),
