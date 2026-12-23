@@ -2098,57 +2098,116 @@ impl Context {
         };
         let bound_hi = high.max(-64.0) as i32;
         let bound_lo = low.min(64.0) as i32;
-        if try_high && expected_shallow >= high - upper_margin {
-            let score = if rule.shallow_depth == 0 {
-                eval
-            } else if rule.shallow_depth == 1
-                && let Some(h) = hints.as_mut()
-            {
-                self.ordering_search_d1_hints(board, state, moves, bound_hi - 1, bound_hi, h)?
-            } else {
-                self.probcut_shallow(
+        let do_high = try_high && expected_shallow >= high - upper_margin;
+        let do_low = try_low && expected_shallow <= low + lower_margin;
+        if rule.shallow_depth <= 1 {
+            if do_high {
+                let score = if rule.shallow_depth == 0 {
+                    eval
+                } else if let Some(h) = hints.as_mut() {
+                    self.ordering_search_d1_hints(board, state, moves, bound_hi - 1, bound_hi, h)?
+                } else {
+                    self.probcut_shallow(
+                        board,
+                        state,
+                        bound_hi - 1,
+                        rule.shallow_depth,
+                        exact,
+                        strict_probcut,
+                    )?
+                };
+                if score >= bound_hi {
+                    self.stats.probcut_cuts += 1;
+                    return Ok(Some(if exact { beta + (beta & 1) } else { beta }));
+                }
+                // `shallow_depth <= 1` で high 側が不成立なら全合法手を評価済みのため `score` は厳密な浅い評価値。
+                // 2 回目の `d = 1` 探索を省き、low 側のマージン条件を保ったまま 1 パスで判定を完結させます。
+                if do_low && score <= bound_lo {
+                    self.stats.probcut_cuts += 1;
+                    return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
+                }
+                return Ok(None);
+            }
+            if do_low {
+                let score = if rule.shallow_depth == 0 {
+                    eval
+                } else if let Some(h) = hints.as_mut() {
+                    self.ordering_search_d1_hints(board, state, moves, bound_lo, bound_lo + 1, h)?
+                } else {
+                    self.probcut_shallow(
+                        board,
+                        state,
+                        bound_lo,
+                        rule.shallow_depth,
+                        exact,
+                        strict_probcut,
+                    )?
+                };
+                if score <= bound_lo {
+                    self.stats.probcut_cuts += 1;
+                    return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
+                }
+            }
+            return Ok(None);
+        }
+        // `shallow_depth >= 2` では 0-ply 静的評価に近い側（カット期待度が高い側）から先に検証し、
+        // 逆側への無駄な浅い探索を省きます。
+        let prefer_low = do_low && (!do_high || expected_shallow < 0.5 * (high + low));
+        if prefer_low {
+            let score = self.probcut_shallow(
+                board,
+                state,
+                bound_lo,
+                rule.shallow_depth,
+                exact,
+                strict_probcut,
+            )?;
+            if score <= bound_lo {
+                self.stats.probcut_cuts += 1;
+                return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
+            }
+            if do_high {
+                let score = self.probcut_shallow(
                     board,
                     state,
                     bound_hi - 1,
                     rule.shallow_depth,
                     exact,
                     strict_probcut,
-                )?
-            };
-            if score >= bound_hi {
-                self.stats.probcut_cuts += 1;
-                return Ok(Some(if exact { beta + (beta & 1) } else { beta }));
-            }
-            // `shallow_depth <= 1` で high 側が不成立なら全合法手を評価済みのため `score` は厳密な浅い評価値。
-            // 2 回目の `d = 1` 探索を省き、low 側のマージン条件を保ったまま 1 パスで判定を完結させます。
-            if rule.shallow_depth <= 1 {
-                if try_low && expected_shallow <= low + lower_margin && score <= bound_lo {
+                )?;
+                if score >= bound_hi {
                     self.stats.probcut_cuts += 1;
-                    return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
+                    return Ok(Some(if exact { beta + (beta & 1) } else { beta }));
                 }
-                return Ok(None);
             }
-        }
-        if try_low && expected_shallow <= low + lower_margin {
-            let score = if rule.shallow_depth == 0 {
-                eval
-            } else if rule.shallow_depth == 1
-                && let Some(h) = hints.as_mut()
-            {
-                self.ordering_search_d1_hints(board, state, moves, bound_lo, bound_lo + 1, h)?
-            } else {
-                self.probcut_shallow(
+        } else {
+            if do_high {
+                let score = self.probcut_shallow(
+                    board,
+                    state,
+                    bound_hi - 1,
+                    rule.shallow_depth,
+                    exact,
+                    strict_probcut,
+                )?;
+                if score >= bound_hi {
+                    self.stats.probcut_cuts += 1;
+                    return Ok(Some(if exact { beta + (beta & 1) } else { beta }));
+                }
+            }
+            if do_low {
+                let score = self.probcut_shallow(
                     board,
                     state,
                     bound_lo,
                     rule.shallow_depth,
                     exact,
                     strict_probcut,
-                )?
-            };
-            if score <= bound_lo {
-                self.stats.probcut_cuts += 1;
-                return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
+                )?;
+                if score <= bound_lo {
+                    self.stats.probcut_cuts += 1;
+                    return Ok(Some(if exact { alpha - (alpha & 1) } else { alpha }));
+                }
             }
         }
         Ok(None)

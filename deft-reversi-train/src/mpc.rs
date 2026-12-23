@@ -104,11 +104,13 @@ fn midgame_shallow(depth: u8) -> u8 {
     }
 }
 
-/// 終盤完全読み用の浅い探索深さ（純数式：`e >= 16` で Egaroucid の `e/3` より浅い `e/4` + 偶奇一致）。
+/// 終盤完全読み用の浅い探索深さ（`e <= 15` は 1、`16..=19` は 2/3、`20..=23` は 4/5、`e >= 24` は Egaroucid 式の `e/3` + 偶奇一致）。
 fn exact_shallow(empties: u8) -> u8 {
     match empties {
         ..=15 => 1,
-        e => ((e / 4) & !1) + (e & 1),
+        16..=19 => 2 + (empties & 1),
+        20..=23 => 4 + (empties & 1),
+        e => ((e / 3) & !1) + (e & 1),
     }
 }
 
@@ -1152,12 +1154,13 @@ mod tests {
             (
                 exact_shallow(12),
                 exact_shallow(16),
+                exact_shallow(20),
                 exact_shallow(24),
                 exact_shallow(32),
                 exact_shallow(40),
                 exact_shallow(45)
             ),
-            (1, 4, 6, 8, 10, 11)
+            (1, 2, 4, 8, 10, 12, 15)
         );
         assert_eq!(
             (
