@@ -81,10 +81,38 @@ impl Context {
             end_ordering: [None; 2],
         }
     }
+    /// 現在のステージにおいて中盤の内部ノード（`nws_node` / `search_siblings`）が並列分割を行う最小残り深さを返します。
+    /// ルートノード（`RootSearch::window`）は浅い深さ指定でもルート並列化を維持するため `SPLIT_DEPTH` を使います。
+    pub(super) fn midgame_split_depth(&self) -> u8 {
+        if self.runtime.selective() && !self.runtime.exact_preparation {
+            if self.runtime.threads >= 8 {
+                8
+            } else if self.runtime.threads >= 4 {
+                6
+            } else {
+                SPLIT_DEPTH
+            }
+        } else {
+            SPLIT_DEPTH
+        }
+    }
+    /// 現在のステージにおいて空きワーカー不在時でも事前分割（proactive split）を許可する最小空きマス数を返します。
+    pub(super) fn proactive_split_empties(&self) -> u8 {
+        if self.runtime.selective() && !self.runtime.exact_preparation && self.runtime.threads >= 8
+        {
+            19
+        } else {
+            0
+        }
+    }
     /// 現在のステージにおいて完全読みノードが並列分割を行う最小空きマス数を返します。
     pub(super) fn exact_split_empties(&self) -> u8 {
         if self.runtime.selective() {
-            (super::endgame::LOCAL_END_MAX + 2).max(SPLIT_EMPTIES)
+            if !self.runtime.exact_preparation && self.runtime.threads >= 8 {
+                16
+            } else {
+                (super::endgame::LOCAL_END_MAX + 2).max(SPLIT_EMPTIES)
+            }
         } else {
             self.runtime.split_empties
         }
@@ -858,11 +886,12 @@ impl Context {
             } else if strict_probcut {
                 !cut_node && depth >= 6
             } else if allow_probcut {
-                depth >= SPLIT_DEPTH
+                depth >= self.midgame_split_depth()
             } else {
                 !cut_node && depth >= 6
             };
 
+        let proactive_min_empties = self.proactive_split_empties();
         let mut index = 0usize;
         while index < remaining_count {
             let searched_eldest = tt_move_tried || index > 0;
@@ -870,7 +899,9 @@ impl Context {
                 && searched_eldest
                 && remaining_count - index >= 2
                 && (self.runtime.pool.can_offer(&self.ancestors)
-                    || (exact && self.runtime.pool.open_splits() < PROACTIVE_SPLIT_LIMIT))
+                    || (exact
+                        && empties >= proactive_min_empties
+                        && self.runtime.pool.open_splits() < PROACTIVE_SPLIT_LIMIT))
             {
                 let st = *ensure_state!();
                 let split_line = self.split(
@@ -1750,20 +1781,23 @@ impl Context {
         }
         let count = candidates.len();
         let depth = child_spec.depth + 1;
+        let empties = position.board.empty_count();
         let can_split = self.runtime.parallel
             && self.quality_override == 0
             && child_spec.probcut
             && if child_spec.exact {
-                position.board.empty_count() >= self.exact_split_empties()
+                empties >= self.exact_split_empties()
             } else {
-                depth >= SPLIT_DEPTH
+                depth >= self.midgame_split_depth()
             };
+        let proactive_min_empties = self.proactive_split_empties();
         let mut index = start;
         while index < count {
             if can_split
                 && count - index >= 2
                 && (self.runtime.pool.can_offer(&self.ancestors)
                     || (child_spec.exact
+                        && empties >= proactive_min_empties
                         && self.runtime.pool.open_splits() < PROACTIVE_SPLIT_LIMIT))
             {
                 return self.split(
@@ -1777,7 +1811,14 @@ impl Context {
                 );
             }
             pick_best(candidates, index);
-            let line = self.sibling(position, candidates[index], alpha, beta, child_spec)?;
+            let (line, _) = self.sibling(
+                position,
+                candidates[index],
+                (alpha, beta),
+                child_spec,
+                true,
+                None,
+            )?;
             index += 1;
             if line.score > best.score {
                 best = line;
@@ -1839,14 +1880,17 @@ impl Context {
     }
 
     /// 2 番目以降の手を Null-Window で探索し、窓内（`alpha < score < beta`）に入った場合だけフルウィンドウで再探索します。
+    /// 戻り値は探索結果と、実際に使用した実効 `alpha`（共有 `alpha` が途中で引き上げられた場合は更新後の値、
+    /// すでに `beta` に達して打ち切った場合は `beta`）のペアです。
     pub(super) fn sibling(
         &mut self,
         position: Position,
         candidate: Candidate,
-        alpha: i32,
-        beta: i32,
+        (mut alpha, beta): (i32, i32),
         spec: SearchSpec,
-    ) -> Result<Line, Aborted> {
+        child_cut_node: bool,
+        shared_alpha: Option<&std::sync::atomic::AtomicI32>,
+    ) -> Result<(Line, i32), Aborted> {
         let bit = candidate.square.bit();
         let child_board = position.board.after_known_move(bit, candidate.flips);
         let update_eval = self.child_needs_eval(position.board, spec.exact, true);
@@ -1855,20 +1899,59 @@ impl Context {
         } else {
             None
         };
-        let score = -self.nws_node(child_board, child_state.as_ref(), -alpha - 1, spec, true)?;
+        let mut score = -self.nws_node(
+            child_board,
+            child_state.as_ref(),
+            -alpha - 1,
+            spec,
+            child_cut_node,
+        )?;
         if score > alpha && score < beta {
+            // 並列分割点では、NWS 探索中に他スレッドが `alpha` を引き上げている場合があるため
+            // 高価なフルウィンドウ再探索に入る前に最新の `alpha` を再確認します。
+            // fail-high スコアは下界に過ぎないため、`latest < beta` の間は必ず最新 `alpha` で NWS 再検証します。
+            if let Some(sa) = shared_alpha {
+                let latest = sa.load(Ordering::Acquire);
+                if latest >= beta {
+                    let mut line = Line::leaf(score);
+                    line.actions[0] = Some(candidate.action());
+                    line.len = 1;
+                    return Ok((line, beta));
+                }
+                if latest > alpha {
+                    alpha = latest;
+                    score = -self.nws_node(
+                        child_board,
+                        child_state.as_ref(),
+                        -alpha - 1,
+                        spec,
+                        child_cut_node,
+                    )?;
+                    if score <= alpha || score >= beta {
+                        let mut line = Line::leaf(score);
+                        line.actions[0] = Some(candidate.action());
+                        line.len = 1;
+                        return Ok((line, alpha));
+                    }
+                }
+            }
             if spec.exact
                 && self.runtime.selective()
                 && beta - alpha == 2
                 && (alpha & 1) != 0
             {
-                let score2 =
-                    -self.nws_node(child_board, child_state.as_ref(), -beta, spec, true)?;
+                let score2 = -self.nws_node(
+                    child_board,
+                    child_state.as_ref(),
+                    -beta,
+                    spec,
+                    child_cut_node,
+                )?;
                 if score2 >= beta {
                     let mut line = Line::leaf(score2);
                     line.actions[0] = Some(candidate.action());
                     line.len = 1;
-                    return Ok(line);
+                    return Ok((line, alpha));
                 }
             }
             let next_state = match child_state {
@@ -1884,12 +1967,12 @@ impl Context {
                 -alpha,
                 spec,
             )?;
-            return Ok(Line::prepend(candidate.action(), &child));
+            return Ok((Line::prepend(candidate.action(), &child), alpha));
         }
         let mut line = Line::leaf(score);
         line.actions[0] = Some(candidate.action());
         line.len = 1;
-        Ok(line)
+        Ok((line, alpha))
     }
 
     /// Multi-ProbCut（MPC）：浅い探索結果と回帰モデルを用いて、高い確率でベータカットまたはアルファカットを判定します。
@@ -2452,8 +2535,8 @@ mod tt_tests {
             let reference = eager.node(next, -beta, -alpha, spec).unwrap();
 
             let mut lazy = make_context();
-            let actual = lazy
-                .sibling(position, candidate, alpha, beta, spec)
+            let (actual, _) = lazy
+                .sibling(position, candidate, (alpha, beta), spec, true, None)
                 .unwrap();
             assert_eq!(actual.score, -reference.score);
             assert_eq!(

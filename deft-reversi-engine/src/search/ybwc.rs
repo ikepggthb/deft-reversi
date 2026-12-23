@@ -59,17 +59,43 @@ impl Context {
             candidates[j] = key;
         }
         let remaining_moves = candidates.len();
-        let base_priority = if exact {
-            position.board.empty_count()
+        let empties = position.board.empty_count();
+        let selective_endgame =
+            exact && self.runtime.selective() && !self.runtime.exact_preparation;
+        let high_threads = self.runtime.threads >= 8;
+        let child_cut_node = if selective_endgame { !cut_node } else { true };
+        let base_priority = if exact { empties } else { depth };
+        // All-node（`!cut_node`）は全手探索の確率が高く投機無駄が少ないため、Cut-node より優先します。
+        // 8 スレッド以上の選択終盤では Cut-node に -1 空きマス分のペナルティを与え、直下の All-node（e-1）を親 Cut-node（e）より優先します。
+        let priority = if selective_endgame && high_threads && cut_node {
+            base_priority.saturating_sub(1) << 1
         } else {
-            depth
+            (base_priority << 1) | u8::from(!cut_node)
         };
-        // All-node（`!cut_node`）は全手探索の確率が高く投機無駄が少ないため、同深さの Cut-node より優先します。
-        let priority = (base_priority << 1) | u8::from(!cut_node);
         let max_helpers = if root_bounds.is_some() || beta - alpha > 1 {
-            MAX_HELPERS_ROOT
+            if selective_endgame && high_threads && beta - alpha > 1 {
+                // 幅 2 以上の PV/Root 分割では全候補手を一斉展開せず上位 4 手にスレッドを集中し、
+                // 早期に `alpha` の引き上げや βカットを成立させて後続候補の投機無駄を抑えます。
+                3
+            } else {
+                MAX_HELPERS_ROOT
+            }
         } else if cut_node {
-            MAX_HELPERS_CUT
+            if selective_endgame && high_threads {
+                match empties {
+                    ..=17 => 2,
+                    18..=21 => 3,
+                    _ => 4,
+                }
+            } else {
+                MAX_HELPERS_CUT
+            }
+        } else if selective_endgame && high_threads {
+            match empties {
+                ..=17 => 4,
+                18..=21 => 8,
+                _ => MAX_HELPERS_ALL,
+            }
         } else {
             MAX_HELPERS_ALL
         };
@@ -94,6 +120,7 @@ impl Context {
             exact,
             allow_probcut,
             strict_probcut,
+            child_cut_node,
             cut,
             helper,
             active: AtomicUsize::new(0),
@@ -156,23 +183,27 @@ impl Context {
                 break;
             }
             let candidate = point.candidates[idx];
-            let Ok(line) = self.sibling(
+            let Ok((line, effective_alpha)) = self.sibling(
                 point.position,
                 candidate,
-                alpha,
-                point.beta,
+                (alpha, point.beta),
                 SearchSpec {
                     depth: point.depth,
                     exact: point.exact,
                     probcut: point.allow_probcut,
                     strict_probcut: point.strict_probcut,
                 },
+                point.child_cut_node,
+                Some(&point.alpha),
             ) else {
                 break;
             };
+            if effective_alpha >= point.beta {
+                break;
+            }
             if let Some(bounds) = &point.root_bounds {
                 parallel::lock(bounds)[candidate.square.index() as usize]
-                    .update(line.score, alpha, point.beta);
+                    .update(line.score, effective_alpha, point.beta);
             }
             if line.score > point.best_score.load(Ordering::Acquire) || line.score >= point.beta {
                 let mut best = parallel::lock(&point.best);
@@ -314,6 +345,7 @@ struct Split {
     exact: bool,
     allow_probcut: bool,
     strict_probcut: bool,
+    child_cut_node: bool,
     cut: Arc<Padded<AtomicBool>>,
     helper: Arc<Helper>,
     active: AtomicUsize,
