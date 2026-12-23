@@ -4,6 +4,7 @@
 //! 盤面パターン重みや補助ニューラルネットを学習する `train`、
 //! チェックポイントからモデルを書き出す `export`、モデルの精度を比較する `eval`、
 //! 枝刈り用の ProbCut パラメータを調整する `mpc`、
+//! 局面依存 MPC 倍率モデル（`.sm1`）の教師データを生成・学習する `sm-datagen` / `sm-train`、
 //! モデルと校正パラメータを 1 ファイルにまとめる `pack` の各サブコマンドを提供します。
 
 mod convert;
@@ -15,6 +16,7 @@ mod oriented;
 mod pen;
 mod phase;
 mod rd;
+mod sigma_mult;
 mod train;
 
 use clap::{Parser, Subcommand};
@@ -48,6 +50,10 @@ enum Command {
     Eval(eval::EvalArgs),
     /// モデルの枝刈り用 ProbCut（MPC）パラメータを調整（校正）する。
     Mpc(mpc::MpcArgs),
+    /// 局面依存 MPC 倍率モデル（`.sm1`）向けの `.smd` 学習シャードを生成する。
+    SmDatagen(sigma_mult::DatagenArgs),
+    /// `.smd` / `positions.tsv` から局面依存 MPC 倍率モデル（`.sm1`）を学習・評価する。
+    SmTrain(sigma_mult::TrainArgs),
     /// モデルと ProbCut 校正パラメータを 1 ファイルにまとめて書き出す。
     Pack(mpc::PackArgs),
     /// 序盤のユニーク正規形局面を全展開し、末端探索＋ボトムアップ伝播で `.dgen` と 8 手目シードを生成する。
@@ -66,6 +72,8 @@ fn main() {
         Command::Export(args) => train::export(&args),
         Command::Eval(args) => eval::run(args),
         Command::Mpc(args) => mpc::run(args),
+        Command::SmDatagen(args) => sigma_mult::run_datagen(args),
+        Command::SmTrain(args) => sigma_mult::run_train(args),
         Command::Pack(args) => mpc::pack(args),
         Command::GenerateOpening(args) => datagen::run_generate_opening(args),
         Command::GenerateSelfplay(args) => datagen::run_generate_selfplay(args),

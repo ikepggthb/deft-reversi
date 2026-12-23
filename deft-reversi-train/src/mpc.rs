@@ -105,7 +105,7 @@ fn midgame_shallow(depth: u8) -> u8 {
 }
 
 /// 終盤完全読み用の浅い探索深さ（`e <= 15` は 1、`16..=19` は 2/3、`20..=23` は 4/5、`e >= 24` は Egaroucid 式の `e/3` + 偶奇一致）。
-fn exact_shallow(empties: u8) -> u8 {
+pub(crate) fn exact_shallow(empties: u8) -> u8 {
     match empties {
         ..=15 => 1,
         16..=19 => 2 + (empties & 1),
@@ -169,6 +169,8 @@ pub struct Calibration {
     pub stages: Vec<u8>,
     pub sigmas: Sigmas,
     pub rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_sha256: Option<String>,
 }
 
 /// エンジンの各選択性ステージの信頼確率（%）。
@@ -298,7 +300,12 @@ pub fn run(args: MpcArgs) -> Result<()> {
     if !args.fit_only {
         measure(&args, &positions_path)?;
     }
-    let positions = read_positions(&positions_path)?.1;
+    let (settings_header, positions) = read_positions(&positions_path)?;
+    let model_sha256 = settings_header
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("model_sha256="))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let samples = pairs(&positions);
     let midgame_all = midgame_cells(&positions);
     let formula = ExactFormula::fit(&positions)?;
@@ -322,6 +329,7 @@ pub fn run(args: MpcArgs) -> Result<()> {
             stages: stage_percents(),
             sigmas,
             rules: rules.clone(),
+            model_sha256,
         })?,
     )?;
     println!(
@@ -1196,6 +1204,7 @@ mod tests {
             stages: stage_percents(),
             sigmas: ProbCutSigmas::NORMAL.into(),
             rules: Vec::new(),
+            model_sha256: None,
         };
         let text = serde_json::to_string(&c).unwrap();
         let back: Calibration = serde_json::from_str(&text).unwrap();
