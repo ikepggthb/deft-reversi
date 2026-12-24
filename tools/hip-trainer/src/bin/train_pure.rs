@@ -208,6 +208,9 @@ struct Args {
     /// Skip GPU training and only fit/export Ord-1/2/3 heads onto an existing model.dpr2.
     #[arg(long)]
     fit_ordering_only: Option<PathBuf>,
+    /// Optional warm-start OPN4 `.dpr2` checkpoint (for Stage-2 fine-tuning after pretraining).
+    #[arg(long)]
+    init_from: Option<PathBuf>,
 }
 
 fn rotate_coord(coord: u8, rot: usize) -> u8 {
@@ -804,7 +807,30 @@ fn main() {
         files.len(), total_train_records, args.epochs
     );
 
-    let (init_emb, init_heads) = init_weights(cfg, args.seed);
+    let (init_emb, init_heads) = if let Some(init_path) = &args.init_from {
+        let bytes = fs::read(init_path).expect("read --init-from model");
+        let base_model = Model::from_bytes(&bytes).expect("parse --init-from model");
+        let net = base_model
+            .pattern()
+            .pure_nnue()
+            .expect("--init-from model is not OPN4");
+        assert_eq!(
+            net.config(),
+            cfg,
+            "--init-from config mismatch: loaded={:?} requested={:?}",
+            net.config(),
+            cfg
+        );
+        let emb = net.embeddings_f32();
+        let mut heads = Vec::with_capacity(PHASE_COUNT * cfg.head_len());
+        for h in net.raw_heads() {
+            heads.extend_from_slice(h);
+        }
+        eprintln!("Warm-starting OPN4 weights from {}", init_path.display());
+        (emb, heads)
+    } else {
+        init_weights(cfg, args.seed)
+    };
     let st = unsafe {
         pure_nnue_create(
             arch_id, main_dim as i32, skip_dim as i32, args.buckets as i32, i32::from(args.film),

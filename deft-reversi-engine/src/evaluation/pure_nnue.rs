@@ -222,6 +222,28 @@ impl PureNnueNetwork {
         self.cfg
     }
 
+    pub fn raw_heads(&self) -> &[Vec<f32>] {
+        &self.raw_heads
+    }
+
+    pub fn embeddings_f32(&self) -> Vec<f32> {
+        let cfg = self.cfg;
+        let stride = cfg.stride();
+        let total_states = cfg.n_buckets * OPN4_STATES;
+        let src = self.embeddings.as_slice();
+        let mut out = vec![0.0f32; total_states * stride];
+        for st in 0..total_states {
+            let off = st * stride;
+            for k in 0..cfg.main_dim {
+                out[off + k] = f32::from(src[off + k]) / 256.0;
+            }
+            for k in cfg.main_dim..stride {
+                out[off + k] = f32::from(src[off + k]) / 128.0;
+            }
+        }
+        out
+    }
+
     pub fn set_ordering_head(&mut self, head: EndgameOrderingHead) {
         self.ordering_head = head;
     }
