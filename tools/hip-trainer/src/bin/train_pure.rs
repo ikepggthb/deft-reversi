@@ -1,8 +1,9 @@
 use clap::{Parser, ValueEnum};
 use deft_reversi_engine::{
-    Board, EndgameOrderingHead, MOBILITY_WEIGHT_COUNT, Model, OPN4_SECOND, OPN4_STATES,
-    PHASE_COUNT, PatternModel, PureNnueConfig, PureNnueNetwork,
+    Board, EndgameOrderingHead, MOBILITY_WEIGHT_COUNT, Model, OPN4_STATES, PHASE_COUNT,
+    PatternModel, PureNnueConfig, PureNnueNetwork,
 };
+const OPN4_PAT_SLOT: [usize; 14] = [0, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1];
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::{
     f64::consts::PI,
@@ -90,7 +91,13 @@ struct PureNnueState {
 }
 
 unsafe extern "C" {
-    fn pure_nnue_head_len(main_dim: i32, skip_dim: i32, use_film: i32) -> i32;
+    fn pure_nnue_head_len(
+        main_dim: i32,
+        skip_dim: i32,
+        use_film: i32,
+        n_slots: i32,
+        w2_dim: i32,
+    ) -> i32;
     fn pure_nnue_upload_tables(
         pat_nsq: *const u8,
         pat_coords: *const u8,
@@ -102,6 +109,8 @@ unsafe extern "C" {
         skip_dim: i32,
         n_buckets: i32,
         use_film: i32,
+        n_slots: i32,
+        w2_dim: i32,
         weight_count: u32,
         block_cap: u32,
         batch_size: u32,
@@ -143,6 +152,10 @@ struct Args {
     buckets: usize,
     #[arg(long)]
     film: bool,
+    #[arg(long, default_value_t = 1)]
+    slots: usize,
+    #[arg(long, default_value_t = 16)]
+    w2: usize,
     #[arg(long)]
     data: Option<PathBuf>,
     #[arg(long)]
@@ -291,17 +304,17 @@ fn init_weights(cfg: PureNnueConfig, seed: u64) -> (Vec<f32>, Vec<f32>) {
     let mut heads = vec![0.0f32; PHASE_COUNT * hlen];
     let w2_in = cfg.w2_in();
     let w2_s = (2.0 / w2_in as f32).sqrt();
-    let out_s = (2.0 / (4 * OPN4_SECOND) as f32).sqrt();
+    let out_s = (2.0 / (4 * cfg.w2_dim) as f32).sqrt();
     for p in 0..PHASE_COUNT {
         let h = &mut heads[p * hlen..(p + 1) * hlen];
-        for i in 0..(3 * cfg.main_dim) {
+        for i in 0..(cfg.n_slots * 3 * cfg.main_dim) {
             h[i] = rng.gen_range(-0.05..0.05);
         }
-        for i in 0..cfg.main_dim {
+        for i in 0..(cfg.n_slots * cfg.main_dim) {
             h[cfg.off_b1() + i] = 0.5;
         }
         if cfg.use_film {
-            for i in 0..cfg.main_dim {
+            for i in 0..(cfg.n_slots * cfg.main_dim) {
                 h[cfg.off_gamma() + i] = 1.0;
             }
         }
@@ -481,38 +494,46 @@ fn build_exported_model(
                 let mob_idx = 64 + my_m as usize - opp_m as usize;
                 let g = deft_reversi_engine::global_inputs(&b);
                 let gf = [g[0] as f64 / 127.0, g[1] as f64 / 127.0, g[2] as f64 / 127.0];
-                let mut pw = vec![[0.0f64; 32]; 4];
+                let mut pw = vec![[0.0f64; 64]; 4];
                 let mut skip_sum = [0.0f64; 8];
                 let mut pat_off = 0usize;
-                let mut acc = vec![[0.0f64; 64]; 4];
+                let mut acc = vec![[[0.0f64; 64]; 2]; 4];
                 for p in 0..14 {
+                    let slot = if cfg.n_slots == 1 { 0 } else { OPN4_PAT_SLOT[p] };
                     for r in 0..4 {
                         let st = bkt_off + pat_off + idx[p * 4 + r];
                         let base = st * stride;
-                        for k in 0..cfg.main_dim { acc[r][k] += shrunk_emb[base + k] as f64; }
+                        for k in 0..cfg.main_dim { acc[r][slot][k] += shrunk_emb[base + k] as f64; }
                         for k in 0..cfg.skip_dim { skip_sum[k] += shrunk_emb[base + cfg.main_dim + k] as f64; }
                     }
                     pat_off += sizes[p];
                 }
                 for r in 0..4 {
-                    let mut pre = [0.0f64; 64];
-                    for k in 0..cfg.main_dim {
-                        let bk = hh[cfg.off_b1() + k] as f64
-                            + gf[0] * hh[k] as f64
-                            + gf[1] * hh[cfg.main_dim + k] as f64
-                            + gf[2] * hh[2 * cfg.main_dim + k] as f64;
-                        let gm = if cfg.use_film { hh[cfg.off_gamma() + k] as f64 } else { 1.0 };
-                        pre[k] = (acc[r][k] * gm + bk).clamp(0.0, 1.0);
+                    for slot in 0..cfg.n_slots {
+                        let mut pre = [0.0f64; 64];
+                        let w1_base = slot * 3 * cfg.main_dim;
+                        for k in 0..cfg.main_dim {
+                            let bk = hh[cfg.off_b1() + slot * cfg.main_dim + k] as f64
+                                + gf[0] * hh[w1_base + k] as f64
+                                + gf[1] * hh[w1_base + cfg.main_dim + k] as f64
+                                + gf[2] * hh[w1_base + 2 * cfg.main_dim + k] as f64;
+                            let gm = if cfg.use_film { hh[cfg.off_gamma() + slot * cfg.main_dim + k] as f64 } else { 1.0 };
+                            pre[k] = (acc[r][slot][k] * gm + bk).clamp(0.0, 1.0);
+                        }
+                        for j in 0..cfg.pw_dim() {
+                            pw[r][slot * cfg.pw_dim() + j] = pre[j] * pre[j + cfg.pw_dim()];
+                        }
                     }
-                    for j in 0..cfg.pw_dim() { pw[r][j] = pre[j] * pre[j + cfg.pw_dim()]; }
                 }
                 let mut nn = hh[cfg.off_bias()] as f64;
+                let slot_pw = cfg.slot_pw();
+                let w2_dim = cfg.w2_dim;
                 for r in 0..4 {
-                    for j in 0..OPN4_SECOND {
+                    for j in 0..w2_dim {
                         let mut p2 = hh[cfg.off_b2() + j] as f64;
                         for d in 0..4 {
-                            for s in 0..cfg.pw_dim() {
-                                p2 += pw[(d + r) & 3][s] * hh[cfg.off_w2() + (d * cfg.pw_dim() + s) * OPN4_SECOND + j] as f64;
+                            for s in 0..slot_pw {
+                                p2 += pw[(d + r) & 3][s] * hh[cfg.off_w2() + (d * slot_pw + s) * w2_dim + j] as f64;
                             }
                         }
                         let c = p2.clamp(0.0, 1.0);
@@ -689,7 +710,8 @@ fn main() {
     let args = Args::parse();
     fs::create_dir_all(&args.out_dir).unwrap();
     let (arch_id, main_dim, skip_dim) = args.arch.id_and_dims();
-    let cfg = PureNnueConfig::new(main_dim, skip_dim, args.buckets, args.film);
+    let cfg = PureNnueConfig::new(main_dim, skip_dim, args.buckets, args.film)
+        .with_extensions(args.w2, args.slots);
     cfg.validate().expect("invalid OPN4 config");
 
     if let Some(model_path) = &args.fit_ordering_only {
@@ -724,7 +746,15 @@ fn main() {
 
     let data_dir = args.data.as_ref().expect("--data is required");
     let (pat_nsq, pat_coords, pat_offsets, pat_sizes) = build_tables();
-    let hlen_gpu = unsafe { pure_nnue_head_len(main_dim as i32, skip_dim as i32, i32::from(args.film)) } as usize;
+    let hlen_gpu = unsafe {
+        pure_nnue_head_len(
+            main_dim as i32,
+            skip_dim as i32,
+            i32::from(args.film),
+            args.slots as i32,
+            args.w2 as i32,
+        )
+    } as usize;
     assert_eq!(hlen_gpu, cfg.head_len(), "GPU/CPU head_len mismatch!");
     assert_eq!(unsafe { pure_nnue_upload_tables(pat_nsq.as_ptr(), pat_coords.as_ptr(), pat_offsets.as_ptr()) }, 0);
 
@@ -769,8 +799,8 @@ fn main() {
     }
     let total_train_records: u64 = files.iter().map(|(_, _, n)| *n).sum();
     eprintln!(
-        "PureNNUE {:?} (main={} skip={} stride={}B bkt={} film={} head_len={}): {} phases, {} train records/epoch, {} epochs",
-        args.arch, main_dim, skip_dim, cfg.stride(), args.buckets, args.film, cfg.head_len(),
+        "PureNNUE {:?} (main={} skip={} stride={}B bkt={} film={} slots={} w2={} head_len={}): {} phases, {} train records/epoch, {} epochs",
+        args.arch, main_dim, skip_dim, cfg.stride(), args.buckets, args.film, args.slots, args.w2, cfg.head_len(),
         files.len(), total_train_records, args.epochs
     );
 
@@ -778,6 +808,7 @@ fn main() {
     let st = unsafe {
         pure_nnue_create(
             arch_id, main_dim as i32, skip_dim as i32, args.buckets as i32, i32::from(args.film),
+            args.slots as i32, args.w2 as i32,
             OPN4_STATES as u32, args.block_records as u32, args.batch as u32,
             args.emb_decay, args.decay, args.l2, args.huber_delta,
             init_emb.as_ptr(), init_heads.as_ptr(), init_bias.as_ptr(),
@@ -929,8 +960,8 @@ fn main() {
                 for (b, &(b_mae, b_rmse, cnt)) in stats.iter().enumerate() {
                     sum_abs += b_mae * cnt as f64;
                     sum_n += cnt;
-                    if cnt > 0 && b_mae + 1e-4 < best_mae[b] {
-                        best_mae[b] = b_mae;
+                    if (cnt > 0 && b_mae + 1e-4 < best_mae[b]) || best_emb[b].is_empty() {
+                        if cnt > 0 { best_mae[b] = b_mae; }
                         best_ep[b] = ep + 1;
                         best_emb[b] = emb_s[b * b_floats..(b + 1) * b_floats].to_vec();
                         for p in 0..PHASE_COUNT {
