@@ -13,6 +13,7 @@ mod pattern;
 mod pen;
 pub mod plan_a;
 pub mod plan_b;
+pub mod pure_nnue;
 use crate::Board;
 use pattern::definition::{
     FEATURE_COORD, N_PATTERNS, NN_OFFSETS, NN_PATTERN_MAP, NN_TABLE_SIZES, PATTERN_OFFSETS,
@@ -283,6 +284,7 @@ pub struct PatternModel {
     oriented: Option<Arc<oriented::OrientedNetwork>>,
     plan_a: Option<Arc<plan_a::PlanANetwork>>,
     plan_b: Option<Arc<plan_b::PlanBNetwork>>,
+    pure_nnue: Option<Arc<pure_nnue::PureNnueNetwork>>,
 }
 /// 1 フェーズ分の線形評価パラメータ（パターン重み・モビリティ重み・バイアス）です。
 #[derive(Clone)]
@@ -391,6 +393,7 @@ impl PatternModel {
             oriented: None,
             plan_a: None,
             plan_b: None,
+            pure_nnue: None,
         })
     }
     /// 60 フェーズ分の補助ニューラルネットをモデルに付加します。
@@ -470,6 +473,7 @@ impl PatternModel {
             || self.oriented.is_some()
             || self.plan_a.is_some()
             || self.plan_b.is_some()
+            || self.pure_nnue.is_some()
     }
     pub fn oriented(&self) -> Option<&oriented::OrientedNetwork> {
         self.oriented.as_deref()
@@ -479,6 +483,9 @@ impl PatternModel {
     }
     pub fn plan_b(&self) -> Option<&plan_b::PlanBNetwork> {
         self.plan_b.as_deref()
+    }
+    pub fn pure_nnue(&self) -> Option<&pure_nnue::PureNnueNetwork> {
+        self.pure_nnue.as_deref()
     }
     /// Plan A Final (`OPA4`) 純 NNUE モデルを構築します（60 フェーズ線形表なし・コンパクト v6）。
     pub fn from_plan_a(
@@ -503,6 +510,7 @@ impl PatternModel {
             oriented: None,
             plan_a: Some(Arc::new(network)),
             plan_b: None,
+            pure_nnue: None,
         })
     }
     /// Plan B Final (`OPB5`) 純 NNUE モデルを構築します（60 フェーズ線形表なし・コンパクト v6）。
@@ -528,6 +536,33 @@ impl PatternModel {
             oriented: None,
             plan_a: None,
             plan_b: Some(Arc::new(network)),
+            pure_nnue: None,
+        })
+    }
+    /// 基礎の純 NNUE (`OPN4`) モデルを構築します（60 フェーズ線形表なし・コンパクト v6）。
+    pub fn from_pure_nnue(
+        mobility: &[[i16; 128]],
+        bias: &[i16],
+        network: pure_nnue::PureNnueNetwork,
+    ) -> Result<Self, &'static str> {
+        if mobility.len() != PHASE_COUNT || bias.len() != PHASE_COUNT {
+            return Err("PureNNUE requires 60 phases");
+        }
+        let meta: Vec<PhaseMeta> = (0..PHASE_COUNT)
+            .map(|p| PhaseMeta {
+                mobility: mobility[p],
+                bias: bias[p],
+            })
+            .collect();
+        Ok(Self {
+            flat_weights: Arc::new(HugeSlice::empty()),
+            phase_meta: meta.into(),
+            has_linear: false,
+            pen: None,
+            oriented: None,
+            plan_a: None,
+            plan_b: None,
+            pure_nnue: Some(Arc::new(network)),
         })
     }
     pub fn with_ordering_head(mut self, head: globals11::EndgameOrderingHead) -> Self {
@@ -535,6 +570,8 @@ impl PatternModel {
             Arc::make_mut(pa).set_ordering_head(head);
         } else if let Some(pb) = &mut self.plan_b {
             Arc::make_mut(pb).set_ordering_head(head);
+        } else if let Some(pn) = &mut self.pure_nnue {
+            Arc::make_mut(pn).set_ordering_head(head);
         }
         self
     }
@@ -583,6 +620,7 @@ impl PatternModel {
             oriented: None,
             plan_a: None,
             plan_b: None,
+            pure_nnue: None,
         }
     }
     /// 手番側から見た `board` の静的評価値（石差単位、-64..=64）を返します。
@@ -691,6 +729,18 @@ impl PatternModel {
         let opp_m = opponent_moves.count_ones();
         let meta = &self.phase_meta[phase];
         let mob_idx = 64 + my_m as usize - opp_m as usize;
+        if let Some(net) = &self.pure_nnue {
+            // SAFETY: 合法手数は最大 33 のため `mob_idx` は常に `0..128` に収まります。
+            let base =
+                i32::from(meta.bias) + i32::from(unsafe { *meta.mobility.get_unchecked(mob_idx) });
+            let idx: &[u16; FEATURE_COUNT] = indices[..FEATURE_COUNT].try_into().unwrap();
+            return base
+                + if use_pen {
+                    net.evaluate(phase, board, idx, my_m, opp_m)
+                } else {
+                    net.evaluate_ordering(phase, board, idx, my_m, opp_m)
+                };
+        }
         if let Some(net) = &self.plan_a {
             // SAFETY: 合法手数は最大 33 のため `mob_idx` は常に `0..128` に収まります。
             let base =
@@ -779,7 +829,7 @@ impl PatternModel {
     /// ネットワークを持たない場合は 1 です。[`Model::write_to`](crate::Model::write_to) で較正データを末尾に書くと
     /// バージョン 1 はバージョン 2 になります。
     pub(crate) fn version(&self) -> u32 {
-        if self.plan_a.is_some() || self.plan_b.is_some() {
+        if self.pure_nnue.is_some() || self.plan_a.is_some() || self.plan_b.is_some() {
             return 6;
         }
         if self.oriented.is_some() {
@@ -893,10 +943,14 @@ impl PatternModel {
             oriented: None,
             plan_a: None,
             plan_b: None,
+            pure_nnue: None,
         })
     }
-    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`、5 では `OPN1`、6 では `OPA4`/`OPB5`）とネットワークを書き出します。
+    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`、5 では `OPN1`、6 では `OPN4`/`OPA4`/`OPB5`）とネットワークを書き出します。
     pub(crate) fn write_pen(&self, mut out: impl Write) -> io::Result<()> {
+        if let Some(net) = &self.pure_nnue {
+            return net.write(&mut out);
+        }
         if let Some(net) = &self.plan_a {
             return net.write(&mut out);
         }
@@ -926,6 +980,10 @@ impl PatternModel {
         if version == 6 {
             let mut tag = [0u8; 4];
             input.read_exact(&mut tag)?;
+            if &tag == pure_nnue::OPN4_TAG {
+                self.pure_nnue = Some(Arc::new(pure_nnue::PureNnueNetwork::read(&mut input)?));
+                return Ok(self);
+            }
             if &tag == plan_a::PA_TAG {
                 self.plan_a = Some(Arc::new(plan_a::PlanANetwork::read(&mut input)?));
                 return Ok(self);
@@ -936,7 +994,7 @@ impl PatternModel {
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "unsupported DPR2 v6 neural network tag (expected OPA4 or OPB5)",
+                "unsupported DPR2 v6 neural network tag (expected OPN4, OPA4, or OPB5)",
             ));
         }
         if version == 5 {
@@ -1026,6 +1084,7 @@ impl PatternModel {
             oriented: None,
             plan_a: None,
             plan_b: None,
+            pure_nnue: None,
         })
     }
 }

@@ -74,6 +74,7 @@ pub use {
         pattern_table_sizes,
         plan_a::{PA_BUCKETS, PA_EMB_DIM, PA_HEAD_LEN, PA_STATES, PlanANetwork},
         plan_b::{PB_BUCKETS, PB_EMB_DIM, PB_HEAD_LEN, PB_STATES, PlanBNetwork},
+        pure_nnue::{OPN4_SECOND, OPN4_STATES, PureNnueConfig, PureNnueNetwork},
     },
     search::{ProbCutRule, ProbCutSigmas},
 };
