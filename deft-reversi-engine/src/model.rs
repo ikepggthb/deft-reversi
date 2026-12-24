@@ -93,6 +93,12 @@ impl Model {
         let (pattern, _, _) = read_weights(&bytes)?;
         Ok(Self::from_pattern(pattern))
     }
+    /// 既存の較正データ・`sigma_mult` を保持したまま、OPN4 の終盤軽量オーダリング専用 16ch ネットを差し替えます。
+    #[cfg(feature = "tuning")]
+    pub fn with_ord16(mut self, ord16: Option<crate::evaluation::pure_nnue::EndgameOrd16>) -> Self {
+        self.pattern = self.pattern.with_ord16(ord16);
+        self
+    }
     /// モデルが ProbCut 較正データを保持しているかを返します。
     pub fn has_calibration(&self) -> bool {
         self.calibration.is_some()

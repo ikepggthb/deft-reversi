@@ -1,6 +1,7 @@
 use clap::{Parser, ValueEnum};
 use deft_reversi_engine::{
-    Board, EndgameOrderingHead, MOBILITY_WEIGHT_COUNT, Model, OPN4_STATES, PHASE_COUNT,
+    Board, EndgameOrd16, EndgameOrderingHead, MOBILITY_WEIGHT_COUNT, Model, OPN4_ORD16_DIM,
+    OPN4_ORD16_HEAD_LEN, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES, OPN4_STATES, PHASE_COUNT,
     PatternModel, PureNnueConfig, PureNnueNetwork,
 };
 const OPN4_PAT_SLOT: [usize; 14] = [0, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1];
@@ -97,6 +98,7 @@ unsafe extern "C" {
         use_film: i32,
         n_slots: i32,
         w2_dim: i32,
+        shared_skip: i32,
     ) -> i32;
     fn pure_nnue_upload_tables(
         pat_nsq: *const u8,
@@ -111,6 +113,7 @@ unsafe extern "C" {
         use_film: i32,
         n_slots: i32,
         w2_dim: i32,
+        shared_skip: i32,
         weight_count: u32,
         block_cap: u32,
         batch_size: u32,
@@ -120,6 +123,7 @@ unsafe extern "C" {
         huber_delta: f32,
         h_init_emb: *const f32,
         h_init_heads: *const f32,
+        h_init_mob: *const f32,
         h_init_bias: *const f32,
     ) -> *mut PureNnueState;
     fn pure_nnue_reset_epoch_stats(s: *mut PureNnueState) -> i32;
@@ -146,7 +150,7 @@ unsafe extern "C" {
 
 #[derive(Parser, Debug)]
 struct Args {
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, default_value_t = ArchChoice::P3)]
     arch: ArchChoice,
     #[arg(long, default_value_t = 6)]
     buckets: usize,
@@ -156,6 +160,12 @@ struct Args {
     slots: usize,
     #[arg(long, default_value_t = 16)]
     w2: usize,
+    /// Shared pre-clamp linear skip over all `main_dim` accumulator channels (requires `skip_dim == 0`).
+    #[arg(long)]
+    shared_skip: bool,
+    /// Train a dedicated EndgameOrd16 1-layer ordering NN (stones 40..=63) and attach to this OPN4 `.dpr2`.
+    #[arg(long)]
+    train_ord16: Option<PathBuf>,
     #[arg(long)]
     data: Option<PathBuf>,
     #[arg(long)]
@@ -330,8 +340,9 @@ fn init_weights(cfg: PureNnueConfig, seed: u64) -> (Vec<f32>, Vec<f32>) {
         for i in cfg.off_out()..cfg.off_skip_w() {
             h[i] = rng.gen_range(-out_s..out_s);
         }
+        let skip_s = if cfg.shared_skip { 0.05 } else { 0.1 };
         for i in cfg.off_skip_w()..cfg.off_bias() {
-            h[i] = rng.gen_range(-0.1..0.1);
+            h[i] = rng.gen_range(-skip_s..skip_s);
         }
         h[cfg.off_bias()] = 0.0;
     }
@@ -543,7 +554,14 @@ fn build_exported_model(
                         nn += c * c * hh[cfg.off_out() + j] as f64;
                     }
                 }
-                for k in 0..cfg.skip_dim { nn += skip_sum[k] * hh[cfg.off_skip_w() + k] as f64; }
+                if cfg.shared_skip {
+                    for k in 0..cfg.main_dim {
+                        let a_sum = acc[0][0][k] + acc[1][0][k] + acc[2][0][k] + acc[3][0][k];
+                        nn += a_sum * hh[cfg.off_skip_w() + k] as f64;
+                    }
+                } else {
+                    for k in 0..cfg.skip_dim { nn += skip_sum[k] * hh[cfg.off_skip_w() + k] as f64; }
+                }
                 let fp32_pred = (f64::from(bias_i16[q]) / 128.0 + f64::from(mob_i16[q][mob_idx]) / 128.0 + nn).clamp(-64.0, 64.0);
                 let int_pred = f64::from(pat.evaluate_f32(&b));
                 max_diff = max_diff.max((fp32_pred - int_pred).abs());
@@ -709,12 +727,398 @@ fn fit_and_write_ordering_variants(base_model: &Model, data: &Path, out_dir: &Pa
     }
 }
 
+fn train_ord16_mode(args: &Args, base_path: &Path) {
+    let data_dir = args.data.as_ref().expect("--data is required for --train-ord16");
+    let base_bytes = fs::read(base_path).expect("read --train-ord16 base model");
+    let base_model = Model::from_bytes(&base_bytes).expect("parse --train-ord16 base model");
+    let base_pat = base_model.pattern();
+    assert!(base_pat.pure_nnue().is_some(), "--train-ord16 base model must be OPN4");
+    let (_, mob_f32, bias_f32) = base_pat.export_linear_f32();
+
+    let (pat_nsq, pat_coords, pat_offsets, pat_sizes) = build_tables();
+    let hlen_gpu = unsafe { pure_nnue_head_len(OPN4_ORD16_DIM as i32, 0, 0, 1, 0, 1) } as usize;
+    assert_eq!(hlen_gpu, OPN4_ORD16_HEAD_LEN, "GPU/CPU Ord16 head_len mismatch!");
+    assert_eq!(
+        unsafe { pure_nnue_upload_tables(pat_nsq.as_ptr(), pat_coords.as_ptr(), pat_offsets.as_ptr()) },
+        0
+    );
+
+    let (raw_lo, raw_hi) = parse_stones(&args.stones);
+    let s_lo = raw_lo.max((OPN4_ORD16_PHASE_START + 4) as u8);
+    let s_hi = raw_hi.min(63);
+    assert!(s_lo <= s_hi, "no endgame stones in {s_lo}..={s_hi}");
+
+    let max_groups = args.groups.clamp(1, 16);
+    let mut files: Vec<(u8, File, u64)> = Vec::new();
+    let mut trained = Vec::new();
+    let mut cal_samples: [Vec<(Board, i8)>; PHASE_COUNT] = std::array::from_fn(|_| Vec::new());
+    let mut tmp_buf = Vec::new();
+
+    for s in s_lo..=s_hi {
+        let path = rd_path(data_dir, s, "train");
+        if !path.exists() { continue; }
+        let n = rd_count(&path).min(args.limit.unwrap_or(u64::MAX));
+        if n == 0 { continue; }
+        let mut f = File::open(&path).unwrap();
+        let p = (s - 4) as usize;
+        let target_cal = args.bias_cal_samples.max(256).min(n as usize);
+        let chunks = 16usize.min(target_cal);
+        let per_chunk = target_cal.div_ceil(chunks);
+        for c in 0..chunks {
+            let start = if chunks > 1 && (n as usize) > per_chunk {
+                ((n as usize - per_chunk) * c) / (chunks - 1)
+            } else { 0 } as u64;
+            let take = per_chunk.min((n - start) as usize);
+            for r in rd_read_slice(&mut f, start, take, &mut tmp_buf) {
+                if args.bias_cal_samples > 0 && cal_samples[p].len() < args.bias_cal_samples {
+                    if let Some(b) = Board::from_bits(r.player, r.opponent) {
+                        cal_samples[p].push((b, r.value));
+                    }
+                }
+            }
+        }
+        trained.push(p);
+        files.push((s, f, n));
+    }
+    let total_train_records: u64 = files.iter().map(|(_, _, n)| *n).sum();
+    eprintln!(
+        "EndgameOrd16 (16ch 1-layer SCReLU + 16ch shared skip, 1 bucket, frozen mob+bias from {}): stones {}..={}, {} phases, {} records/ep, {} epochs",
+        base_path.display(), s_lo, s_hi, files.len(), total_train_records, args.epochs
+    );
+
+    let mut rng = StdRng::seed_from_u64(args.seed ^ 0x4f31_3641_u64);
+    let mut init_emb = vec![0.0f32; OPN4_STATES * OPN4_ORD16_DIM];
+    for x in &mut init_emb { *x = rng.gen_range(-0.02f32..0.02f32); }
+    let mut init_heads = vec![0.0f32; PHASE_COUNT * OPN4_ORD16_HEAD_LEN];
+    let out_s = (2.0 / (4 * OPN4_ORD16_DIM) as f32).sqrt();
+    for p in 0..PHASE_COUNT {
+        let h = &mut init_heads[p * OPN4_ORD16_HEAD_LEN..(p + 1) * OPN4_ORD16_HEAD_LEN];
+        for i in 0..(3 * OPN4_ORD16_DIM) { h[i] = rng.gen_range(-0.05..0.05); }
+        for i in 0..OPN4_ORD16_DIM {
+            h[3 * OPN4_ORD16_DIM + i] = 0.5;
+            h[4 * OPN4_ORD16_DIM + i] = rng.gen_range(-out_s..out_s);
+            h[5 * OPN4_ORD16_DIM + i] = rng.gen_range(-0.05..0.05);
+        }
+        h[OPN4_ORD16_HEAD_LEN - 1] = 0.0;
+    }
+
+    let st = unsafe {
+        pure_nnue_create(
+            0, OPN4_ORD16_DIM as i32, 0, 1, 0, 1, 0, 1,
+            OPN4_STATES as u32, args.block_records as u32, args.batch as u32,
+            args.emb_decay, args.decay, args.l2, args.huber_delta,
+            init_emb.as_ptr(), init_heads.as_ptr(), mob_f32.as_ptr(), bias_f32.as_ptr(),
+        )
+    };
+    assert!(!st.is_null());
+    drop(init_emb);
+    drop(init_heads);
+
+    // Load validation samples per phase for endgame evaluation (e1..=24).
+    let mut val_by_phase: Vec<Vec<(Board, i8)>> = vec![Vec::new(); PHASE_COUNT];
+    if let Some(val_dir) = &args.val_data {
+        let mut vbuf = Vec::new();
+        for s in s_lo..=s_hi {
+            let p = rd_path(val_dir, s, &args.val_split);
+            if !p.exists() { continue; }
+            let n = rd_count(&p) as usize;
+            let take = args.val_limit.map_or(n, |l| l.min(n));
+            if take == 0 { continue; }
+            let mut f = File::open(&p).unwrap();
+            let ph = (s - 4) as usize;
+            for r in rd_read_slice(&mut f, 0, take, &mut vbuf) {
+                if let Some(b) = Board::from_bits(r.player, r.opponent) {
+                    val_by_phase[ph].push((b, r.value));
+                }
+            }
+        }
+    }
+
+    let sizes = deft_reversi_engine::pattern_table_sizes();
+    let eval_ord16_set = |model: &Model, phases: std::ops::RangeInclusive<usize>| -> (f64, f64, usize) {
+        let pat = model.pattern();
+        let net = pat.pure_nnue().unwrap();
+        let mut ord_abs = 0.0f64;
+        let mut full_abs = 0.0f64;
+        let mut cnt = 0usize;
+        for ph in phases {
+            for &(b, t) in &val_by_phase[ph] {
+                let my_m = b.legal_moves().len() as u32;
+                let opp_m = Board::from_bits(b.opponent_bits(), b.player_bits()).unwrap().legal_moves().len() as u32;
+                let mob_idx = 64 + my_m as usize - opp_m as usize;
+                let base = f64::from(bias_f32[ph]) + f64::from(mob_f32[ph * MOBILITY_WEIGHT_COUNT + mob_idx]);
+                let feats = deft_reversi_engine::Features::of(&b);
+                let mut idx = [0u16; 56];
+                let mut off = 0u32;
+                for p in 0..14 {
+                    for r in 0..4 { idx[p * 4 + r] = (feats.patterns[p * 4 + r] - off) as u16; }
+                    off += sizes[p] as u32;
+                }
+                let raw = net.evaluate_ordering(ph, &b, &idx, my_m, opp_m);
+                let pred = (base + raw as f64 / 128.0).clamp(-64.0, 64.0);
+                ord_abs += (pred - f64::from(t)).abs();
+                full_abs += (f64::from(pat.evaluate_f32(&b)) - f64::from(t)).abs();
+                cnt += 1;
+            }
+        }
+        if cnt == 0 { (0.0, 0.0, 0) } else { (ord_abs / cnt as f64, full_abs / cnt as f64, cnt) }
+    };
+
+    let blocks_per_epoch: usize = files.iter().map(|(_, _, n)| (*n as usize).div_ceil(args.block_records)).sum();
+    let mut super_records = Vec::with_capacity(max_groups * args.block_records);
+    let mut super_groups = Vec::with_capacity(max_groups);
+    let mut h_emb = vec![0.0f32; OPN4_STATES * OPN4_ORD16_DIM];
+    let mut h_emb_seen = vec![0u32; OPN4_STATES];
+    let mut h_heads = vec![0.0f32; PHASE_COUNT * OPN4_ORD16_HEAD_LEN];
+    let mut h_mob_w = vec![0.0f32; PHASE_COUNT * MOBILITY_WEIGHT_COUNT];
+    let mut h_mob_seen = vec![0u32; PHASE_COUNT * MOBILITY_WEIGHT_COUNT];
+    let mut h_bias_w = vec![0.0f32; PHASE_COUNT];
+    let mut best_val = f64::INFINITY;
+    let mut best_ep = 0u32;
+
+    for ep in 0..args.epochs {
+        let ep_t0 = Instant::now();
+        assert_eq!(unsafe { pure_nnue_reset_epoch_stats(st) }, 0);
+        let mut random = StdRng::seed_from_u64(args.seed.wrapping_add(u64::from(ep)));
+        let mut schedule: Vec<(f64, usize, u64)> = Vec::with_capacity(blocks_per_epoch);
+        for (index, (_, _, n)) in files.iter().enumerate() {
+            let mut b: Vec<u64> = (0..*n).step_by(args.block_records).collect();
+            b.shuffle(&mut random);
+            let k = b.len() as f64;
+            for (j, start) in b.into_iter().enumerate() {
+                schedule.push(((j as f64 + random.r#gen::<f64>()) / k, index, start));
+            }
+        }
+        schedule.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let active_blocks = schedule.len().max(1) as f64;
+        let mut cursor = 0usize;
+        let mut pending: Vec<(usize, u64)> = Vec::new();
+        let mut block_done = 0usize;
+
+        while cursor < schedule.len() || !pending.is_empty() {
+            super_records.clear();
+            super_groups.clear();
+            let mut used_phase = [false; PHASE_COUNT];
+            let mut bucket_emb_lr = [0.0f32; 1];
+            let mut next_pending = Vec::new();
+            let mut try_add = |index: usize, start: u64| -> bool {
+                let s = files[index].0;
+                let p = (s - 4) as usize;
+                if super_groups.len() >= max_groups || used_phase[p] { return false; }
+                used_phase[p] = true;
+                let progress = (f64::from(ep) + (block_done as f64) / active_blocks) / f64::from(args.epochs).max(1.0);
+                let lr_scale = cosine_scale(progress, f64::from(args.min_lr_ratio));
+                block_done += 1;
+                let emb_lr = args.embedding_lr * lr_scale;
+                let dense_lr = args.dense_lr * lr_scale;
+                bucket_emb_lr[0] = emb_lr;
+
+                let count = args.block_records.min((files[index].2 - start) as usize);
+                let mut batch = rd_read_slice(&mut files[index].1, start, count, &mut tmp_buf);
+                let odd_ep = (ep & 1) == 1;
+                let phase_salt = u64::from(s).wrapping_mul(0x517c_c1b7_2722_0a95) ^ args.seed;
+                for (i, r) in batch.iter_mut().enumerate() {
+                    let base_flip = (splitmix64((start + i as u64) ^ phase_salt) & 1) != 0;
+                    if base_flip ^ odd_ep {
+                        r.player = r.player.swap_bytes();
+                        r.opponent = r.opponent.swap_bytes();
+                    }
+                }
+                batch.shuffle(&mut random);
+                let off = super_records.len() as u32;
+                let cnt = batch.len() as u32;
+                super_records.extend_from_slice(&batch);
+                super_groups.push(GroupMeta { phase: p as u32, count: cnt, offset: off, emb_lr, dense_lr, lin_lr: 0.0 });
+                true
+            };
+            let mut added = 0usize;
+            for (index, start) in pending.drain(..) {
+                if try_add(index, start) { added += 1; } else { next_pending.push((index, start)); }
+            }
+            while cursor < schedule.len() && added < max_groups {
+                let (_, index, start) = schedule[cursor];
+                cursor += 1;
+                if try_add(index, start) { added += 1; }
+                else {
+                    next_pending.push((index, start));
+                    if next_pending.len() >= 64 { break; }
+                }
+            }
+            drop(try_add);
+            pending = next_pending;
+            assert_eq!(
+                unsafe {
+                    pure_nnue_train_superblock(
+                        st, super_groups.len() as i32, super_groups.as_ptr(),
+                        super_records.as_ptr(), super_records.len() as u32, bucket_emb_lr.as_ptr(),
+                    )
+                },
+                0
+            );
+        }
+
+        let mut metrics = [0.0f64; 3];
+        assert_eq!(unsafe { pure_nnue_get_metrics(st, metrics.as_mut_ptr()) }, 0);
+        let dt = ep_t0.elapsed().as_secs_f64();
+        let samples = metrics[2];
+        eprintln!(
+            "ord16 ep {}/{} samples={:.0} train_MAE={:.4} loss={:.4} ({:.1}s, {:.2}M/s)",
+            ep + 1, args.epochs, samples, metrics[0] / samples.max(1.0), metrics[1] / samples.max(1.0), dt, samples / dt / 1e6
+        );
+
+        let should_eval = ((ep + 1) % args.eval_every == 0) || (ep + 1 == args.epochs);
+        if should_eval {
+            assert_eq!(
+                unsafe {
+                    pure_nnue_download_weights(
+                        st, h_emb.as_mut_ptr(), h_emb_seen.as_mut_ptr(), h_heads.as_mut_ptr(),
+                        h_mob_w.as_mut_ptr(), h_mob_seen.as_mut_ptr(), h_bias_w.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+            // Shrink embeddings per pattern
+            let mut shrunk_emb = vec![0.0f32; OPN4_STATES * OPN4_ORD16_DIM];
+            let mut offset = 0usize;
+            for &sz in &pat_sizes {
+                let mut mean = [0.0f64; OPN4_ORD16_DIM];
+                let mut count = 0.0f64;
+                for i in offset..(offset + sz) {
+                    let n = f64::from(h_emb_seen[i]);
+                    if n > 0.0 {
+                        count += n;
+                        let base = i * OPN4_ORD16_DIM;
+                        for k in 0..OPN4_ORD16_DIM { mean[k] += n * f64::from(h_emb[base + k]); }
+                    }
+                }
+                for i in offset..(offset + sz) {
+                    let seen = h_emb_seen[i] as f32;
+                    let keep = if seen + args.shrink > 0.0 { seen / (seen + args.shrink) } else { 0.0 };
+                    let base = i * OPN4_ORD16_DIM;
+                    for k in 0..OPN4_ORD16_DIM {
+                        let avg = if count > 0.0 { (mean[k] / count) as f32 } else { 0.0 };
+                        shrunk_emb[base + k] = avg + keep * (h_emb[base + k] - avg);
+                    }
+                }
+                offset += sz;
+            }
+            let nearest = |p: usize| *trained.iter().min_by_key(|&&q| (p.abs_diff(q), q)).unwrap();
+            let mut ord_heads = vec![[0.0f32; OPN4_ORD16_HEAD_LEN]; OPN4_ORD16_PHASES];
+            for i in 0..OPN4_ORD16_PHASES {
+                let q = nearest(OPN4_ORD16_PHASE_START + i);
+                ord_heads[i].copy_from_slice(&h_heads[q * OPN4_ORD16_HEAD_LEN..(q + 1) * OPN4_ORD16_HEAD_LEN]);
+            }
+            let ord16 = EndgameOrd16::from_f32(&shrunk_emb, &ord_heads).unwrap();
+            let attached = base_model.clone().with_ord16(Some(ord16));
+
+            // Parity check on phase 46 (stones 50, e=14)
+            let q = 46usize;
+            if !cal_samples[q].is_empty() {
+                let hh = &ord_heads[q - OPN4_ORD16_PHASE_START];
+                let net = attached.pattern().pure_nnue().unwrap();
+                let mut max_diff = 0.0f64;
+                let mut sum_fp = 0.0f64;
+                let mut sum_int = 0.0f64;
+                let nchk = cal_samples[q].len().min(500);
+                for &(b, t) in &cal_samples[q][..nchk] {
+                    let feats = deft_reversi_engine::Features::of(&b);
+                    let mut idx = [0u16; 56];
+                    let mut off = 0u32;
+                    for p in 0..14 {
+                        for r in 0..4 { idx[p * 4 + r] = (feats.patterns[p * 4 + r] - off) as u16; }
+                        off += sizes[p] as u32;
+                    }
+                    let my_m = b.legal_moves().len() as u32;
+                    let opp_m = Board::from_bits(b.opponent_bits(), b.player_bits()).unwrap().legal_moves().len() as u32;
+                    let mob_idx = 64 + my_m as usize - opp_m as usize;
+                    let base = f64::from(bias_f32[q]) + f64::from(mob_f32[q * MOBILITY_WEIGHT_COUNT + mob_idx]);
+                    let g = deft_reversi_engine::global_inputs(&b);
+                    let gf = [g[0] as f64 / 127.0, g[1] as f64 / 127.0, g[2] as f64 / 127.0];
+                    let mut a_sum = [0.0f64; OPN4_ORD16_DIM];
+                    let mut h_sum = [0.0f64; OPN4_ORD16_DIM];
+                    for r in 0..4 {
+                        let mut a = [0.0f64; OPN4_ORD16_DIM];
+                        let mut poff = 0usize;
+                        for p in 0..14 {
+                            let st_i = poff + usize::from(idx[p * 4 + r]);
+                            for k in 0..OPN4_ORD16_DIM { a[k] += shrunk_emb[st_i * OPN4_ORD16_DIM + k] as f64; }
+                            poff += sizes[p];
+                        }
+                        for k in 0..OPN4_ORD16_DIM {
+                            a_sum[k] += a[k];
+                            let bk = hh[3 * OPN4_ORD16_DIM + k] as f64
+                                + gf[0] * hh[k] as f64
+                                + gf[1] * hh[OPN4_ORD16_DIM + k] as f64
+                                + gf[2] * hh[2 * OPN4_ORD16_DIM + k] as f64;
+                            let c = (a[k] + bk).clamp(0.0, 1.0);
+                            h_sum[k] += c * c;
+                        }
+                    }
+                    let mut nn = hh[OPN4_ORD16_HEAD_LEN - 1] as f64;
+                    for k in 0..OPN4_ORD16_DIM {
+                        nn += h_sum[k] * hh[4 * OPN4_ORD16_DIM + k] as f64
+                            + a_sum[k] * hh[5 * OPN4_ORD16_DIM + k] as f64;
+                    }
+                    let fp_pred = (base + nn).clamp(-64.0, 64.0);
+                    let int_pred = (base + net.evaluate_ordering(q, &b, &idx, my_m, opp_m) as f64 / 128.0).clamp(-64.0, 64.0);
+                    max_diff = max_diff.max((fp_pred - int_pred).abs());
+                    sum_fp += (fp_pred - f64::from(t)).abs();
+                    sum_int += (int_pred - f64::from(t)).abs();
+                }
+                let fp_mae = sum_fp / nchk as f64;
+                let int_mae = sum_int / nchk as f64;
+                eprintln!("  [ord16 parity s50/e14] fp32_MAE={fp_mae:.4} int_MAE={int_mae:.4} max|fp32-int|={max_diff:.4}");
+                assert!(
+                    (fp_mae - int_mae).abs() < 0.08 && max_diff < 2.5,
+                    "Ord16 FP32 vs INT8 parity error too large: fp={fp_mae:.4} int={int_mae:.4} max_diff={max_diff:.4}"
+                );
+            }
+
+            let (o_all, f_all, n_all) = eval_ord16_set(&attached, 36..=59);
+            let (o_e13, f_e13, _) = eval_ord16_set(&attached, 46..=47);
+            let (o_e15, f_e15, _) = eval_ord16_set(&attached, 42..=45);
+            let (o_e1, f_e1, _) = eval_ord16_set(&attached, 48..=59);
+            if n_all > 0 {
+                eprintln!(
+                    "  val ord16/full: all(e1-24)={o_all:.4}/{f_all:.4} | e1-12={o_e1:.4}/{f_e1:.4} | e13-14={o_e13:.4}/{f_e13:.4} | e15-18={o_e15:.4}/{f_e15:.4}"
+                );
+            }
+            let mut bytes = Vec::new();
+            attached.write_to(&mut bytes).unwrap();
+            let out_path = args.out_dir.join("model_ord16.dpr2");
+            fs::write(&out_path, &bytes).unwrap();
+            let reloaded = Model::from_bytes(&bytes).expect("Ord16 round-trip failed");
+            assert!(reloaded.pattern().pure_nnue().unwrap().ord16().is_some());
+            assert_eq!(reloaded.calibration().is_some(), base_model.calibration().is_some());
+            if n_all == 0 || o_all < best_val {
+                best_val = o_all;
+                best_ep = ep + 1;
+                fs::write(args.out_dir.join("best_ord16.dpr2"), &bytes).unwrap();
+            }
+            eprintln!(
+                "  wrote {} ({:.1} MiB, best={:.4}@ep{}, cal={})",
+                out_path.display(),
+                bytes.len() as f64 / (1024.0 * 1024.0),
+                best_val,
+                best_ep,
+                reloaded.calibration().is_some()
+            );
+        }
+    }
+    unsafe { pure_nnue_destroy(st); }
+}
+
 fn main() {
     let args = Args::parse();
     fs::create_dir_all(&args.out_dir).unwrap();
+    if let Some(base_path) = &args.train_ord16 {
+        train_ord16_mode(&args, base_path);
+        return;
+    }
     let (arch_id, main_dim, skip_dim) = args.arch.id_and_dims();
     let cfg = PureNnueConfig::new(main_dim, skip_dim, args.buckets, args.film)
-        .with_extensions(args.w2, args.slots);
+        .with_extensions(args.w2, args.slots)
+        .with_shared_skip(args.shared_skip);
     cfg.validate().expect("invalid OPN4 config");
 
     if let Some(model_path) = &args.fit_ordering_only {
@@ -756,6 +1160,7 @@ fn main() {
             i32::from(args.film),
             args.slots as i32,
             args.w2 as i32,
+            i32::from(args.shared_skip),
         )
     } as usize;
     assert_eq!(hlen_gpu, cfg.head_len(), "GPU/CPU head_len mismatch!");
@@ -802,8 +1207,8 @@ fn main() {
     }
     let total_train_records: u64 = files.iter().map(|(_, _, n)| *n).sum();
     eprintln!(
-        "PureNNUE {:?} (main={} skip={} stride={}B bkt={} film={} slots={} w2={} head_len={}): {} phases, {} train records/epoch, {} epochs",
-        args.arch, main_dim, skip_dim, cfg.stride(), args.buckets, args.film, args.slots, args.w2, cfg.head_len(),
+        "PureNNUE {:?} (main={} skip={} shared_skip={} stride={}B bkt={} film={} slots={} w2={} head_len={}): {} phases, {} train records/epoch, {} epochs",
+        args.arch, main_dim, skip_dim, args.shared_skip, cfg.stride(), args.buckets, args.film, args.slots, args.w2, cfg.head_len(),
         files.len(), total_train_records, args.epochs
     );
 
@@ -834,10 +1239,10 @@ fn main() {
     let st = unsafe {
         pure_nnue_create(
             arch_id, main_dim as i32, skip_dim as i32, args.buckets as i32, i32::from(args.film),
-            args.slots as i32, args.w2 as i32,
+            args.slots as i32, args.w2 as i32, i32::from(args.shared_skip),
             OPN4_STATES as u32, args.block_records as u32, args.batch as u32,
             args.emb_decay, args.decay, args.l2, args.huber_delta,
-            init_emb.as_ptr(), init_heads.as_ptr(), init_bias.as_ptr(),
+            init_emb.as_ptr(), init_heads.as_ptr(), std::ptr::null(), init_bias.as_ptr(),
         )
     };
     assert!(!st.is_null());

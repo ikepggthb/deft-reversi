@@ -24,10 +24,15 @@ use std::{
 };
 
 pub const OPN4_TAG: &[u8; 4] = b"OPN4";
+pub const OPN4_ORD16_TAG: &[u8; 4] = b"O16A";
 pub const OPN4_STATES: usize = NN_WEIGHT_COUNT; // 586,116
 pub const OPN4_SECOND: usize = 16;
 pub const OPN4_MAX_SECOND: usize = 32;
 pub const OPN4_PAT_SLOT: [usize; 14] = [0, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1];
+pub const OPN4_ORD16_PHASE_START: usize = 36; // stones 40..=63 (empties 1..=24)
+pub const OPN4_ORD16_PHASES: usize = PHASE_COUNT - OPN4_ORD16_PHASE_START; // 24
+pub const OPN4_ORD16_DIM: usize = 16;
+pub const OPN4_ORD16_HEAD_LEN: usize = PEN_GLOBALS * OPN4_ORD16_DIM + OPN4_ORD16_DIM * 3 + 1; // 97
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PureNnueConfig {
@@ -37,6 +42,7 @@ pub struct PureNnueConfig {
     pub use_film: bool,
     pub w2_dim: usize,
     pub n_slots: usize,
+    pub shared_skip: bool,
 }
 
 impl PureNnueConfig {
@@ -48,6 +54,7 @@ impl PureNnueConfig {
             use_film,
             w2_dim: OPN4_SECOND,
             n_slots: 1,
+            shared_skip: false,
         }
     }
 
@@ -57,8 +64,21 @@ impl PureNnueConfig {
         self
     }
 
+    pub const fn with_shared_skip(mut self, shared_skip: bool) -> Self {
+        self.shared_skip = shared_skip;
+        self
+    }
+
     pub const fn stride(&self) -> usize {
         self.main_dim + self.skip_dim
+    }
+
+    pub const fn skip_w_len(&self) -> usize {
+        if self.shared_skip {
+            self.main_dim
+        } else {
+            self.skip_dim
+        }
     }
 
     pub const fn pw_dim(&self) -> usize {
@@ -102,7 +122,7 @@ impl PureNnueConfig {
     }
 
     pub const fn off_bias(&self) -> usize {
-        self.off_skip_w() + self.skip_dim
+        self.off_skip_w() + self.skip_w_len()
     }
 
     pub const fn head_len(&self) -> usize {
@@ -126,6 +146,9 @@ impl PureNnueConfig {
         if !matches!(self.skip_dim, 0 | 8) {
             return Err("OPN4 skip_dim must be 0 or 8");
         }
+        if self.shared_skip && self.skip_dim != 0 {
+            return Err("OPN4 shared_skip requires skip_dim == 0");
+        }
         if self.n_buckets == 0 || self.n_buckets > PHASE_COUNT {
             return Err("OPN4 n_buckets must be in 1..=60");
         }
@@ -136,6 +159,235 @@ impl PureNnueConfig {
             return Err("OPN4 n_slots must be 1 or 2");
         }
         Ok(())
+    }
+}
+
+/// 終盤軽量オーダリング専用 16ch・1 層 NN（`use_pen == false` 用、1 バケット 8.94 MiB・L3 常駐・AVX2 1 レジスタ完結）。
+#[derive(Clone)]
+#[repr(align(64))]
+struct PackedOrd16Head {
+    w1_glob_q256: [[i16; OPN4_ORD16_DIM]; PEN_GLOBALS],
+    b1_q256: [i16; OPN4_ORD16_DIM],
+    out_w_q10: [i16; OPN4_ORD16_DIM],
+    skip_w_q10: [i16; OPN4_ORD16_DIM],
+    bias_128: i32,
+}
+
+#[derive(Clone)]
+pub struct EndgameOrd16 {
+    embeddings: Arc<HugeSlice<i8>>,
+    raw_heads: Vec<[f32; OPN4_ORD16_HEAD_LEN]>,
+    packed: Vec<PackedOrd16Head>,
+}
+
+impl EndgameOrd16 {
+    pub fn from_f32(
+        embeddings_f32: &[f32],
+        heads_f32: &[[f32; OPN4_ORD16_HEAD_LEN]],
+    ) -> Result<Self, &'static str> {
+        let expected = OPN4_STATES * OPN4_ORD16_DIM;
+        if embeddings_f32.len() != expected || heads_f32.len() != OPN4_ORD16_PHASES {
+            return Err("invalid EndgameOrd16 dimensions");
+        }
+        let mut emb = HugeSlice::new_filled(expected + 32, 0i8);
+        let dst = emb.as_mut_slice();
+        for i in 0..expected {
+            dst[i] = (embeddings_f32[i].clamp(-0.5, 0.5) * 256.0)
+                .round()
+                .clamp(-127.0, 127.0) as i8;
+        }
+        let packed = heads_f32.iter().map(Self::pack_head).collect();
+        Ok(Self {
+            embeddings: Arc::new(emb),
+            raw_heads: heads_f32.to_vec(),
+            packed,
+        })
+    }
+
+    fn pack_head(h: &[f32; OPN4_ORD16_HEAD_LEN]) -> PackedOrd16Head {
+        let mut w1_glob_q256 = [[0i16; OPN4_ORD16_DIM]; PEN_GLOBALS];
+        for g in 0..PEN_GLOBALS {
+            for k in 0..OPN4_ORD16_DIM {
+                w1_glob_q256[g][k] = (h[g * OPN4_ORD16_DIM + k] * 256.0)
+                    .round()
+                    .clamp(-32767.0, 32767.0) as i16;
+            }
+        }
+        let mut b1_q256 = [0i16; OPN4_ORD16_DIM];
+        let mut out_w_q10 = [0i16; OPN4_ORD16_DIM];
+        let mut skip_w_q10 = [0i16; OPN4_ORD16_DIM];
+        let off_b1 = PEN_GLOBALS * OPN4_ORD16_DIM;
+        let off_out = off_b1 + OPN4_ORD16_DIM;
+        let off_skip = off_out + OPN4_ORD16_DIM;
+        for k in 0..OPN4_ORD16_DIM {
+            b1_q256[k] = (h[off_b1 + k] * 256.0).round().clamp(-32767.0, 32767.0) as i16;
+            out_w_q10[k] = (h[off_out + k] * 1024.0).round().clamp(-32767.0, 32767.0) as i16;
+            skip_w_q10[k] = (h[off_skip + k] * 1024.0).round().clamp(-32767.0, 32767.0) as i16;
+        }
+        let bias_128 = (h[OPN4_ORD16_HEAD_LEN - 1] * 128.0).round() as i32;
+        PackedOrd16Head {
+            w1_glob_q256,
+            b1_q256,
+            out_w_q10,
+            skip_w_q10,
+            bias_128,
+        }
+    }
+
+    pub fn write(&self, mut out: impl Write) -> io::Result<()> {
+        out.write_all(OPN4_ORD16_TAG)?;
+        let n_emb = OPN4_STATES * OPN4_ORD16_DIM;
+        let slice = &self.embeddings.as_slice()[..n_emb];
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), n_emb) };
+        out.write_all(bytes)?;
+        for h in &self.raw_heads {
+            for &v in h {
+                out.write_all(&v.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(mut input: impl Read) -> io::Result<Self> {
+        let mut tag = [0u8; 4];
+        input.read_exact(&mut tag)?;
+        if &tag != OPN4_ORD16_TAG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid EndgameOrd16 tag",
+            ));
+        }
+        let n_emb = OPN4_STATES * OPN4_ORD16_DIM;
+        let mut emb = HugeSlice::new_filled(n_emb + 32, 0i8);
+        {
+            let slice = &mut emb.as_mut_slice()[..n_emb];
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), n_emb) };
+            input.read_exact(bytes)?;
+        }
+        let mut raw_heads = Vec::with_capacity(OPN4_ORD16_PHASES);
+        let mut hbuf = [0u8; OPN4_ORD16_HEAD_LEN * 4];
+        for _ in 0..OPN4_ORD16_PHASES {
+            input.read_exact(&mut hbuf)?;
+            let mut h = [0.0f32; OPN4_ORD16_HEAD_LEN];
+            for (dst, &chunk) in h.iter_mut().zip(hbuf.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(chunk);
+            }
+            raw_heads.push(h);
+        }
+        let packed = raw_heads.iter().map(Self::pack_head).collect();
+        Ok(Self {
+            embeddings: Arc::new(emb),
+            raw_heads,
+            packed,
+        })
+    }
+
+    #[inline(always)]
+    pub fn evaluate(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> i32 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            unsafe { self.evaluate_avx2(phase, indices, gq) }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            self.evaluate_scalar(phase, indices, gq)
+        }
+    }
+
+    pub fn evaluate_scalar(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> i32 {
+        let head = &self.packed[phase - OPN4_ORD16_PHASE_START];
+        let emb = self.embeddings.as_slice();
+        let mut base = [0i16; OPN4_ORD16_DIM];
+        for k in 0..OPN4_ORD16_DIM {
+            let mut b = head.b1_q256[k];
+            for g in 0..PEN_GLOBALS {
+                b = b.wrapping_add(PureNnueNetwork::mulhrs_i16(gq[g], head.w1_glob_q256[g][k]));
+            }
+            base[k] = b;
+        }
+        let mut a_sum = [0i16; OPN4_ORD16_DIM];
+        let mut h_sum = [0i16; OPN4_ORD16_DIM];
+        for r in 0..4 {
+            let mut a = [0i16; OPN4_ORD16_DIM];
+            for pat in 0..14 {
+                let st = NN_OFFSETS[pat] + usize::from(indices[pat * 4 + r]);
+                let row = &emb[st * OPN4_ORD16_DIM..st * OPN4_ORD16_DIM + OPN4_ORD16_DIM];
+                for k in 0..OPN4_ORD16_DIM {
+                    a[k] = a[k].wrapping_add(i16::from(row[k]));
+                }
+            }
+            for k in 0..OPN4_ORD16_DIM {
+                a_sum[k] = a_sum[k].wrapping_add(a[k]);
+                let c = a[k].wrapping_add(base[k]).clamp(0, 255) as u16;
+                let h = ((c.wrapping_mul(c).saturating_add(128)) >> 8) as i16;
+                h_sum[k] = h_sum[k].wrapping_add(h);
+            }
+        }
+        let mut acc = 0i32;
+        for k in 0..OPN4_ORD16_DIM {
+            acc += i32::from(h_sum[k]) * i32::from(head.out_w_q10[k])
+                + i32::from(a_sum[k]) * i32::from(head.skip_w_q10[k]);
+        }
+        ((acc + 1024) >> 11) + head.bias_128
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline(always)]
+    unsafe fn evaluate_avx2(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> i32 {
+        use std::arch::x86_64::*;
+        let head = &self.packed[phase - OPN4_ORD16_PHASE_START];
+        let emb_base = self.embeddings.as_slice().as_ptr();
+        let g0 = _mm256_set1_epi16(gq[0]);
+        let g1 = _mm256_set1_epi16(gq[1]);
+        let g2 = _mm256_set1_epi16(gq[2]);
+        let c0 = _mm256_setzero_si256();
+        let c255 = _mm256_set1_epi16(255);
+        let c128 = _mm256_set1_epi16(128);
+
+        let mut base = _mm256_loadu_si256(head.b1_q256.as_ptr().cast());
+        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g0, _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().cast())));
+        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g1, _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().cast())));
+        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g2, _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().cast())));
+
+        let mut a_sum = c0;
+        let mut h_sum = c0;
+        for r in 0..4 {
+            let mut a = c0;
+            for pat in 0..14 {
+                let idx = usize::from(*indices.get_unchecked(pat * 4 + r));
+                let ptr = emb_base.add((NN_OFFSETS[pat] + idx) * OPN4_ORD16_DIM);
+                a = _mm256_add_epi16(a, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.cast())));
+            }
+            a_sum = _mm256_add_epi16(a_sum, a);
+            let c = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(a, base), c0), c255);
+            let h = _mm256_srli_epi16(_mm256_adds_epu16(_mm256_mullo_epi16(c, c), c128), 8);
+            h_sum = _mm256_add_epi16(h_sum, h);
+        }
+        let ow = _mm256_loadu_si256(head.out_w_q10.as_ptr().cast());
+        let sw = _mm256_loadu_si256(head.skip_w_q10.as_ptr().cast());
+        let prod = _mm256_add_epi32(_mm256_madd_epi16(h_sum, ow), _mm256_madd_epi16(a_sum, sw));
+        let lo = _mm256_castsi256_si128(prod);
+        let hi = _mm256_extracti128_si256(prod, 1);
+        let s4 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+        let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
+        ((_mm_cvtsi128_si32(s1) + 1024) >> 11) + head.bias_128
     }
 }
 
@@ -154,8 +406,8 @@ struct PackedHeadPure {
     b2_q10: [i32; OPN4_SECOND],
     /// Output weights (`i16` at Q7 = 128).
     out_i16: [i16; OPN4_SECOND],
-    /// Skip weights (`i16` at Q10 = 1024).
-    skip_w_q10: [i16; 8],
+    /// Skip weights (`i16` at Q10 = 1024; `0..8` for separate skip, `0..main_dim` for shared skip).
+    skip_w_q10: [i16; 64],
     w2_scale: i32,
     bias_128: i32,
     /// Optional extended head (`n_slots == 2` or `w2_dim == 32`); `None` for standard fast `1-Slot, W2=16`.
@@ -180,6 +432,7 @@ pub struct PureNnueNetwork {
     raw_heads: Vec<Vec<f32>>,
     packed: Vec<PackedHeadPure>,
     ordering_head: EndgameOrderingHead,
+    ord16: Option<Arc<EndgameOrd16>>,
 }
 
 impl PureNnueNetwork {
@@ -223,7 +476,16 @@ impl PureNnueNetwork {
             raw_heads: heads_f32.to_vec(),
             packed,
             ordering_head,
+            ord16: None,
         })
+    }
+
+    pub fn set_ord16(&mut self, ord16: Option<EndgameOrd16>) {
+        self.ord16 = ord16.map(Arc::new);
+    }
+
+    pub fn ord16(&self) -> Option<&EndgameOrd16> {
+        self.ord16.as_deref()
     }
 
     pub fn config(&self) -> PureNnueConfig {
@@ -300,8 +562,8 @@ impl PureNnueNetwork {
                 .round()
                 .clamp(-32767.0, 32767.0) as i16;
         }
-        let mut skip_w_q10 = [0i16; 8];
-        for k in 0..cfg.skip_dim {
+        let mut skip_w_q10 = [0i16; 64];
+        for k in 0..cfg.skip_w_len() {
             skip_w_q10[k] = (h[cfg.off_skip_w() + k] * 1024.0)
                 .round()
                 .clamp(-32767.0, 32767.0) as i16;
@@ -363,11 +625,14 @@ impl PureNnueNetwork {
 
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
         out.write_all(OPN4_TAG)?;
+        let flags = u8::from(self.cfg.use_film)
+            | (u8::from(self.cfg.shared_skip) << 1)
+            | (u8::from(self.ord16.is_some()) << 2);
         let header = [
             self.cfg.main_dim as u8,
             self.cfg.skip_dim as u8,
             self.cfg.n_buckets as u8,
-            u8::from(self.cfg.use_film),
+            flags,
             self.cfg.w2_dim as u8,
             self.cfg.n_slots as u8,
             0,
@@ -384,7 +649,11 @@ impl PureNnueNetwork {
                 out.write_all(&v.to_le_bytes())?;
             }
         }
-        self.ordering_head.write(&mut out)
+        self.ordering_head.write(&mut out)?;
+        if let Some(o16) = &self.ord16 {
+            o16.write(&mut out)?;
+        }
+        Ok(())
     }
 
     pub fn read(mut input: impl Read) -> io::Result<Self> {
@@ -392,6 +661,7 @@ impl PureNnueNetwork {
         input.read_exact(&mut header)?;
         let w2_dim = usize::from(header[4]);
         let n_slots = if header[5] == 0 { 1 } else { usize::from(header[5]) };
+        let has_ord16 = (header[3] & 4) != 0;
         let cfg = PureNnueConfig {
             main_dim: usize::from(header[0]),
             skip_dim: usize::from(header[1]),
@@ -399,6 +669,7 @@ impl PureNnueNetwork {
             use_film: (header[3] & 1) != 0,
             w2_dim,
             n_slots,
+            shared_skip: (header[3] & 2) != 0,
         };
         cfg.validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -424,6 +695,11 @@ impl PureNnueNetwork {
             raw_heads.push(h);
         }
         let ordering_head = EndgameOrderingHead::read(&mut input)?;
+        let ord16 = if has_ord16 {
+            Some(Arc::new(EndgameOrd16::read(&mut input)?))
+        } else {
+            None
+        };
         let packed = raw_heads.iter().map(|h| Self::pack_head(cfg, h)).collect();
         Ok(Self {
             cfg,
@@ -431,6 +707,7 @@ impl PureNnueNetwork {
             raw_heads,
             packed,
             ordering_head,
+            ord16,
         })
     }
 
@@ -479,7 +756,7 @@ impl PureNnueNetwork {
         }
     }
 
-    /// 終盤軽量オーダリング専用経路（`use_pen == false` 用：`Ord-1 / Ord-2 / Ord-3`、未設定時はフル評価）。
+    /// 終盤軽量オーダリング専用経路（`use_pen == false` 用：`EndgameOrd16` / `Ord-1 / 2 / 3`、未設定時はフル評価）。
     #[inline]
     pub fn evaluate_ordering(
         &self,
@@ -489,6 +766,11 @@ impl PureNnueNetwork {
         my_m: u32,
         opp_m: u32,
     ) -> i32 {
+        if let Some(ord16) = &self.ord16
+            && phase >= OPN4_ORD16_PHASE_START
+        {
+            return ord16.evaluate(phase, indices, Self::globals_q15(board, my_m, opp_m));
+        }
         match self.ordering_head.mode {
             1 if self.cfg.skip_dim == 8 => self.eval_ord1(phase, board, indices, my_m, opp_m),
             2 => self.eval_ord2(phase, board, indices, my_m, opp_m),
@@ -530,6 +812,7 @@ impl PureNnueNetwork {
 
         let mut pw = [[0u8; 64]; 4];
         let mut skip_sum = [0i16; 8];
+        let mut shared_acc_sum = [0i16; 64];
         for r in 0..4 {
             let mut acc = [[0i16; 64]; 2];
             for pat in 0..14 {
@@ -541,6 +824,13 @@ impl PureNnueNetwork {
                 }
                 for k in 0..skip_dim {
                     skip_sum[k] = skip_sum[k].wrapping_add(i16::from(row[main_dim + k]));
+                }
+            }
+            if cfg.shared_skip {
+                for slot in 0..n_slots {
+                    for k in 0..main_dim {
+                        shared_acc_sum[k] = shared_acc_sum[k].wrapping_add(acc[slot][k]);
+                    }
                 }
             }
             for slot in 0..n_slots {
@@ -562,7 +852,13 @@ impl PureNnueNetwork {
             }
         }
 
-        let skip_out_128 = if skip_dim == 8 {
+        let skip_out_128 = if cfg.shared_skip {
+            let mut sa = 0i32;
+            for k in 0..main_dim {
+                sa += i32::from(shared_acc_sum[k]) * i32::from(head.skip_w_q10[k]);
+            }
+            (sa + 1024) >> 11
+        } else if skip_dim == 8 {
             let mut sa = 0i32;
             for k in 0..8 {
                 sa += i32::from(skip_sum[k]) * i32::from(head.skip_w_q10[k]);
@@ -619,19 +915,26 @@ impl PureNnueNetwork {
         gq: [i16; PEN_GLOBALS],
     ) -> i32 {
         if self.cfg.n_slots == 1 && self.cfg.w2_dim == OPN4_SECOND {
-            match (self.cfg.main_dim, self.cfg.skip_dim, self.cfg.use_film) {
-                (24, 8, false) => return self.eval_avxvnni_fast::<24, 8, false>(phase, indices, gq),
-                (24, 8, true) => return self.eval_avxvnni_fast::<24, 8, true>(phase, indices, gq),
-                (32, 0, false) => return self.eval_avxvnni_fast::<32, 0, false>(phase, indices, gq),
-                (32, 0, true) => return self.eval_avxvnni_fast::<32, 0, true>(phase, indices, gq),
-                (32, 8, false) => return self.eval_avxvnni_fast::<32, 8, false>(phase, indices, gq),
-                (32, 8, true) => return self.eval_avxvnni_fast::<32, 8, true>(phase, indices, gq),
-                (48, 8, false) => return self.eval_avxvnni_fast::<48, 8, false>(phase, indices, gq),
-                (48, 8, true) => return self.eval_avxvnni_fast::<48, 8, true>(phase, indices, gq),
-                (56, 8, false) => return self.eval_avxvnni_fast::<56, 8, false>(phase, indices, gq),
-                (56, 8, true) => return self.eval_avxvnni_fast::<56, 8, true>(phase, indices, gq),
-                (64, 0, false) => return self.eval_avxvnni_fast::<64, 0, false>(phase, indices, gq),
-                (64, 0, true) => return self.eval_avxvnni_fast::<64, 0, true>(phase, indices, gq),
+            match (
+                self.cfg.main_dim,
+                self.cfg.skip_dim,
+                self.cfg.use_film,
+                self.cfg.shared_skip,
+            ) {
+                (24, 8, false, false) => return self.eval_avxvnni_fast::<24, 8, false, false>(phase, indices, gq),
+                (24, 8, true, false) => return self.eval_avxvnni_fast::<24, 8, true, false>(phase, indices, gq),
+                (32, 0, false, false) => return self.eval_avxvnni_fast::<32, 0, false, false>(phase, indices, gq),
+                (32, 0, true, false) => return self.eval_avxvnni_fast::<32, 0, true, false>(phase, indices, gq),
+                (32, 0, false, true) => return self.eval_avxvnni_fast::<32, 0, false, true>(phase, indices, gq),
+                (32, 8, false, false) => return self.eval_avxvnni_fast::<32, 8, false, false>(phase, indices, gq),
+                (32, 8, true, false) => return self.eval_avxvnni_fast::<32, 8, true, false>(phase, indices, gq),
+                (48, 8, false, false) => return self.eval_avxvnni_fast::<48, 8, false, false>(phase, indices, gq),
+                (48, 8, true, false) => return self.eval_avxvnni_fast::<48, 8, true, false>(phase, indices, gq),
+                (56, 8, false, false) => return self.eval_avxvnni_fast::<56, 8, false, false>(phase, indices, gq),
+                (56, 8, true, false) => return self.eval_avxvnni_fast::<56, 8, true, false>(phase, indices, gq),
+                (64, 0, false, false) => return self.eval_avxvnni_fast::<64, 0, false, false>(phase, indices, gq),
+                (64, 0, true, false) => return self.eval_avxvnni_fast::<64, 0, true, false>(phase, indices, gq),
+                (64, 0, false, true) => return self.eval_avxvnni_fast::<64, 0, false, true>(phase, indices, gq),
                 _ => {}
             }
         }
@@ -647,29 +950,41 @@ impl PureNnueNetwork {
         gq: [i16; PEN_GLOBALS],
     ) -> i32 {
         if self.cfg.n_slots == 1 && self.cfg.w2_dim == OPN4_SECOND {
-            match (self.cfg.main_dim, self.cfg.skip_dim, self.cfg.use_film) {
-                (24, 8, false) => return self.eval_avx2_fast::<24, 8, false>(phase, indices, gq),
-                (24, 8, true) => return self.eval_avx2_fast::<24, 8, true>(phase, indices, gq),
-                (32, 0, false) => return self.eval_avx2_fast::<32, 0, false>(phase, indices, gq),
-                (32, 0, true) => return self.eval_avx2_fast::<32, 0, true>(phase, indices, gq),
-                (32, 8, false) => return self.eval_avx2_fast::<32, 8, false>(phase, indices, gq),
-                (32, 8, true) => return self.eval_avx2_fast::<32, 8, true>(phase, indices, gq),
-                (48, 8, false) => return self.eval_avx2_fast::<48, 8, false>(phase, indices, gq),
-                (48, 8, true) => return self.eval_avx2_fast::<48, 8, true>(phase, indices, gq),
-                (56, 8, false) => return self.eval_avx2_fast::<56, 8, false>(phase, indices, gq),
-                (56, 8, true) => return self.eval_avx2_fast::<56, 8, true>(phase, indices, gq),
-                (64, 0, false) => return self.eval_avx2_fast::<64, 0, false>(phase, indices, gq),
-                (64, 0, true) => return self.eval_avx2_fast::<64, 0, true>(phase, indices, gq),
+            match (
+                self.cfg.main_dim,
+                self.cfg.skip_dim,
+                self.cfg.use_film,
+                self.cfg.shared_skip,
+            ) {
+                (24, 8, false, false) => return self.eval_avx2_fast::<24, 8, false, false>(phase, indices, gq),
+                (24, 8, true, false) => return self.eval_avx2_fast::<24, 8, true, false>(phase, indices, gq),
+                (32, 0, false, false) => return self.eval_avx2_fast::<32, 0, false, false>(phase, indices, gq),
+                (32, 0, true, false) => return self.eval_avx2_fast::<32, 0, true, false>(phase, indices, gq),
+                (32, 0, false, true) => return self.eval_avx2_fast::<32, 0, false, true>(phase, indices, gq),
+                (32, 8, false, false) => return self.eval_avx2_fast::<32, 8, false, false>(phase, indices, gq),
+                (32, 8, true, false) => return self.eval_avx2_fast::<32, 8, true, false>(phase, indices, gq),
+                (48, 8, false, false) => return self.eval_avx2_fast::<48, 8, false, false>(phase, indices, gq),
+                (48, 8, true, false) => return self.eval_avx2_fast::<48, 8, true, false>(phase, indices, gq),
+                (56, 8, false, false) => return self.eval_avx2_fast::<56, 8, false, false>(phase, indices, gq),
+                (56, 8, true, false) => return self.eval_avx2_fast::<56, 8, true, false>(phase, indices, gq),
+                (64, 0, false, false) => return self.eval_avx2_fast::<64, 0, false, false>(phase, indices, gq),
+                (64, 0, true, false) => return self.eval_avx2_fast::<64, 0, true, false>(phase, indices, gq),
+                (64, 0, false, true) => return self.eval_avx2_fast::<64, 0, false, true>(phase, indices, gq),
                 _ => {}
             }
         }
         self.evaluate_scalar(phase, indices, gq)
     }
 
-    /// Zero-spill AVX2 L1 gather (1-Slot fast path) + optional FiLM + register-only Pairwise CReLU!
+    /// Zero-spill AVX2 L1 gather (1-Slot fast path) + optional FiLM / shared skip + Pairwise CReLU!
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[inline(always)]
-    unsafe fn build_l1_avx2_fast<const MAIN: usize, const SKIP: usize, const FILM: bool>(
+    unsafe fn build_l1_avx2_fast<
+        const MAIN: usize,
+        const SKIP: usize,
+        const FILM: bool,
+        const SHARED_SKIP: bool,
+    >(
         &self,
         phase: usize,
         indices: &[u16; FEATURE_COUNT],
@@ -716,6 +1031,10 @@ impl PureNnueNetwork {
 
         let mut pw = [[0u8; 32]; 4];
         let mut skip_v = _mm_setzero_si128();
+        let mut sh0 = c0;
+        let mut sh1 = c0;
+        let mut sh2 = c0;
+        let mut sh3 = c0;
 
         for r in 0..4 {
             let mut a0 = c0;
@@ -741,6 +1060,17 @@ impl PureNnueNetwork {
                     a1 = _mm256_add_epi16(a1, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())));
                     a2 = _mm256_add_epi16(a2, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(32).cast())));
                     a3 = _mm256_add_epi16(a3, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(48).cast())));
+                }
+            }
+
+            if SHARED_SKIP {
+                sh0 = _mm256_add_epi16(sh0, a0);
+                sh1 = _mm256_add_epi16(sh1, a1);
+                if MAIN > 32 {
+                    sh2 = _mm256_add_epi16(sh2, a2);
+                }
+                if MAIN > 48 {
+                    sh3 = _mm256_add_epi16(sh3, a3);
                 }
             }
 
@@ -819,7 +1149,25 @@ impl PureNnueNetwork {
         }
 
         let mut skip_sum = [0i16; 8];
-        let skip_out_128 = if SKIP == 8 {
+        let skip_out_128 = if SHARED_SKIP {
+            let swp = head.skip_w_q10.as_ptr();
+            let mut acc = _mm256_add_epi32(
+                _mm256_madd_epi16(sh0, _mm256_loadu_si256(swp.cast())),
+                _mm256_madd_epi16(sh1, _mm256_loadu_si256(swp.add(16).cast())),
+            );
+            if MAIN > 32 {
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(sh2, _mm256_loadu_si256(swp.add(32).cast())));
+            }
+            if MAIN > 48 {
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(sh3, _mm256_loadu_si256(swp.add(48).cast())));
+            }
+            let lo = _mm256_castsi256_si128(acc);
+            let hi = _mm256_extracti128_si256(acc, 1);
+            let s4 = _mm_add_epi32(lo, hi);
+            let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+            let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
+            (_mm_cvtsi128_si32(s1) + 1024) >> 11
+        } else if SKIP == 8 {
             _mm_storeu_si128(skip_sum.as_mut_ptr().cast(), skip_v);
             let sw = _mm_loadu_si128(head.skip_w_q10.as_ptr().cast());
             let sp = _mm_madd_epi16(skip_v, sw);
@@ -867,14 +1215,20 @@ impl PureNnueNetwork {
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[target_feature(enable = "avx2,avxvnni")]
-    unsafe fn eval_avxvnni_fast<const MAIN: usize, const SKIP: usize, const FILM: bool>(
+    unsafe fn eval_avxvnni_fast<
+        const MAIN: usize,
+        const SKIP: usize,
+        const FILM: bool,
+        const SHARED_SKIP: bool,
+    >(
         &self,
         phase: usize,
         indices: &[u16; FEATURE_COUNT],
         gq: [i16; PEN_GLOBALS],
     ) -> i32 {
         use std::arch::x86_64::*;
-        let (_, skip_out_128, pw) = self.build_l1_avx2_fast::<MAIN, SKIP, FILM>(phase, indices, gq);
+        let (_, skip_out_128, pw) =
+            self.build_l1_avx2_fast::<MAIN, SKIP, FILM, SHARED_SKIP>(phase, indices, gq);
         let head = &self.packed[phase];
         let mut a0_0 = _mm256_setzero_si256();
         let mut a0_1 = _mm256_setzero_si256();
@@ -922,14 +1276,20 @@ impl PureNnueNetwork {
     }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    unsafe fn eval_avx2_fast<const MAIN: usize, const SKIP: usize, const FILM: bool>(
+    unsafe fn eval_avx2_fast<
+        const MAIN: usize,
+        const SKIP: usize,
+        const FILM: bool,
+        const SHARED_SKIP: bool,
+    >(
         &self,
         phase: usize,
         indices: &[u16; FEATURE_COUNT],
         gq: [i16; PEN_GLOBALS],
     ) -> i32 {
         use std::arch::x86_64::*;
-        let (_, skip_out_128, pw) = self.build_l1_avx2_fast::<MAIN, SKIP, FILM>(phase, indices, gq);
+        let (_, skip_out_128, pw) =
+            self.build_l1_avx2_fast::<MAIN, SKIP, FILM, SHARED_SKIP>(phase, indices, gq);
         let head = &self.packed[phase];
         let mut a0_0 = _mm256_setzero_si256();
         let mut a0_1 = _mm256_setzero_si256();
@@ -1225,6 +1585,8 @@ mod tests {
             PureNnueConfig::new(56, 8, 6, false).with_extensions(16, 2),
             PureNnueConfig::new(56, 8, 6, false).with_extensions(32, 1),
             PureNnueConfig::new(56, 8, 6, false).with_extensions(32, 2),
+            PureNnueConfig::new(32, 0, 6, false).with_shared_skip(true),
+            PureNnueConfig::new(64, 0, 6, false).with_shared_skip(true),
         ];
         for cfg in configs {
             let stride = cfg.stride();
@@ -1284,6 +1646,62 @@ mod tests {
                     let bit = 1u64 << sq;
                     board = board.after_known_move(bit, board.flip_mask(bit));
                 }
+            }
+        }
+
+        // Verify EndgameOrd16 round-trip & AVX2 == Scalar bit-exactness
+        let mut rng = 0x16a0_beef_cafe_5678u64;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng & 0xffff) as f32 / 32768.0 - 1.0) * 0.45
+        };
+        let mut o_emb = vec![0.0f32; OPN4_STATES * OPN4_ORD16_DIM];
+        for s in 0..OPN4_STATES {
+            if (s & 31) == 0 || s < 4096 {
+                for k in 0..OPN4_ORD16_DIM {
+                    o_emb[s * OPN4_ORD16_DIM + k] = next_f();
+                }
+            }
+        }
+        let o_heads: Vec<[f32; OPN4_ORD16_HEAD_LEN]> = (0..OPN4_ORD16_PHASES)
+            .map(|_| std::array::from_fn(|_| next_f() * 3.0))
+            .collect();
+        let ord16 = EndgameOrd16::from_f32(&o_emb, &o_heads).unwrap();
+        let cfg = PureNnueConfig::new(64, 0, 6, false).with_shared_skip(true);
+        let emb = vec![0.0f32; cfg.n_buckets * OPN4_STATES * cfg.stride()];
+        let heads: Vec<Vec<f32>> = (0..PHASE_COUNT).map(|_| vec![0.0f32; cfg.head_len()]).collect();
+        let mut net = PureNnueNetwork::from_f32(cfg, &emb, &heads, EndgameOrderingHead::default()).unwrap();
+        net.set_ord16(Some(ord16));
+        let mut buf = Vec::new();
+        net.write(&mut buf).unwrap();
+        let loaded = PureNnueNetwork::read(&buf[4..]).unwrap();
+        let loaded_o16 = loaded.ord16().expect("ord16 round-trip missing");
+
+        let mut board = Board::new();
+        for step in 0..56 {
+            let phase = phase_of(&board);
+            if phase >= OPN4_ORD16_PHASE_START {
+                let st = EvalState::from_board(board);
+                let idx: &[u16; FEATURE_COUNT] = st.current_indices()[..FEATURE_COUNT].try_into().unwrap();
+                let my_m = board.get_moves().count_ones();
+                let opp_m = board.get_opponent_moves().count_ones();
+                let gq = PureNnueNetwork::globals_q15(&board, my_m, opp_m);
+                let s_v = loaded_o16.evaluate_scalar(phase, idx, gq);
+                let f_v = loaded.evaluate_ordering(phase, &board, idx, my_m, opp_m);
+                assert_eq!(s_v, f_v, "ord16 mismatch step={step} phase={phase}");
+            }
+            let moves = board.get_moves();
+            if moves == 0 {
+                if board.get_opponent_moves() == 0 {
+                    break;
+                }
+                board = board.board_after_pass();
+            } else {
+                let sq = moves.trailing_zeros() as usize;
+                let bit = 1u64 << sq;
+                board = board.after_known_move(bit, board.flip_mask(bit));
             }
         }
     }

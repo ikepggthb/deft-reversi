@@ -575,6 +575,13 @@ impl PatternModel {
         }
         self
     }
+
+    pub fn with_ord16(mut self, ord16: Option<pure_nnue::EndgameOrd16>) -> Self {
+        if let Some(pn) = &mut self.pure_nnue {
+            Arc::make_mut(pn).set_ord16(ord16);
+        }
+        self
+    }
     /// 線形テーブル（パターン重み・モビリティ重み・バイアス）を学習用 `f32`（石差単位）へ復元します。
     #[cfg(feature = "tuning")]
     pub fn export_linear_f32(&self) -> (Vec<f32>, Vec<f32>, [f32; PHASE_COUNT]) {
