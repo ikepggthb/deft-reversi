@@ -1,8 +1,8 @@
 use clap::{Parser, ValueEnum};
 use deft_reversi_engine::{
     Board, EndgameOrd16, EndgameOrderingHead, MOBILITY_WEIGHT_COUNT, Model, OPN4_ORD16_DIM,
-    OPN4_ORD16_HEAD_LEN, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES, OPN4_STATES, PHASE_COUNT,
-    PatternModel, PureNnueConfig, PureNnueNetwork,
+    OPN4_ORD16_PHASES, OPN4_ORD16_PHASE_START, OPN4_STATES, PHASE_COUNT, PatternModel,
+    PureNnueConfig, PureNnueNetwork, opn4_ord16_head_len,
 };
 const OPN4_PAT_SLOT: [usize; 14] = [0, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1];
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
@@ -114,6 +114,7 @@ unsafe extern "C" {
         n_slots: i32,
         w2_dim: i32,
         shared_skip: i32,
+        parity_buckets: i32,
         weight_count: u32,
         block_cap: u32,
         batch_size: u32,
@@ -163,9 +164,18 @@ struct Args {
     /// Shared pre-clamp linear skip over all `main_dim` accumulator channels (requires `skip_dim == 0`).
     #[arg(long)]
     shared_skip: bool,
-    /// Train a dedicated EndgameOrd16 1-layer ordering NN (stones 40..=63) and attach to this OPN4 `.dpr2`.
+    /// Split buckets by turn parity `(phase / group_len) * 2 + (phase & 1)` (requires even `--buckets`).
+    #[arg(long)]
+    parity_buckets: bool,
+    /// Train a dedicated EndgameOrd16 ordering NN (stones 40..=63) and attach to this OPN4 `.dpr2`.
     #[arg(long)]
     train_ord16: Option<PathBuf>,
+    /// EndgameOrd16 Layer-2 width: 0 = 1-layer SCReLU, 8 or 16 = C4-shared 64->W2 SCReLU (no pairwise).
+    #[arg(long, default_value_t = 8)]
+    ord16_w2: usize,
+    /// EndgameOrd16 bucket count: 1 = shared endgame (8.94 MiB), 2 = parity split (17.88 MiB).
+    #[arg(long, default_value_t = 2)]
+    ord16_buckets: usize,
     #[arg(long)]
     data: Option<PathBuf>,
     #[arg(long)]
@@ -735,9 +745,15 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
     assert!(base_pat.pure_nnue().is_some(), "--train-ord16 base model must be OPN4");
     let (_, mob_f32, bias_f32) = base_pat.export_linear_f32();
 
+    let ord_w2 = args.ord16_w2;
+    let ord_bkt = args.ord16_buckets;
+    assert!(matches!(ord_w2, 0 | 8 | 16), "--ord16-w2 must be 0, 8, or 16");
+    assert!(matches!(ord_bkt, 1 | 2), "--ord16-buckets must be 1 or 2");
+    let ord_hlen = opn4_ord16_head_len(ord_w2);
+
     let (pat_nsq, pat_coords, pat_offsets, pat_sizes) = build_tables();
-    let hlen_gpu = unsafe { pure_nnue_head_len(OPN4_ORD16_DIM as i32, 0, 0, 1, 0, 1) } as usize;
-    assert_eq!(hlen_gpu, OPN4_ORD16_HEAD_LEN, "GPU/CPU Ord16 head_len mismatch!");
+    let hlen_gpu = unsafe { pure_nnue_head_len(OPN4_ORD16_DIM as i32, 0, 0, 1, ord_w2 as i32, 1) } as usize;
+    assert_eq!(hlen_gpu, ord_hlen, "GPU/CPU Ord16 head_len mismatch!");
     assert_eq!(
         unsafe { pure_nnue_upload_tables(pat_nsq.as_ptr(), pat_coords.as_ptr(), pat_offsets.as_ptr()) },
         0
@@ -782,29 +798,42 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
     }
     let total_train_records: u64 = files.iter().map(|(_, _, n)| *n).sum();
     eprintln!(
-        "EndgameOrd16 (16ch 1-layer SCReLU + 16ch shared skip, 1 bucket, frozen mob+bias from {}): stones {}..={}, {} phases, {} records/ep, {} epochs",
-        base_path.display(), s_lo, s_hi, files.len(), total_train_records, args.epochs
+        "EndgameOrd16 (w2={} bkt={} head_len={}, frozen mob+bias from {}): stones {}..={}, {} phases, {} records/ep, {} epochs",
+        ord_w2, ord_bkt, ord_hlen, base_path.display(), s_lo, s_hi, files.len(), total_train_records, args.epochs
     );
 
     let mut rng = StdRng::seed_from_u64(args.seed ^ 0x4f31_3641_u64);
-    let mut init_emb = vec![0.0f32; OPN4_STATES * OPN4_ORD16_DIM];
+    let mut init_emb = vec![0.0f32; ord_bkt * OPN4_STATES * OPN4_ORD16_DIM];
     for x in &mut init_emb { *x = rng.gen_range(-0.02f32..0.02f32); }
-    let mut init_heads = vec![0.0f32; PHASE_COUNT * OPN4_ORD16_HEAD_LEN];
-    let out_s = (2.0 / (4 * OPN4_ORD16_DIM) as f32).sqrt();
+    let mut init_heads = vec![0.0f32; PHASE_COUNT * ord_hlen];
     for p in 0..PHASE_COUNT {
-        let h = &mut init_heads[p * OPN4_ORD16_HEAD_LEN..(p + 1) * OPN4_ORD16_HEAD_LEN];
+        let h = &mut init_heads[p * ord_hlen..(p + 1) * ord_hlen];
         for i in 0..(3 * OPN4_ORD16_DIM) { h[i] = rng.gen_range(-0.05..0.05); }
-        for i in 0..OPN4_ORD16_DIM {
-            h[3 * OPN4_ORD16_DIM + i] = 0.5;
-            h[4 * OPN4_ORD16_DIM + i] = rng.gen_range(-out_s..out_s);
-            h[5 * OPN4_ORD16_DIM + i] = rng.gen_range(-0.05..0.05);
+        for i in 0..OPN4_ORD16_DIM { h[3 * OPN4_ORD16_DIM + i] = 0.5; }
+        if ord_w2 == 0 {
+            let out_s = (2.0 / (4 * OPN4_ORD16_DIM) as f32).sqrt();
+            for i in 0..OPN4_ORD16_DIM {
+                h[4 * OPN4_ORD16_DIM + i] = rng.gen_range(-out_s..out_s);
+                h[5 * OPN4_ORD16_DIM + i] = rng.gen_range(-0.05..0.05);
+            }
+        } else {
+            let off_w2 = 4 * OPN4_ORD16_DIM;
+            let off_b2 = off_w2 + 64 * ord_w2;
+            let off_out = off_b2 + ord_w2;
+            let off_skip = off_out + ord_w2;
+            let w2_s = (2.0 / 64.0f32).sqrt();
+            let out_s = (2.0 / (4 * ord_w2) as f32).sqrt();
+            for i in off_w2..off_b2 { h[i] = rng.gen_range(-w2_s..w2_s); }
+            for i in off_b2..off_out { h[i] = 0.1; }
+            for i in off_out..off_skip { h[i] = rng.gen_range(-out_s..out_s); }
+            for i in off_skip..(off_skip + OPN4_ORD16_DIM) { h[i] = rng.gen_range(-0.05..0.05); }
         }
-        h[OPN4_ORD16_HEAD_LEN - 1] = 0.0;
+        h[ord_hlen - 1] = 0.0;
     }
 
     let st = unsafe {
         pure_nnue_create(
-            0, OPN4_ORD16_DIM as i32, 0, 1, 0, 1, 0, 1,
+            0, OPN4_ORD16_DIM as i32, 0, ord_bkt as i32, 0, 1, ord_w2 as i32, 1, 0,
             OPN4_STATES as u32, args.block_records as u32, args.batch as u32,
             args.emb_decay, args.decay, args.l2, args.huber_delta,
             init_emb.as_ptr(), init_heads.as_ptr(), mob_f32.as_ptr(), bias_f32.as_ptr(),
@@ -867,9 +896,9 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
     let blocks_per_epoch: usize = files.iter().map(|(_, _, n)| (*n as usize).div_ceil(args.block_records)).sum();
     let mut super_records = Vec::with_capacity(max_groups * args.block_records);
     let mut super_groups = Vec::with_capacity(max_groups);
-    let mut h_emb = vec![0.0f32; OPN4_STATES * OPN4_ORD16_DIM];
-    let mut h_emb_seen = vec![0u32; OPN4_STATES];
-    let mut h_heads = vec![0.0f32; PHASE_COUNT * OPN4_ORD16_HEAD_LEN];
+    let mut h_emb = vec![0.0f32; ord_bkt * OPN4_STATES * OPN4_ORD16_DIM];
+    let mut h_emb_seen = vec![0u32; ord_bkt * OPN4_STATES];
+    let mut h_heads = vec![0.0f32; PHASE_COUNT * ord_hlen];
     let mut h_mob_w = vec![0.0f32; PHASE_COUNT * MOBILITY_WEIGHT_COUNT];
     let mut h_mob_seen = vec![0u32; PHASE_COUNT * MOBILITY_WEIGHT_COUNT];
     let mut h_bias_w = vec![0.0f32; PHASE_COUNT];
@@ -899,7 +928,7 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
             super_records.clear();
             super_groups.clear();
             let mut used_phase = [false; PHASE_COUNT];
-            let mut bucket_emb_lr = [0.0f32; 1];
+            let mut bucket_emb_lr = vec![0.0f32; ord_bkt];
             let mut next_pending = Vec::new();
             let mut try_add = |index: usize, start: u64| -> bool {
                 let s = files[index].0;
@@ -911,7 +940,8 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
                 block_done += 1;
                 let emb_lr = args.embedding_lr * lr_scale;
                 let dense_lr = args.dense_lr * lr_scale;
-                bucket_emb_lr[0] = emb_lr;
+                let b = if ord_bkt == 2 { p & 1 } else { 0 };
+                bucket_emb_lr[b] = emb_lr;
 
                 let count = args.block_records.min((files[index].2 - start) as usize);
                 let mut batch = rd_read_slice(&mut files[index].1, start, count, &mut tmp_buf);
@@ -977,44 +1007,47 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
                 },
                 0
             );
-            // Shrink embeddings per pattern
-            let mut shrunk_emb = vec![0.0f32; OPN4_STATES * OPN4_ORD16_DIM];
-            let mut offset = 0usize;
-            for &sz in &pat_sizes {
-                let mut mean = [0.0f64; OPN4_ORD16_DIM];
-                let mut count = 0.0f64;
-                for i in offset..(offset + sz) {
-                    let n = f64::from(h_emb_seen[i]);
-                    if n > 0.0 {
-                        count += n;
+            // Shrink embeddings per bucket and per pattern
+            let mut shrunk_emb = vec![0.0f32; ord_bkt * OPN4_STATES * OPN4_ORD16_DIM];
+            for bkt in 0..ord_bkt {
+                let mut offset = bkt * OPN4_STATES;
+                for &sz in &pat_sizes {
+                    let mut mean = [0.0f64; OPN4_ORD16_DIM];
+                    let mut count = 0.0f64;
+                    for i in offset..(offset + sz) {
+                        let n = f64::from(h_emb_seen[i]);
+                        if n > 0.0 {
+                            count += n;
+                            let base = i * OPN4_ORD16_DIM;
+                            for k in 0..OPN4_ORD16_DIM { mean[k] += n * f64::from(h_emb[base + k]); }
+                        }
+                    }
+                    for i in offset..(offset + sz) {
+                        let seen = h_emb_seen[i] as f32;
+                        let keep = if seen + args.shrink > 0.0 { seen / (seen + args.shrink) } else { 0.0 };
                         let base = i * OPN4_ORD16_DIM;
-                        for k in 0..OPN4_ORD16_DIM { mean[k] += n * f64::from(h_emb[base + k]); }
+                        for k in 0..OPN4_ORD16_DIM {
+                            let avg = if count > 0.0 { (mean[k] / count) as f32 } else { 0.0 };
+                            shrunk_emb[base + k] = avg + keep * (h_emb[base + k] - avg);
+                        }
                     }
+                    offset += sz;
                 }
-                for i in offset..(offset + sz) {
-                    let seen = h_emb_seen[i] as f32;
-                    let keep = if seen + args.shrink > 0.0 { seen / (seen + args.shrink) } else { 0.0 };
-                    let base = i * OPN4_ORD16_DIM;
-                    for k in 0..OPN4_ORD16_DIM {
-                        let avg = if count > 0.0 { (mean[k] / count) as f32 } else { 0.0 };
-                        shrunk_emb[base + k] = avg + keep * (h_emb[base + k] - avg);
-                    }
-                }
-                offset += sz;
             }
             let nearest = |p: usize| *trained.iter().min_by_key(|&&q| (p.abs_diff(q), q)).unwrap();
-            let mut ord_heads = vec![[0.0f32; OPN4_ORD16_HEAD_LEN]; OPN4_ORD16_PHASES];
+            let mut ord_heads: Vec<Vec<f32>> = Vec::with_capacity(OPN4_ORD16_PHASES);
             for i in 0..OPN4_ORD16_PHASES {
                 let q = nearest(OPN4_ORD16_PHASE_START + i);
-                ord_heads[i].copy_from_slice(&h_heads[q * OPN4_ORD16_HEAD_LEN..(q + 1) * OPN4_ORD16_HEAD_LEN]);
+                ord_heads.push(h_heads[q * ord_hlen..(q + 1) * ord_hlen].to_vec());
             }
-            let ord16 = EndgameOrd16::from_f32(&shrunk_emb, &ord_heads).unwrap();
+            let ord16 = EndgameOrd16::from_f32_v2(ord_w2, ord_bkt, &shrunk_emb, &ord_heads).unwrap();
             let attached = base_model.clone().with_ord16(Some(ord16));
 
             // Parity check on phase 46 (stones 50, e=14)
             let q = 46usize;
             if !cal_samples[q].is_empty() {
                 let hh = &ord_heads[q - OPN4_ORD16_PHASE_START];
+                let bkt_off = (if ord_bkt == 2 { q & 1 } else { 0 }) * OPN4_STATES;
                 let net = attached.pattern().pure_nnue().unwrap();
                 let mut max_diff = 0.0f64;
                 let mut sum_fp = 0.0f64;
@@ -1036,11 +1069,12 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
                     let gf = [g[0] as f64 / 127.0, g[1] as f64 / 127.0, g[2] as f64 / 127.0];
                     let mut a_sum = [0.0f64; OPN4_ORD16_DIM];
                     let mut h_sum = [0.0f64; OPN4_ORD16_DIM];
+                    let mut c_dir = [[0.0f64; OPN4_ORD16_DIM]; 4];
                     for r in 0..4 {
                         let mut a = [0.0f64; OPN4_ORD16_DIM];
                         let mut poff = 0usize;
                         for p in 0..14 {
-                            let st_i = poff + usize::from(idx[p * 4 + r]);
+                            let st_i = bkt_off + poff + usize::from(idx[p * 4 + r]);
                             for k in 0..OPN4_ORD16_DIM { a[k] += shrunk_emb[st_i * OPN4_ORD16_DIM + k] as f64; }
                             poff += sizes[p];
                         }
@@ -1051,13 +1085,36 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
                                 + gf[1] * hh[OPN4_ORD16_DIM + k] as f64
                                 + gf[2] * hh[2 * OPN4_ORD16_DIM + k] as f64;
                             let c = (a[k] + bk).clamp(0.0, 1.0);
+                            c_dir[r][k] = c;
                             h_sum[k] += c * c;
                         }
                     }
-                    let mut nn = hh[OPN4_ORD16_HEAD_LEN - 1] as f64;
-                    for k in 0..OPN4_ORD16_DIM {
-                        nn += h_sum[k] * hh[4 * OPN4_ORD16_DIM + k] as f64
-                            + a_sum[k] * hh[5 * OPN4_ORD16_DIM + k] as f64;
+                    let mut nn = hh[ord_hlen - 1] as f64;
+                    if ord_w2 == 0 {
+                        for k in 0..OPN4_ORD16_DIM {
+                            nn += h_sum[k] * hh[4 * OPN4_ORD16_DIM + k] as f64
+                                + a_sum[k] * hh[5 * OPN4_ORD16_DIM + k] as f64;
+                        }
+                    } else {
+                        let off_w2 = 4 * OPN4_ORD16_DIM;
+                        let off_b2 = off_w2 + 64 * ord_w2;
+                        let off_out = off_b2 + ord_w2;
+                        let off_skip = off_out + ord_w2;
+                        for r in 0..4 {
+                            for j in 0..ord_w2 {
+                                let mut p2 = hh[off_b2 + j] as f64;
+                                for d in 0..4 {
+                                    for k in 0..OPN4_ORD16_DIM {
+                                        p2 += c_dir[(d + r) & 3][k] * hh[off_w2 + (d * OPN4_ORD16_DIM + k) * ord_w2 + j] as f64;
+                                    }
+                                }
+                                let c2 = p2.clamp(0.0, 1.0);
+                                nn += c2 * c2 * hh[off_out + j] as f64;
+                            }
+                        }
+                        for k in 0..OPN4_ORD16_DIM {
+                            nn += a_sum[k] * hh[off_skip + k] as f64;
+                        }
                     }
                     let fp_pred = (base + nn).clamp(-64.0, 64.0);
                     let int_pred = (base + net.evaluate_ordering(q, &b, &idx, my_m, opp_m) as f64 / 128.0).clamp(-64.0, 64.0);
@@ -1077,10 +1134,11 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
             let (o_all, f_all, n_all) = eval_ord16_set(&attached, 36..=59);
             let (o_e13, f_e13, _) = eval_ord16_set(&attached, 46..=47);
             let (o_e15, f_e15, _) = eval_ord16_set(&attached, 42..=45);
+            let (o_e19, f_e19, _) = eval_ord16_set(&attached, 36..=41);
             let (o_e1, f_e1, _) = eval_ord16_set(&attached, 48..=59);
             if n_all > 0 {
                 eprintln!(
-                    "  val ord16/full: all(e1-24)={o_all:.4}/{f_all:.4} | e1-12={o_e1:.4}/{f_e1:.4} | e13-14={o_e13:.4}/{f_e13:.4} | e15-18={o_e15:.4}/{f_e15:.4}"
+                    "  val ord16/full: all(e1-24)={o_all:.4}/{f_all:.4} | e1-12={o_e1:.4}/{f_e1:.4} | e13-14={o_e13:.4}/{f_e13:.4} | e15-18={o_e15:.4}/{f_e15:.4} | e19-24={o_e19:.4}/{f_e19:.4}"
                 );
             }
             let mut bytes = Vec::new();
@@ -1118,7 +1176,8 @@ fn main() {
     let (arch_id, main_dim, skip_dim) = args.arch.id_and_dims();
     let cfg = PureNnueConfig::new(main_dim, skip_dim, args.buckets, args.film)
         .with_extensions(args.w2, args.slots)
-        .with_shared_skip(args.shared_skip);
+        .with_shared_skip(args.shared_skip)
+        .with_parity_buckets(args.parity_buckets);
     cfg.validate().expect("invalid OPN4 config");
 
     if let Some(model_path) = &args.fit_ordering_only {
@@ -1207,8 +1266,8 @@ fn main() {
     }
     let total_train_records: u64 = files.iter().map(|(_, _, n)| *n).sum();
     eprintln!(
-        "PureNNUE {:?} (main={} skip={} shared_skip={} stride={}B bkt={} film={} slots={} w2={} head_len={}): {} phases, {} train records/epoch, {} epochs",
-        args.arch, main_dim, skip_dim, args.shared_skip, cfg.stride(), args.buckets, args.film, args.slots, args.w2, cfg.head_len(),
+        "PureNNUE {:?} (main={} skip={} shared_skip={} parity_bkt={} stride={}B bkt={} film={} slots={} w2={} head_len={}): {} phases, {} train records/epoch, {} epochs",
+        args.arch, main_dim, skip_dim, args.shared_skip, args.parity_buckets, cfg.stride(), args.buckets, args.film, args.slots, args.w2, cfg.head_len(),
         files.len(), total_train_records, args.epochs
     );
 
@@ -1239,7 +1298,7 @@ fn main() {
     let st = unsafe {
         pure_nnue_create(
             arch_id, main_dim as i32, skip_dim as i32, args.buckets as i32, i32::from(args.film),
-            args.slots as i32, args.w2 as i32, i32::from(args.shared_skip),
+            args.slots as i32, args.w2 as i32, i32::from(args.shared_skip), i32::from(args.parity_buckets),
             OPN4_STATES as u32, args.block_records as u32, args.batch as u32,
             args.emb_decay, args.decay, args.l2, args.huber_delta,
             init_emb.as_ptr(), init_heads.as_ptr(), std::ptr::null(), init_bias.as_ptr(),

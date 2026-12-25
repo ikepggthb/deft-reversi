@@ -77,6 +77,7 @@ pub use {
         pure_nnue::{
             EndgameOrd16, OPN4_ORD16_DIM, OPN4_ORD16_HEAD_LEN, OPN4_ORD16_PHASES,
             OPN4_ORD16_PHASE_START, OPN4_SECOND, OPN4_STATES, PureNnueConfig, PureNnueNetwork,
+            opn4_ord16_head_len,
         },
     },
     search::{ProbCutRule, ProbCutSigmas},

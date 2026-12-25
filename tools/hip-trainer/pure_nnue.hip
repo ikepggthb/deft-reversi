@@ -61,6 +61,7 @@ struct PureNnueState {
     int n_slots;
     int w2_dim;
     int shared_skip;
+    int parity_buckets;
     int head_len;
     int b_wg;
     uint32_t weight_count;
@@ -113,9 +114,14 @@ struct PureNnueState {
 };
 
 static inline int calc_head_len(int main_dim, int skip_dim, int use_film, int n_slots, int w2_dim, int shared_skip) {
-    if (w2_dim == 0) {
+    if (main_dim == 16 && w2_dim == 0) {
         // Dedicated EndgameOrd16 1-layer head: w1_glob[3][16] + b1[16] + out[16] + skip[16] + bias[1] = 97
         return PN_GLOBALS * main_dim + main_dim * 3 + 1;
+    }
+    if (main_dim == 16) {
+        // Dedicated EndgameOrd16-v2 2-layer C4-shared head (NO pairwise):
+        // w1_glob[3][16] + b1[16] + w2[64][w2_dim] + b2[w2_dim] + out[w2_dim] + skip[16] + bias[1]
+        return PN_GLOBALS * main_dim + main_dim + 4 * main_dim * w2_dim + 2 * w2_dim + main_dim + 1;
     }
     int pw = main_dim / 2;
     int slot_pw = n_slots * pw;
@@ -123,6 +129,18 @@ static inline int calc_head_len(int main_dim, int skip_dim, int use_film, int n_
     int off = n_slots * PN_GLOBALS * main_dim + n_slots * main_dim + (use_film ? n_slots * main_dim : 0);
     off += 4 * slot_pw * w2_dim + w2_dim + w2_dim + skip_w_len + 1;
     return off;
+}
+
+__device__ __forceinline__ uint32_t pn_bucket_of(uint32_t phase, int n_buckets, int parity_buckets) {
+    if (parity_buckets != 0) {
+        uint32_t groups = (uint32_t)(n_buckets >> 1);
+        uint32_t g = (phase * groups) / (uint32_t)PHASE_COUNT;
+        if (g >= groups) g = groups - 1u;
+        return g * 2u + (phase & 1u);
+    }
+    uint32_t b = (phase * (uint32_t)n_buckets) / (uint32_t)PHASE_COUNT;
+    if (b >= (uint32_t)n_buckets) b = (uint32_t)(n_buckets - 1);
+    return b;
 }
 
 __device__ __forceinline__ uint64_t pn_get_moves(uint64_t p, uint64_t o) {
@@ -178,6 +196,7 @@ __global__ void __launch_bounds__(B_WG * 32, 2) pure_nnue_fwd_bwd_kernel(
     int chunk_start,
     int wgs_per_group,
     int n_buckets,
+    int parity_buckets,
     uint32_t weight_count,
     float huber_delta,
     const GroupMeta* __restrict__ groups,
@@ -228,8 +247,7 @@ __global__ void __launch_bounds__(B_WG * 32, 2) pure_nnue_fwd_bwd_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const uint32_t phase = gm.phase;
-    uint32_t bucket = (phase * (uint32_t)n_buckets) / (uint32_t)PHASE_COUNT;
-    if (bucket >= (uint32_t)n_buckets) bucket = (uint32_t)(n_buckets - 1);
+    const uint32_t bucket = pn_bucket_of(phase, n_buckets, parity_buckets);
     const uint32_t bucket_off = bucket * weight_count;
 
     __shared__ float s_head[HEAD_LEN];
@@ -706,12 +724,13 @@ __global__ void __launch_bounds__(B_WG * 32, 2) pure_nnue_fwd_bwd_kernel(
     }
 }
 
-// Dedicated EndgameOrd16 1-layer NN kernel (1 bucket, 16ch SCReLU + 16ch shared skip, frozen mob+bias)
+// Dedicated EndgameOrd16 1-layer NN kernel (1 or 2 parity buckets, 16ch SCReLU + 16ch shared skip, frozen mob+bias)
 template<int B_WG>
 __global__ void __launch_bounds__(B_WG * 32, 4) ord16_fwd_bwd_kernel(
     int num_groups,
     int chunk_start,
     int wgs_per_group,
+    int n_buckets,
     uint32_t weight_count,
     float huber_delta,
     const GroupMeta* __restrict__ groups,
@@ -748,6 +767,8 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_fwd_bwd_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const uint32_t phase = gm.phase;
+    const uint32_t bucket = (n_buckets == 2) ? (phase & 1u) : 0u;
+    const uint32_t bucket_off = bucket * weight_count;
 
     __shared__ float s_head[HEAD_LEN];
     __shared__ float s_hgrad[HEAD_LEN];
@@ -806,10 +827,10 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_fwd_bwd_kernel(
                 + g2 * s_head[2 * DIM + lane];
             #pragma unroll 1
             for (int pat = 0; pat < N_PATTERNS; ++pat) {
-                a0 += emb[(size_t)s_pat[wid][pat * 4 + 0] * DIM + lane];
-                a1 += emb[(size_t)s_pat[wid][pat * 4 + 1] * DIM + lane];
-                a2 += emb[(size_t)s_pat[wid][pat * 4 + 2] * DIM + lane];
-                a3 += emb[(size_t)s_pat[wid][pat * 4 + 3] * DIM + lane];
+                a0 += emb[(size_t)(bucket_off + s_pat[wid][pat * 4 + 0]) * DIM + lane];
+                a1 += emb[(size_t)(bucket_off + s_pat[wid][pat * 4 + 1]) * DIM + lane];
+                a2 += emb[(size_t)(bucket_off + s_pat[wid][pat * 4 + 2]) * DIM + lane];
+                a3 += emb[(size_t)(bucket_off + s_pat[wid][pat * 4 + 3]) * DIM + lane];
             }
             a_sum = a0 + a1 + a2 + a3;
             pre0 = a0 + bk; pre1 = a1 + bk; pre2 = a2 + bk; pre3 = a3 + bk;
@@ -876,13 +897,280 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_fwd_bwd_kernel(
                         g_val += d_emb[nxt];
                     }
                 }
-                size_t base = (size_t)idx * DIM;
+                uint32_t state = bucket_off + idx;
+                size_t base = (size_t)state * DIM;
                 if (lane < DIM) atomicAdd(&emb_grad[base + lane], g_val);
                 if (lane == 0) {
-                    if (emb_seen[idx] < 1000000000u) atomicAdd(&emb_seen[idx], cnt);
-                    if (atomicAdd(&emb_hits[idx], 1u) == 0u) {
+                    if (emb_seen[state] < 1000000000u) atomicAdd(&emb_seen[state], cnt);
+                    if (atomicAdd(&emb_hits[state], 1u) == 0u) {
                         uint32_t pos = atomicAdd(emb_touched_cnt, 1u);
-                        if (pos < MAX_TOUCHED) emb_touched[pos] = idx;
+                        if (pos < MAX_TOUCHED) emb_touched[pos] = state;
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    float* __restrict__ hgrad = head_grad + (size_t)gid * HEAD_LEN;
+    for (int i = tid; i < HEAD_LEN; i += WG_THREADS) {
+        float v = s_hgrad[i];
+        if (v != 0.0f) atomicAdd(&hgrad[i], v);
+    }
+    if (tid < 4) {
+        atomicAdd(&group_stats[gid * 4 + tid], s_wg_stats[tid]);
+    }
+}
+
+// Dedicated EndgameOrd16-v2 2-layer C4-shared NN kernel:
+// 16ch CReLU (NO pairwise) -> C4-shared W2 (64 -> W2_DIM) -> SCReLU -> out + 16ch shared linear skip.
+template<int W2_DIM, int B_WG>
+__global__ void __launch_bounds__(B_WG * 32, 4) ord16_v2_fwd_bwd_kernel(
+    int num_groups,
+    int chunk_start,
+    int wgs_per_group,
+    int n_buckets,
+    uint32_t weight_count,
+    float huber_delta,
+    const GroupMeta* __restrict__ groups,
+    const RawRecord* __restrict__ records,
+    const float* __restrict__ emb,
+    const float* __restrict__ heads,
+    const float* __restrict__ mob_w,
+    const float* __restrict__ bias_w,
+    float* __restrict__ head_grad,
+    float* __restrict__ group_stats,
+    float* __restrict__ emb_grad,
+    uint32_t* __restrict__ emb_hits,
+    uint32_t* __restrict__ emb_seen,
+    uint32_t* __restrict__ emb_touched,
+    uint32_t* __restrict__ emb_touched_cnt
+) {
+    constexpr int DIM = 16;
+    constexpr int W2_IN = 4 * DIM;                     // 64
+    constexpr int OFF_B1 = PN_GLOBALS * DIM;           // 48
+    constexpr int OFF_W2 = OFF_B1 + DIM;               // 64
+    constexpr int OFF_B2 = OFF_W2 + W2_IN * W2_DIM;    // 576 (w2=8) / 1088 (w2=16)
+    constexpr int OFF_OUT = OFF_B2 + W2_DIM;
+    constexpr int OFF_SKIP = OFF_OUT + W2_DIM;
+    constexpr int OFF_BIAS = OFF_SKIP + DIM;
+    constexpr int HEAD_LEN = OFF_BIAS + 1;
+    constexpr int WG_THREADS = B_WG * 32;
+
+    const int gid = blockIdx.x / wgs_per_group;
+    const int wg_local = blockIdx.x % wgs_per_group;
+    if (gid >= num_groups) return;
+
+    const GroupMeta gm = groups[gid];
+    const uint32_t base_rec = (uint32_t)chunk_start + (uint32_t)(wg_local * B_WG);
+    if (base_rec >= gm.count) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t phase = gm.phase;
+    const uint32_t bucket = (n_buckets == 2) ? (phase & 1u) : 0u;
+    const uint32_t bucket_off = bucket * weight_count;
+
+    __shared__ float s_head[HEAD_LEN];
+    __shared__ float s_hgrad[HEAD_LEN];
+    __shared__ uint32_t s_pat[B_WG][N_FEATURES];
+    __shared__ float s_globals[B_WG][3];
+    __shared__ uint32_t s_mob[B_WG];
+    __shared__ float s_c[B_WG][4][DIM];
+    __shared__ float s_dp2[B_WG][4][W2_DIM];
+    __shared__ float s_wg_stats[4];
+
+    const float* __restrict__ g_head = heads + (size_t)phase * HEAD_LEN;
+    for (int i = tid; i < HEAD_LEN; i += WG_THREADS) {
+        s_head[i] = g_head[i];
+        s_hgrad[i] = 0.0f;
+    }
+    if (tid < 4) s_wg_stats[tid] = 0.0f;
+    __syncthreads();
+
+    const uint32_t rec_idx = base_rec + (uint32_t)wid;
+    if (rec_idx < gm.count) {
+        const RawRecord rec = records[gm.offset + rec_idx];
+        const uint64_t p_bits = rec.player;
+        const uint64_t o_bits = rec.opponent;
+        const float target = (float)rec.value;
+
+        if (lane < 28) {
+            int f0 = lane, f1 = lane + 28;
+            s_pat[wid][f0] = pn_extract_feat(p_bits, o_bits, f0 >> 2, f0 & 3);
+            s_pat[wid][f1] = pn_extract_feat(p_bits, o_bits, f1 >> 2, f1 & 3);
+        }
+        if (lane == 0) {
+            uint32_t own_m = __popcll(pn_get_moves(p_bits, o_bits));
+            uint32_t opp_m = __popcll(pn_get_moves(o_bits, p_bits));
+            uint32_t own_d = __popcll(p_bits);
+            s_mob[wid] = 64u + own_m - opp_m;
+            uint32_t g0 = own_m * 4u; if (g0 > 127u) g0 = 127u;
+            uint32_t g1 = opp_m * 4u; if (g1 > 127u) g1 = 127u;
+            uint32_t g2 = own_d * 2u; if (g2 > 127u) g2 = 127u;
+            s_globals[wid][0] = (float)g0 * (1.0f / 127.0f);
+            s_globals[wid][1] = (float)g1 * (1.0f / 127.0f);
+            s_globals[wid][2] = (float)g2 * (1.0f / 127.0f);
+        }
+        __builtin_amdgcn_wave_barrier();
+
+        const float g0 = s_globals[wid][0];
+        const float g1 = s_globals[wid][1];
+        const float g2 = s_globals[wid][2];
+        const float base_pred = mob_w[phase * MOB_COUNT + s_mob[wid]] + bias_w[phase];
+
+        float pre[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a_sum = 0.0f;
+        float skip_lane = 0.0f;
+        if (lane < DIM) {
+            float bk = s_head[OFF_B1 + lane]
+                + g0 * s_head[0 * DIM + lane]
+                + g1 * s_head[1 * DIM + lane]
+                + g2 * s_head[2 * DIM + lane];
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            #pragma unroll 1
+            for (int pat = 0; pat < N_PATTERNS; ++pat) {
+                a0 += emb[(size_t)(bucket_off + s_pat[wid][pat * 4 + 0]) * DIM + lane];
+                a1 += emb[(size_t)(bucket_off + s_pat[wid][pat * 4 + 1]) * DIM + lane];
+                a2 += emb[(size_t)(bucket_off + s_pat[wid][pat * 4 + 2]) * DIM + lane];
+                a3 += emb[(size_t)(bucket_off + s_pat[wid][pat * 4 + 3]) * DIM + lane];
+            }
+            a_sum = a0 + a1 + a2 + a3;
+            skip_lane = a_sum * s_head[OFF_SKIP + lane];
+            pre[0] = a0 + bk; pre[1] = a1 + bk; pre[2] = a2 + bk; pre[3] = a3 + bk;
+            s_c[wid][0][lane] = fminf(fmaxf(pre[0], 0.0f), 1.0f);
+            s_c[wid][1][lane] = fminf(fmaxf(pre[1], 0.0f), 1.0f);
+            s_c[wid][2][lane] = fminf(fmaxf(pre[2], 0.0f), 1.0f);
+            s_c[wid][3][lane] = fminf(fmaxf(pre[3], 0.0f), 1.0f);
+        }
+        __builtin_amdgcn_wave_barrier();
+
+        // Layer 2: C4-shared 64 -> W2_DIM + SCReLU
+        float p2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float h2_sum = 0.0f;
+        float l2_lane = 0.0f;
+        if (lane < W2_DIM) {
+            float b2 = s_head[OFF_B2 + lane];
+            p2[0] = b2; p2[1] = b2; p2[2] = b2; p2[3] = b2;
+            #pragma unroll 1
+            for (int d = 0; d < 4; ++d) {
+                #pragma unroll
+                for (int k = 0; k < DIM; ++k) {
+                    float w = s_head[OFF_W2 + (d * DIM + k) * W2_DIM + lane];
+                    p2[0] += s_c[wid][(d + 0) & 3][k] * w;
+                    p2[1] += s_c[wid][(d + 1) & 3][k] * w;
+                    p2[2] += s_c[wid][(d + 2) & 3][k] * w;
+                    p2[3] += s_c[wid][(d + 3) & 3][k] * w;
+                }
+            }
+            h2_sum = pn_screlu(p2[0]) + pn_screlu(p2[1]) + pn_screlu(p2[2]) + pn_screlu(p2[3]);
+            l2_lane = h2_sum * s_head[OFF_OUT + lane];
+        }
+        const float nn_out = pn_wave32_sum(l2_lane + skip_lane) + s_head[OFF_BIAS];
+        const float pred = base_pred + nn_out;
+        const float err = pred - target;
+        const float grad = fminf(fmaxf(err, -huber_delta), huber_delta);
+
+        if (lane == 0) {
+            float abs_e = fabsf(err);
+            float hloss = (abs_e <= huber_delta)
+                ? (0.5f * abs_e * abs_e)
+                : (huber_delta * (abs_e - 0.5f * huber_delta));
+            atomicAdd(&s_wg_stats[0], abs_e);
+            atomicAdd(&s_wg_stats[1], hloss);
+            atomicAdd(&s_wg_stats[2], nn_out);
+            atomicAdd(&s_wg_stats[3], 1.0f);
+            atomicAdd(&s_hgrad[OFF_BIAS], grad);
+        }
+
+        // Backward L2
+        if (lane < W2_DIM) {
+            atomicAdd(&s_hgrad[OFF_OUT + lane], grad * h2_sum);
+            float d_out = grad * s_head[OFF_OUT + lane];
+            float dp0 = pn_screlu_grad(p2[0], d_out);
+            float dp1 = pn_screlu_grad(p2[1], d_out);
+            float dp2 = pn_screlu_grad(p2[2], d_out);
+            float dp3 = pn_screlu_grad(p2[3], d_out);
+            s_dp2[wid][0][lane] = dp0;
+            s_dp2[wid][1][lane] = dp1;
+            s_dp2[wid][2][lane] = dp2;
+            s_dp2[wid][3][lane] = dp3;
+            atomicAdd(&s_hgrad[OFF_B2 + lane], dp0 + dp1 + dp2 + dp3);
+            #pragma unroll 1
+            for (int d = 0; d < 4; ++d) {
+                #pragma unroll
+                for (int k = 0; k < DIM; ++k) {
+                    float dw = s_c[wid][(d + 0) & 3][k] * dp0
+                             + s_c[wid][(d + 1) & 3][k] * dp1
+                             + s_c[wid][(d + 2) & 3][k] * dp2
+                             + s_c[wid][(d + 3) & 3][k] * dp3;
+                    atomicAdd(&s_hgrad[OFF_W2 + (d * DIM + k) * W2_DIM + lane], dw);
+                }
+            }
+        }
+        __builtin_amdgcn_wave_barrier();
+
+        // Backward L1 + shared skip
+        float d_emb[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (lane < DIM) {
+            atomicAdd(&s_hgrad[OFF_SKIP + lane], grad * a_sum);
+            float d_sk = grad * s_head[OFF_SKIP + lane];
+            float dc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll 1
+            for (int d = 0; d < 4; ++d) {
+                #pragma unroll
+                for (int j = 0; j < W2_DIM; ++j) {
+                    float w = s_head[OFF_W2 + (d * DIM + lane) * W2_DIM + j];
+                    dc[0] += s_dp2[wid][(0 + 4 - d) & 3][j] * w;
+                    dc[1] += s_dp2[wid][(1 + 4 - d) & 3][j] * w;
+                    dc[2] += s_dp2[wid][(2 + 4 - d) & 3][j] * w;
+                    dc[3] += s_dp2[wid][(3 + 4 - d) & 3][j] * w;
+                }
+            }
+            float ds = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float din = (pre[r] > 0.0f && pre[r] < 1.0f) ? dc[r] : 0.0f;
+                ds += din;
+                d_emb[r] = din + d_sk;
+            }
+            atomicAdd(&s_hgrad[OFF_B1 + lane], ds);
+            atomicAdd(&s_hgrad[0 * DIM + lane], ds * g0);
+            atomicAdd(&s_hgrad[1 * DIM + lane], ds * g1);
+            atomicAdd(&s_hgrad[2 * DIM + lane], ds * g2);
+        }
+
+        #pragma unroll 1
+        for (int pat = 0; pat < N_PATTERNS; ++pat) {
+            uint32_t idxs[4] = {
+                s_pat[wid][pat * 4 + 0],
+                s_pat[wid][pat * 4 + 1],
+                s_pat[wid][pat * 4 + 2],
+                s_pat[wid][pat * 4 + 3]
+            };
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                uint32_t idx = idxs[r];
+                bool dup = false;
+                for (int prev = 0; prev < r; ++prev) if (idxs[prev] == idx) dup = true;
+                if (dup) continue;
+                uint32_t cnt = 1u;
+                float g_val = d_emb[r];
+                for (int nxt = r + 1; nxt < 4; ++nxt) {
+                    if (idxs[nxt] == idx) {
+                        cnt += 1u;
+                        g_val += d_emb[nxt];
+                    }
+                }
+                uint32_t state = bucket_off + idx;
+                size_t base = (size_t)state * DIM;
+                if (lane < DIM) atomicAdd(&emb_grad[base + lane], g_val);
+                if (lane == 0) {
+                    if (emb_seen[state] < 1000000000u) atomicAdd(&emb_seen[state], cnt);
+                    if (atomicAdd(&emb_hits[state], 1u) == 0u) {
+                        uint32_t pos = atomicAdd(emb_touched_cnt, 1u);
+                        if (pos < MAX_TOUCHED) emb_touched[pos] = state;
                     }
                 }
             }
@@ -989,7 +1277,8 @@ __global__ void pn_update_heads_adamw_kernel(
     int off_b1 = n_slots * PN_GLOBALS * main_dim;
     int off_gamma = off_b1 + n_slots * main_dim;
     int off_w2 = off_gamma + (use_film ? n_slots * main_dim : 0);
-    int off_b2 = (w2_dim == 0) ? head_len : (off_w2 + 4 * n_slots * (main_dim / 2) * w2_dim);
+    int w2_in = (main_dim == 16) ? (4 * main_dim) : (4 * n_slots * (main_dim / 2));
+    int off_b2 = (w2_dim == 0) ? head_len : (off_w2 + w2_in * w2_dim);
     int off_out = (w2_dim == 0) ? head_len : (off_b2 + w2_dim);
     int off_bias = head_len - 1;
 
@@ -1105,6 +1394,7 @@ PureNnueState* pure_nnue_create(
     int n_slots,
     int w2_dim,
     int shared_skip,
+    int parity_buckets,
     uint32_t weight_count,
     uint32_t block_cap,
     uint32_t batch_size,
@@ -1128,8 +1418,9 @@ PureNnueState* pure_nnue_create(
     s->n_slots = n_slots;
     s->w2_dim = w2_dim;
     s->shared_skip = shared_skip;
+    s->parity_buckets = parity_buckets;
     s->head_len = calc_head_len(main_dim, skip_dim, use_film, n_slots, w2_dim, shared_skip);
-    s->b_wg = (w2_dim == 0 || (main_dim <= 32 && n_slots == 1 && w2_dim == 16)) ? 8 : 4;
+    s->b_wg = (main_dim == 16 || (main_dim <= 32 && n_slots == 1 && w2_dim == 16)) ? 8 : 4;
     s->weight_count = weight_count;
     s->block_cap = block_cap;
     s->batch_size = batch_size;
@@ -1256,17 +1547,35 @@ int pure_nnue_train_superblock(
             hipLaunchKernelGGL( \
                 (pure_nnue_fwd_bwd_kernel<MD, SD, BW, FM, SL, W2, SS>), \
                 dim3(total_wgs), dim3(wg_threads), 0, s->stream, \
-                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta, \
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->parity_buckets, s->weight_count, s->huber_delta, \
                 s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w, \
                 s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen, \
                 s->d_emb_touched, s->d_emb_touched_cnt, s->d_mob_grad, s->d_mob_g2, s->d_mob_hits, \
                 s->d_bias_grad, s->d_bias_g2, s->d_bias_hits \
             )
-        if (s->w2_dim == 0 && s->main_dim == 16) {
+        if (s->main_dim == 16 && s->w2_dim == 0) {
             hipLaunchKernelGGL(
                 (ord16_fwd_bwd_kernel<8>),
                 dim3(total_wgs), dim3(wg_threads), 0, s->stream,
-                num_groups, (int)chunk, wgs_per_group, s->weight_count, s->huber_delta,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
+                s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
+                s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
+                s->d_emb_touched, s->d_emb_touched_cnt
+            );
+        } else if (s->main_dim == 16 && s->w2_dim == 8) {
+            hipLaunchKernelGGL(
+                (ord16_v2_fwd_bwd_kernel<8, 8>),
+                dim3(total_wgs), dim3(wg_threads), 0, s->stream,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
+                s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
+                s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
+                s->d_emb_touched, s->d_emb_touched_cnt
+            );
+        } else if (s->main_dim == 16 && s->w2_dim == 16) {
+            hipLaunchKernelGGL(
+                (ord16_v2_fwd_bwd_kernel<16, 8>),
+                dim3(total_wgs), dim3(wg_threads), 0, s->stream,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
                 s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
                 s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
                 s->d_emb_touched, s->d_emb_touched_cnt
@@ -1338,7 +1647,7 @@ int pure_nnue_train_superblock(
             s->d_groups[sl], s->d_heads, s->d_head_m, s->d_head_v, s->d_head_step,
             s->d_head_grad, s->d_group_stats, s->d_metrics
         );
-        if (s->w2_dim != 0) {
+        if (s->main_dim != 16) {
             hipLaunchKernelGGL(
                 pn_update_mob_bias_kernel,
                 dim3(num_groups), dim3(160), 0, s->stream,
