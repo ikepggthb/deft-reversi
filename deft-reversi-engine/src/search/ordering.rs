@@ -114,7 +114,8 @@ impl Context {
             0
         };
         let (value, moves) = if empties < d1_min {
-            let use_pen = selective || empties >= 15;
+            let ord_thr: u8 = if self.runtime.model.has_ord16() { 17 } else { 15 };
+            let use_pen = selective || empties >= ord_thr;
             self.stats.evaluations += 1;
             let (slot, cached) = self.end_cache.eval.probe(child, use_pen);
             if let Some(raw) = cached {

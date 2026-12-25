@@ -723,6 +723,13 @@ impl PatternModel {
         )
     }
     #[inline(always)]
+    pub(crate) fn has_ord16(&self) -> bool {
+        self.pure_nnue
+            .as_deref()
+            .is_some_and(|n| n.ord16().is_some())
+    }
+
+    #[inline(always)]
     fn evaluate_raw_indices_inner(
         &self,
         board: &Board,
