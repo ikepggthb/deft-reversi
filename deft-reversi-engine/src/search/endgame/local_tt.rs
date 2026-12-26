@@ -14,8 +14,8 @@ use crate::Board;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// スレッド全体で分け合う Deep キャッシュ（空き 7〜12 マス）の基準容量（バイト）です。
-const TOTAL_DEEP_BYTES: usize = 8 * 1024 * 1024;
+/// スレッド全体で分け合う Deep キャッシュ（空き 7〜15 マス）の基準容量（バイト）です。
+const TOTAL_DEEP_BYTES: usize = 2 * 1024 * 1024;
 /// スレッド全体で分け合う Shallow キャッシュ（空き 5〜6 マス）の基準容量（バイト）です。
 const TOTAL_SHALLOW_BYTES: usize = 128 * 1024;
 /// 1 スレッドあたりの Deep キャッシュ最小容量（バイト）です。
@@ -150,32 +150,31 @@ impl Drop for DeepBuffer {
     }
 }
 
-/// Deep（空き 7〜12 マス）向けの 2 層分離 1-way ハッシュキャッシュです。
+/// Deep（空き 7〜15 マス）向けの 2 層分離 1-way ハッシュキャッシュです。
 ///
-/// 単一の 2 MiB HugePage バッファを上位層（空き 10〜12 マス）と下位層（空き 7〜9 マス）に分離し、
-/// 大量に発生する空き 7〜9 マスノードが高価値な空き 10〜12 マスエントリを追い出すのを防ぎます。
+/// 上位層（空き 10〜15 マス、37.5%）と下位層（空き 7〜9 マス、62.5%）に分離し、
+/// 大量に発生する空き 7〜9 マスノードが高価値な空き 10〜15 マスエントリを追い出すのを防ぎます。
 #[derive(Default)]
 pub(super) struct DeepCache {
     buf: DeepBuffer,
-    hi_mask: usize,
-    lo_offset: usize,
-    lo_mask: usize,
+    hi_len: usize,
+    lo_len: usize,
+}
+
+#[inline(always)]
+fn mul_hi64(hash: u64, len: usize) -> usize {
+    ((u128::from(hash) * u128::from(len as u64)) >> 64) as usize
 }
 
 impl DeepCache {
     fn ensure(&mut self, bytes: usize) {
         if self.buf.len == 0 {
             let total_entries = (bytes / std::mem::size_of::<RawEntry>()).max(2);
-            // 既定 2 MiB（116,508 エントリ）では hi=32,768 + lo=65,536 = 98,304 エントリ（1.69 MiB）となり、
-            // 単一の 2 MiB HugePage に完全に収まります。
-            let hi_raw = (total_entries / 3).max(1);
-            let hi_count = 1usize << (usize::BITS - 1 - hi_raw.leading_zeros());
-            let lo_raw = total_entries.saturating_sub(hi_count).max(1);
-            let lo_count = 1usize << (usize::BITS - 1 - lo_raw.leading_zeros());
+            let hi_count = ((total_entries * 3) >> 3).max(1);
+            let lo_count = total_entries.saturating_sub(hi_count).max(1);
             self.buf = DeepBuffer::allocate(hi_count + lo_count);
-            self.hi_mask = hi_count - 1;
-            self.lo_offset = hi_count;
-            self.lo_mask = lo_count - 1;
+            self.hi_len = hi_count;
+            self.lo_len = lo_count;
         }
     }
 
@@ -184,20 +183,20 @@ impl DeepCache {
         self.buf.len != 0
     }
 
-    /// 空きマス数 `empties`（7..=12）に応じたスロット番号を返します（10..=12 は上位層、7..=9 は下位層）。
+    /// 空きマス数 `empties`（7..=15）に応じたスロット番号を返します（10..=15 は上位層、7..=9 は下位層）。
     #[inline(always)]
     pub(super) fn slot(&self, hash: u64, empties: u8) -> usize {
         if empties >= 10 {
-            (hash as usize) & self.hi_mask
+            mul_hi64(hash, self.hi_len)
         } else {
-            self.lo_offset + ((hash as usize) & self.lo_mask)
+            self.hi_len + mul_hi64(hash, self.lo_len)
         }
     }
 
-    /// 空き 10〜12 マス（上位層）専用のスロット番号を返します（ETC 向け）。
+    /// 空き 10〜15 マス（上位層）専用のスロット番号を返します（ETC 向け）。
     #[inline(always)]
     pub(super) fn slot_hi(&self, hash: u64) -> usize {
-        (hash as usize) & self.hi_mask
+        mul_hi64(hash, self.hi_len)
     }
 
     #[inline(always)]

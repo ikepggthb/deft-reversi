@@ -94,19 +94,21 @@ impl Context {
         empties: u8,
         alpha: i32,
     ) -> Result<i32, Aborted> {
-        const MOBILITY: i32 = 256;
+        const MOBILITY_SELECTIVE: i32 = 256;
+        const MOBILITY_EXACT_SEARCH: i32 = 320;
+        const MOBILITY_EXACT_STATIC: i32 = 400;
         const POTENTIAL: i32 = 128;
         const CORNER: i32 = 128;
         let selective = self.runtime.selective();
         let standalone_selective = selective && !self.runtime.exact_preparation;
         // 単独選択終盤（MPC）では Cut/All を問わず先頭手カットを引く価値が極めて高いため
-        // 15 空きから段階的に深いオーダリングを前倒しします。完全読み（FFO 等）は従来値（22/28）を維持します。
+        // 15 空きから段階的に深いオーダリングを前倒しします。完全読みは 19 空きから 1 手先を用います。
         let (d1_min, d1_max) = if standalone_selective {
             (15, 19)
         } else if selective {
             (16, 26)
         } else {
-            (22, 28)
+            (19, 31)
         };
         let tt_bonus = if empties > d1_max && self.runtime.table.get(child).is_some() {
             256
@@ -134,7 +136,8 @@ impl Context {
         } else if empties <= d1_max {
             let state = parent_state.played(bit, flips);
             let moves = child.get_moves();
-            let beta_raw = (-alpha + 12).clamp(-64, 64) * 128;
+            let margin = if selective { 12 } else { 6 };
+            let beta_raw = (-alpha + margin).clamp(-64, 64) * 128;
             let value = self.evaluate_depth1_raw(child, &state, moves, beta_raw)?;
             (value, moves)
         } else {
@@ -162,8 +165,20 @@ impl Context {
         let mover = child.opponent_bits();
         let empty = !(mover | child.player_bits());
         let weighted = |m: u64| (m.count_ones() + (m & CORNERS).count_ones()) as i32;
-        Ok(-value
-            - weighted(moves) * MOBILITY
+        let mobility_scale = if selective {
+            MOBILITY_SELECTIVE
+        } else if empties < d1_min {
+            MOBILITY_EXACT_STATIC
+        } else {
+            MOBILITY_EXACT_SEARCH
+        };
+        let mut score = -value;
+        let alpha_raw = alpha * 128;
+        if score < alpha_raw {
+            score -= (alpha_raw - score) * 2;
+        }
+        Ok(score
+            - weighted(moves) * mobility_scale
             - weighted(potential_moves(mover, empty)) * POTENTIAL
             + corner_stability(mover) * CORNER
             + tt_bonus)
@@ -297,6 +312,7 @@ impl Context {
             return self.ordering_search(board, &state, alpha, beta, depth);
         }
         let prev = self.quality_override;
+        let prev_events = self.selective_events;
         self.quality_override = Selectivity::Percent83.quality();
         let res = self.node(
             Position { board, state },
@@ -310,6 +326,7 @@ impl Context {
             },
         );
         self.quality_override = prev;
+        self.selective_events = prev_events;
         res.map(|line| line.score)
     }
 

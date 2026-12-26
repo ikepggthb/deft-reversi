@@ -44,6 +44,19 @@ impl NodeCounter for LimitedCounter<'_> {
     }
 }
 
+/// 4 マス番号（各 0..64）を 1 本の `u32` レジスタへ詰めます。
+/// `solve4` / `solve3` の引数数を 5 個に収め、System V ABI のスタック退避をなくします。
+#[inline(always)]
+fn pack4(x1: usize, x2: usize, x3: usize, x4: usize) -> u32 {
+    (x1 as u32) | ((x2 as u32) << 8) | ((x3 as u32) << 16) | ((x4 as u32) << 24)
+}
+
+#[cfg(not(target_feature = "avx2"))]
+#[inline(always)]
+fn pack3(x1: usize, x2: usize, x3: usize) -> u32 {
+    (x1 as u32) | ((x2 as u32) << 8) | ((x3 as u32) << 16)
+}
+
 /// ノード上限なし時の空き 4 マス高速エントリポイントです（`Result` や `Context` 参照を省きます）。
 #[inline(always)]
 pub(super) fn solve_four_fast(
@@ -59,10 +72,7 @@ pub(super) fn solve_four_fast(
         board.player_bits(),
         board.opponent_bits(),
         alpha,
-        sq1,
-        sq2,
-        sq3,
-        sq4,
+        pack4(sq1, sq2, sq3, sq4),
         nodes,
     )
 }
@@ -108,10 +118,7 @@ impl Context {
             board.player_bits(),
             board.opponent_bits(),
             alpha,
-            sq1,
-            sq2,
-            sq3,
-            sq4,
+            pack4(sq1, sq2, sq3, sq4),
             &mut counter,
         );
         if counter.failed {
@@ -236,17 +243,17 @@ fn solve2<C: NodeCounter>(
 }
 
 /// 空き 3 マスの盤面を解きます（AVX2 では `flip3` で一括評価します）。
-#[allow(clippy::too_many_arguments)]
 fn solve3<C: NodeCounter>(
     player: u64,
     opponent: u64,
     alpha: i32,
-    x1: usize,
-    x2: usize,
-    x3: usize,
+    sqs: u32,
     counter: &mut C,
 ) -> i32 {
     counter.visit();
+    let x1 = (sqs & 0xff) as usize;
+    let x2 = ((sqs >> 8) & 0xff) as usize;
+    let x3 = ((sqs >> 16) & 0xff) as usize;
     let beta = alpha + 1;
     let mut best = -SCORE_MAX - 1;
 
@@ -295,7 +302,7 @@ fn solve3<C: NodeCounter>(
             return best;
         }
 
-        solve3_pass(player, opponent, alpha, x1, x2, x3, counter)
+        solve3_pass(player, opponent, alpha, sqs, counter)
     }
 
     #[cfg(not(target_feature = "avx2"))]
@@ -324,7 +331,7 @@ fn solve3<C: NodeCounter>(
         if best != -SCORE_MAX - 1 {
             return best;
         }
-        solve3_pass(player, opponent, alpha, x1, x2, x3, counter)
+        solve3_pass(player, opponent, alpha, sqs, counter)
     }
 }
 
@@ -332,17 +339,17 @@ fn solve3<C: NodeCounter>(
 /// ホットパスのコードサイズ肥大とレジスタスピルを防ぐため `#[cold] #[inline(never)]` で分離しています。
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn solve3_pass<C: NodeCounter>(
     player: u64,
     opponent: u64,
     alpha: i32,
-    x1: usize,
-    x2: usize,
-    x3: usize,
+    sqs: u32,
     counter: &mut C,
 ) -> i32 {
     counter.visit();
+    let x1 = (sqs & 0xff) as usize;
+    let x2 = ((sqs >> 8) & 0xff) as usize;
+    let x3 = ((sqs >> 16) & 0xff) as usize;
     let mut passed_best = SCORE_MAX + 1;
 
     #[cfg(target_feature = "avx2")]
@@ -421,17 +428,17 @@ fn solve3_pass<C: NodeCounter>(
 }
 
 /// 空き 4 マスの盤面を解きます（呼び出し元の `enter` でノード計上済み、確定石カットは呼び出し元で実施）。
-#[allow(clippy::too_many_arguments)]
 fn solve4<C: NodeCounter>(
     player: u64,
     opponent: u64,
     alpha: i32,
-    x1: usize,
-    x2: usize,
-    x3: usize,
-    x4: usize,
+    sqs: u32,
     counter: &mut C,
 ) -> i32 {
+    let x1 = (sqs & 0xff) as usize;
+    let x2 = ((sqs >> 8) & 0xff) as usize;
+    let x3 = ((sqs >> 16) & 0xff) as usize;
+    let x4 = (sqs >> 24) as usize;
     let beta = alpha + 1;
     let mut best = -SCORE_MAX - 1;
 
@@ -443,9 +450,7 @@ fn solve4<C: NodeCounter>(
                 opponent ^ f1,
                 player ^ (f1 | (1u64 << x1)),
                 -beta,
-                x2,
-                x3,
-                x4,
+                sqs >> 8,
                 counter,
             );
             if best >= beta {
@@ -457,9 +462,7 @@ fn solve4<C: NodeCounter>(
                 opponent ^ f2,
                 player ^ (f2 | (1u64 << x2)),
                 -beta,
-                x1,
-                x3,
-                x4,
+                (sqs & 0xff) | ((sqs >> 8) & 0x00ff_ff00),
                 counter,
             );
             if score >= beta {
@@ -472,9 +475,7 @@ fn solve4<C: NodeCounter>(
                 opponent ^ f3,
                 player ^ (f3 | (1u64 << x3)),
                 -beta,
-                x1,
-                x2,
-                x4,
+                (sqs & 0xffff) | ((sqs >> 8) & 0x00ff_0000),
                 counter,
             );
             if score >= beta {
@@ -487,9 +488,7 @@ fn solve4<C: NodeCounter>(
                 opponent ^ f4,
                 player ^ (f4 | (1u64 << x4)),
                 -beta,
-                x1,
-                x2,
-                x3,
+                sqs,
                 counter,
             );
             return best.max(score);
@@ -497,7 +496,7 @@ fn solve4<C: NodeCounter>(
         if best != -SCORE_MAX - 1 {
             return best;
         }
-        solve4_pass(player, opponent, alpha, x1, x2, x3, x4, counter)
+        solve4_pass(player, opponent, alpha, sqs, counter)
     }
 
     #[cfg(not(target_feature = "avx2"))]
@@ -519,9 +518,7 @@ fn solve4<C: NodeCounter>(
                 opponent ^ f,
                 player ^ (f | (1u64 << x)),
                 -beta,
-                y,
-                z,
-                w,
+                pack3(y, z, w),
                 counter,
             );
             if score >= beta {
@@ -532,7 +529,7 @@ fn solve4<C: NodeCounter>(
         if best != -SCORE_MAX - 1 {
             return best;
         }
-        solve4_pass(player, opponent, alpha, x1, x2, x3, x4, counter)
+        solve4_pass(player, opponent, alpha, sqs, counter)
     }
 }
 
@@ -540,18 +537,18 @@ fn solve4<C: NodeCounter>(
 /// ホットパスでのレジスタスピルを防ぐため `#[cold] #[inline(never)]` で分離しています。
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn solve4_pass<C: NodeCounter>(
     player: u64,
     opponent: u64,
     alpha: i32,
-    x1: usize,
-    x2: usize,
-    x3: usize,
-    x4: usize,
+    sqs: u32,
     counter: &mut C,
 ) -> i32 {
     counter.visit();
+    let x1 = (sqs & 0xff) as usize;
+    let x2 = ((sqs >> 8) & 0xff) as usize;
+    let x3 = ((sqs >> 16) & 0xff) as usize;
+    let x4 = (sqs >> 24) as usize;
     let mut passed_best = SCORE_MAX + 1;
 
     #[cfg(target_feature = "avx2")]
@@ -562,9 +559,7 @@ fn solve4_pass<C: NodeCounter>(
                 player ^ o1,
                 opponent ^ (o1 | (1u64 << x1)),
                 alpha,
-                x2,
-                x3,
-                x4,
+                sqs >> 8,
                 counter,
             );
             if passed_best <= alpha {
@@ -576,9 +571,7 @@ fn solve4_pass<C: NodeCounter>(
                 player ^ o2,
                 opponent ^ (o2 | (1u64 << x2)),
                 alpha,
-                x1,
-                x3,
-                x4,
+                (sqs & 0xff) | ((sqs >> 8) & 0x00ff_ff00),
                 counter,
             );
             if score <= alpha {
@@ -591,9 +584,7 @@ fn solve4_pass<C: NodeCounter>(
                 player ^ o3,
                 opponent ^ (o3 | (1u64 << x3)),
                 alpha,
-                x1,
-                x2,
-                x4,
+                (sqs & 0xffff) | ((sqs >> 8) & 0x00ff_0000),
                 counter,
             );
             if score <= alpha {
@@ -606,9 +597,7 @@ fn solve4_pass<C: NodeCounter>(
                 player ^ o4,
                 opponent ^ (o4 | (1u64 << x4)),
                 alpha,
-                x1,
-                x2,
-                x3,
+                sqs,
                 counter,
             );
             return passed_best.min(score);
@@ -634,9 +623,7 @@ fn solve4_pass<C: NodeCounter>(
                 player ^ f,
                 opponent ^ (f | (1u64 << x)),
                 alpha,
-                y,
-                z,
-                w,
+                pack3(y, z, w),
                 counter,
             );
             if score <= alpha {

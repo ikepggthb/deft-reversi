@@ -66,6 +66,8 @@ pub(super) struct Runtime {
     pub(super) threads: usize,
     /// 終盤完全読みにおいてノード分割（YBWC による並列化）を許可する最小空きマス数（`tree::split_empties`）です。
     pub(super) split_empties: u8,
+    /// 完全読みステージでスレッドローカル終盤ソルバが担当する最大空きマス数（ルート空き数に応じて 12〜15）です。
+    pub(super) exact_leaf_max: u8,
     /// 実行中イテレーションの選択率タグ（`Selectivity::quality`）です。0 なら ProbCut なしの全幅探索を行います。
     pub(super) quality: AtomicU8,
     pub(super) rules: Arc<[Option<ProbCutRule>]>,
@@ -191,6 +193,9 @@ pub(super) struct Context {
     pub(super) node_limited: bool,
     /// ムーブオーダリング専用 MPC 探索中の一時的な選択率品質上書き（0 なら `runtime.quality` を使用）。
     pub(super) quality_override: u8,
+    /// 現在の探索枝で ProbCut または選択的 TT エントリによる近似が実際に発生した回数です。
+    /// 選択的終盤探索中に一度も増加しなかったサブツリー（および近似なしで β カットした子）は厳密値（`quality = 0`）として TT へ昇格できます。
+    pub(super) selective_events: u64,
     #[cfg(feature = "endgame-pattern-ordering")]
     pub(super) end_ordering: [Option<(Board, EvalState)>; 2],
 }
@@ -233,6 +238,7 @@ pub(super) fn test_context() -> Context {
         parallel: false,
         threads: 1,
         split_empties: u8::MAX,
+        exact_leaf_max: super::endgame::LOCAL_END_MAX,
         quality: AtomicU8::new(0),
         rules: Arc::from([]),
         sigmas: ProbCutSigmas::NORMAL,

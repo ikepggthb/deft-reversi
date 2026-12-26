@@ -17,14 +17,18 @@ pub(in crate::search) use local_tt::board_hash;
 pub(super) use local_tt::{EndgameCache, new_cache_epoch, new_history_epoch};
 pub(super) use ordered::endgame_ordering;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
-pub(in crate::search) use ordered::{endgame_ordering_sq, ordered_fast};
+pub(in crate::search) use ordered::{
+    FastStop, NeverStop, endgame_ordering_sq, ordered_fast, ordered_fast_boundary,
+};
 pub(in crate::search) use ordered::E12EvalHints;
 use parity::{Empties, odd_quadrants, odd_regions, sort_last4};
 
 /// 浅い専用カーネル（5〜6 マス）の上限空きマス数です。
 pub(in crate::search) const TAIL_EMPTIES: u8 = 6;
-/// スレッドローカル終盤ソルバが担当する最大空きマス数です（これを超えると汎用探索木と共有置換表を使います）。
+/// スレッドローカル終盤ソルバが通常担当する最大空きマス数です（選択探索や浅いルートでの基準値）。
 pub(in crate::search) const LOCAL_END_MAX: u8 = 12;
+/// 深い完全読みルートで動的に拡大するスレッドローカル終盤ソルバの最大空きマス数です。
+pub(in crate::search) const MAX_LOCAL_END: u8 = 15;
 /// 選択的終盤探索（MPC）が終盤 ProbCut を試行する最小空きマス数です。
 pub(in crate::search) const PROBCUT_MIN_EMPTIES: u8 = 12;
 /// 完全読み直前の選択的準備ステージでは空き 13 マス以下で終盤 ProbCut を打ち切ります。
@@ -191,7 +195,7 @@ impl Context {
                 false,
             );
         }
-        debug_assert!(count <= LOCAL_END_MAX);
+        debug_assert!(count <= MAX_LOCAL_END);
         self.end_cache.prepare(self.runtime.threads);
         let empties = Empties::from_mask(empty);
         #[cfg(not(feature = "endgame-pattern-ordering"))]

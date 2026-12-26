@@ -653,7 +653,16 @@ impl Engine {
             pending_ready: Padded(std::sync::Condvar::new()),
             parallel: self.options.threads > 1,
             threads: self.options.threads,
-            split_empties: tree::split_empties(self.options.threads),
+            exact_leaf_max: match job.board.empty_count() {
+                31.. => endgame::MAX_LOCAL_END,
+                29..=30 => endgame::LOCAL_END_MAX + 2,
+                25..=28 => endgame::LOCAL_END_MAX + 1,
+                _ => endgame::LOCAL_END_MAX,
+            },
+            split_empties: tree::split_empties_for_root(
+                self.options.threads,
+                job.board.empty_count(),
+            ),
             // 各イテレーションが開始前に自身の選択率ステージを設定します。
             quality: AtomicU8::new(0),
             rules: self.calibration.clone(),

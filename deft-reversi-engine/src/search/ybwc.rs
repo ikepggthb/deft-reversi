@@ -9,9 +9,9 @@ use crate::parallel::SplitWork;
 use std::sync::atomic::AtomicI32;
 
 /// 1 つの分割点へ同時に参加できる最大ヘルパー数です（All-node / PV・Root / Cut-node 別）。
-const MAX_HELPERS_ALL: usize = 12;
+const MAX_HELPERS_ALL: usize = 15;
 const MAX_HELPERS_CUT: usize = 6;
-const MAX_HELPERS_ROOT: usize = 12;
+const MAX_HELPERS_ROOT: usize = 15;
 
 impl Context {
     /// 現在のノードを分割点（[`Split`]）として残りの候補手を並列探索します。
@@ -63,11 +63,11 @@ impl Context {
         let selective_endgame =
             exact && self.runtime.selective() && !self.runtime.exact_preparation;
         let high_threads = self.runtime.threads >= 8;
-        let child_cut_node = if selective_endgame { !cut_node } else { true };
+        let child_cut_node = !cut_node;
         let base_priority = if exact { empties } else { depth };
         // All-node（`!cut_node`）は全手探索の確率が高く投機無駄が少ないため、Cut-node より優先します。
-        // 8 スレッド以上の選択終盤では Cut-node に -1 空きマス分のペナルティを与え、直下の All-node（e-1）を親 Cut-node（e）より優先します。
-        let priority = if selective_endgame && high_threads && cut_node {
+        // 8 スレッド以上の終盤では Cut-node に -1 空きマス分のペナルティを与え、直下の All-node（e-1）を親 Cut-node（e）より優先します。
+        let priority = if exact && high_threads && cut_node {
             base_priority.saturating_sub(1) << 1
         } else {
             (base_priority << 1) | u8::from(!cut_node)
@@ -81,7 +81,7 @@ impl Context {
                 MAX_HELPERS_ROOT
             }
         } else if cut_node {
-            if selective_endgame && high_threads {
+            if exact && high_threads {
                 match empties {
                     ..=17 => 2,
                     18..=21 => 3,
