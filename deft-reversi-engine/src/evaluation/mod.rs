@@ -648,6 +648,23 @@ impl PatternModel {
         };
         (raw.clamp(-64 * 128, 64 * 128) as f32) / 128.0
     }
+    /// 親の `swapped` 配列から着手後の子局面の手番側視点インデックスを計算します。
+    #[inline(always)]
+    pub(crate) fn evaluate_raw_from_swapped(
+        &self,
+        parent_swapped: &[u16; LANES],
+        child: &Board,
+        bit: u64,
+        flips: u64,
+        use_pen: bool,
+    ) -> (i32, u64) {
+        if self.plan_b.is_some() {
+            self.evaluate_raw_indices_and_moves(child, &[0u16; LANES], use_pen)
+        } else {
+            let indices = EvalState::played_current_from_swapped(parent_swapped, bit, flips);
+            self.evaluate_raw_indices_and_moves(child, &indices, use_pen)
+        }
+    }
     /// 親の `EvalState` から着手後の子局面を 1/128 石単位で評価します（Plan B では `played_current` を省略します）。
     #[inline(always)]
     pub(crate) fn evaluate_raw_child(
@@ -1178,27 +1195,37 @@ impl EvalState {
     /// 着手（`bit` に石を置き、`flips` を裏返す）後の子局面について、手番側視点（`current`）のみを計算します。
     /// 1 手先の静的評価だけを行うムーブオーダリングで、相手視点（`swapped`）の更新とコピーを省きます。
     #[inline]
-    pub(crate) fn played_current(&self, bit: u64, mut flips: u64) -> [u16; LANES] {
+    pub(crate) fn played_current(&self, bit: u64, flips: u64) -> [u16; LANES] {
+        Self::played_current_from_swapped(&self.swapped, bit, flips)
+    }
+
+    /// 相手視点インデックス配列 `swapped` から着手後の子局面の手番側視点（`current`）を計算します。
+    #[inline]
+    pub(crate) fn played_current_from_swapped(
+        swapped: &[u16; LANES],
+        bit: u64,
+        mut flips: u64,
+    ) -> [u16; LANES] {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             use std::arch::x86_64::*;
             const {
                 assert!(LANES == 64);
             }
-            // SAFETY: `EvalState` と `SQUARE_DELTA` は 32 バイト境界へアラインされており、64 × u16 = 128 バイト = 4 × 32 バイトです。
+            // SAFETY: `swapped` と `SQUARE_DELTA` は 64 × u16 = 128 バイト = 4 × 32 バイトです。
             unsafe {
-                let sw = self.swapped.as_ptr() as *const __m256i;
+                let sw = swapped.as_ptr() as *const __m256i;
                 let pl = SQUARE_DELTA
                     .0
                     .get_unchecked(bit.trailing_zeros() as usize)
                     .as_ptr() as *const __m256i;
-                let mut c0 = _mm256_add_epi16(_mm256_load_si256(sw), _mm256_load_si256(pl));
+                let mut c0 = _mm256_add_epi16(_mm256_loadu_si256(sw), _mm256_load_si256(pl));
                 let mut c1 =
-                    _mm256_add_epi16(_mm256_load_si256(sw.add(1)), _mm256_load_si256(pl.add(1)));
+                    _mm256_add_epi16(_mm256_loadu_si256(sw.add(1)), _mm256_load_si256(pl.add(1)));
                 let mut c2 =
-                    _mm256_add_epi16(_mm256_load_si256(sw.add(2)), _mm256_load_si256(pl.add(2)));
+                    _mm256_add_epi16(_mm256_loadu_si256(sw.add(2)), _mm256_load_si256(pl.add(2)));
                 let mut c3 =
-                    _mm256_add_epi16(_mm256_load_si256(sw.add(3)), _mm256_load_si256(pl.add(3)));
+                    _mm256_add_epi16(_mm256_loadu_si256(sw.add(3)), _mm256_load_si256(pl.add(3)));
                 while flips != 0 {
                     let sq = flips.trailing_zeros() as usize;
                     flips &= flips - 1;
@@ -1219,7 +1246,7 @@ impl EvalState {
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
-            let mut indices = self.swapped;
+            let mut indices = *swapped;
             for (index, d) in indices
                 .iter_mut()
                 .zip(&SQUARE_DELTA.0[bit.trailing_zeros() as usize])
@@ -1231,6 +1258,73 @@ impl EvalState {
                 flips &= flips - 1;
                 for (index, d) in indices.iter_mut().zip(delta) {
                     *index = index.wrapping_sub(*d);
+                }
+            }
+            indices
+        }
+    }
+
+    /// 着手（`bit` に石を置き、`flips` を裏返す）後の子局面について、相手視点（`swapped`）のみを計算します。
+    /// 1 手先オーダリング（`evaluate_depth1_raw`）が孫局面を `played_current_from_swapped` で評価する際、
+    /// 不要な `current` 側の計算と 128 バイト書き込みを省きます。
+    #[inline]
+    pub(crate) fn played_swapped(&self, bit: u64, mut flips: u64) -> [u16; LANES] {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            const {
+                assert!(LANES == 64);
+            }
+            // SAFETY: `EvalState` と `SQUARE_DELTA` は 32 バイト境界へアラインされており、64 × u16 = 4 × __m256i です。
+            unsafe {
+                let pl = SQUARE_DELTA
+                    .0
+                    .get_unchecked(bit.trailing_zeros() as usize)
+                    .as_ptr() as *const __m256i;
+                let cur = self.current.as_ptr() as *const __m256i;
+                let p0 = _mm256_load_si256(pl);
+                let p1 = _mm256_load_si256(pl.add(1));
+                let p2 = _mm256_load_si256(pl.add(2));
+                let p3 = _mm256_load_si256(pl.add(3));
+                let mut s0 = _mm256_add_epi16(_mm256_load_si256(cur), _mm256_add_epi16(p0, p0));
+                let mut s1 =
+                    _mm256_add_epi16(_mm256_load_si256(cur.add(1)), _mm256_add_epi16(p1, p1));
+                let mut s2 =
+                    _mm256_add_epi16(_mm256_load_si256(cur.add(2)), _mm256_add_epi16(p2, p2));
+                let mut s3 =
+                    _mm256_add_epi16(_mm256_load_si256(cur.add(3)), _mm256_add_epi16(p3, p3));
+                while flips != 0 {
+                    let sq = flips.trailing_zeros() as usize;
+                    flips &= flips - 1;
+                    let d = SQUARE_DELTA.0.get_unchecked(sq).as_ptr() as *const __m256i;
+                    s0 = _mm256_add_epi16(s0, _mm256_load_si256(d));
+                    s1 = _mm256_add_epi16(s1, _mm256_load_si256(d.add(1)));
+                    s2 = _mm256_add_epi16(s2, _mm256_load_si256(d.add(2)));
+                    s3 = _mm256_add_epi16(s3, _mm256_load_si256(d.add(3)));
+                }
+                let mut out = std::mem::MaybeUninit::<[u16; LANES]>::uninit();
+                let dst = out.as_mut_ptr() as *mut __m256i;
+                _mm256_storeu_si256(dst, s0);
+                _mm256_storeu_si256(dst.add(1), s1);
+                _mm256_storeu_si256(dst.add(2), s2);
+                _mm256_storeu_si256(dst.add(3), s3);
+                out.assume_init()
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut indices = self.current;
+            for (index, d) in indices
+                .iter_mut()
+                .zip(&SQUARE_DELTA.0[bit.trailing_zeros() as usize])
+            {
+                *index = index.wrapping_add(d.wrapping_mul(2));
+            }
+            while flips != 0 {
+                let delta = &SQUARE_DELTA.0[flips.trailing_zeros() as usize];
+                flips &= flips - 1;
+                for (index, d) in indices.iter_mut().zip(delta) {
+                    *index = index.wrapping_add(*d);
                 }
             }
             indices

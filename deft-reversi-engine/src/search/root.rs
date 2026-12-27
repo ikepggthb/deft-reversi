@@ -92,10 +92,11 @@ impl RootSearch {
         context: &mut Context,
         spec: SearchSpec,
         prediction: i32,
+        abdada_session: Option<&abdada::AbdadaSession>,
     ) -> Result<Line, Aborted> {
         self.bounds.fill(RootBound::UNBOUNDED);
         let previous = self.candidates.first().copied();
-        let outcome = self.aspiration(context, spec, prediction);
+        let outcome = self.aspiration(context, spec, prediction, abdada_session);
         if outcome.is_err()
             && let Some(previous) = previous
             && let Some(index) = self
@@ -113,9 +114,13 @@ impl RootSearch {
         context: &mut Context,
         spec: SearchSpec,
         minimum: i32,
+        abdada_session: Option<&abdada::AbdadaSession>,
     ) -> Result<bool, Aborted> {
         self.bounds.fill(RootBound::UNBOUNDED);
-        Ok(self.window(context, spec, minimum - 1, minimum)?.score < minimum)
+        Ok(self
+            .window(context, spec, minimum - 1, minimum, abdada_session)?
+            .score
+            < minimum)
     }
     /// `mask` で指定されたルート合法手をそれぞれフルウィンドウ（`-64..=64`）で評価し、スコア降順で返します。
     /// `on_move` にはその時点までに評価完了した手が良い順で逐次渡されます。
@@ -159,9 +164,10 @@ impl RootSearch {
         context: &mut Context,
         spec: SearchSpec,
         prediction: i32,
+        abdada_session: Option<&abdada::AbdadaSession>,
     ) -> Result<Line, Aborted> {
         if (spec.exact && spec.depth <= 10) || (!spec.exact && spec.depth <= 5) {
-            return self.window(context, spec, -64, 64);
+            return self.window(context, spec, -64, 64, abdada_session);
         }
         if spec.exact {
             let exact_stable = !context.runtime.selective();
@@ -181,7 +187,7 @@ impl RootSearch {
                     alpha = -64;
                     beta = 64;
                 }
-                let best = self.window(context, spec, alpha, beta)?;
+                let best = self.window(context, spec, alpha, beta, abdada_session)?;
                 let score = best.score;
                 if (score <= -64 && alpha == -64) || (score >= 64 && beta == 64) {
                     return Ok(best);
@@ -212,7 +218,7 @@ impl RootSearch {
                     return Ok(best);
                 }
             }
-            return self.window(context, spec, -64, 64);
+            return self.window(context, spec, -64, 64, abdada_session);
         }
         let radius = if spec.depth > 16 { 2 } else { 3 };
         let mut score = prediction;
@@ -227,7 +233,7 @@ impl RootSearch {
                 if alpha >= beta {
                     break;
                 }
-                best = self.window(context, spec, alpha, beta)?;
+                best = self.window(context, spec, alpha, beta, abdada_session)?;
                 score = best.score;
                 if (score <= -64 && alpha == -64) || (score >= 64 && beta == 64) {
                     break;
@@ -288,12 +294,32 @@ impl RootSearch {
         spec: SearchSpec,
         mut alpha: i32,
         beta: i32,
+        abdada_session: Option<&abdada::AbdadaSession>,
     ) -> Result<Line, Aborted> {
         if context.aborted() {
             return Err(Aborted);
         }
         if self.candidates.is_empty() || spec.depth == 0 {
             return context.node(self.position, alpha, beta, spec);
+        }
+        if let Some(session) = abdada_session
+            && spec.exact
+            && self.candidates.len() >= 2
+        {
+            let line = session.run_window(
+                context,
+                self.position,
+                &self.candidates,
+                spec,
+                alpha,
+                beta,
+            )?;
+            if let Some(action) = line.actions[0]
+                && let Some(index) = self.candidates.iter().position(|c| c.action() == action)
+            {
+                self.candidates.swap(0, index);
+            }
+            return Ok(line);
         }
         context.enter()?;
         let reuse = spec.exact && !context.runtime.selective();
@@ -401,6 +427,273 @@ fn root_line(action: Action, score: i32) -> Line {
     line.actions[0] = Some(action);
     line.len = 1;
     line
+}
+
+/// Simplified ABDADA の 1 エポックとして、ルート窓 `[alpha, beta]` を各スレッドが並列探索します。
+pub(super) fn search_root_window_abdada(
+    context: &mut Context,
+    position: Position,
+    candidates: &[Candidate],
+    spec: SearchSpec,
+    mut alpha: i32,
+    beta: i32,
+) -> Result<Line, Aborted> {
+    context.enter()?;
+    let child_spec = SearchSpec {
+        depth: spec.depth - 1,
+        ..spec
+    };
+    let empties = position.board.empty_count();
+    let in_flight = context
+        .runtime
+        .in_flight
+        .as_ref()
+        .expect("ABDADA requires in_flight table")
+        .clone();
+    let quality = if spec.probcut {
+        context.active_quality(spec.strict_probcut)
+    } else {
+        0
+    };
+    let cap = abdada::pv_eldest_cap(empties, context.runtime.threads);
+    let pv_guess = abdada::unique_even_score(alpha, beta);
+    let is_null_window = beta - alpha == 1;
+
+    let eldest_cand = candidates[0];
+    let eldest_board = position
+        .board
+        .after_known_move(eldest_cand.square.bit(), eldest_cand.flips);
+    let eldest_hash = endgame::board_hash(eldest_board);
+    let (eldest_idx, eldest_sig) = context.runtime.table.slot(eldest_board);
+
+    let mut best = Line::leaf(-65);
+    let mut deferred = abdada::DeferredMoves::new();
+    let mut eldest_deferred = false;
+
+    if !is_null_window && pv_guess.is_some() && in_flight.active_count(eldest_hash) >= cap {
+        eldest_deferred = true;
+    } else {
+        let _claim = if pv_guess.is_some() || is_null_window {
+            in_flight.enter(eldest_hash)
+        } else {
+            abdada::Claim::untracked()
+        };
+        let child = if is_null_window {
+            let score = -context.nws_node(
+                eldest_board,
+                Some(&position.state.played(eldest_cand.square.bit(), eldest_cand.flips)),
+                -beta,
+                child_spec,
+                true,
+            )?;
+            root_line(eldest_cand.action(), score)
+        } else {
+            let child = context.node(
+                eldest_cand.child(position, true),
+                -beta,
+                -alpha,
+                child_spec,
+            )?;
+            Line::prepend(eldest_cand.action(), &child)
+        };
+        if context.aborted() {
+            return Err(Aborted);
+        }
+        best = child;
+        if best.score >= beta {
+            return Ok(best);
+        }
+        alpha = alpha.max(best.score);
+    }
+
+    let eldest_target = abdada::SpeculationTarget {
+        eldest_idx,
+        eldest_sig,
+        eldest_hash,
+        eldest_depth: child_spec.depth,
+        eldest_alpha: -beta,
+        eldest_beta: -alpha,
+    };
+
+    for (idx, &cand) in candidates.iter().enumerate().skip(1) {
+        if context.aborted() {
+            return Err(Aborted);
+        }
+        let child_board = position
+            .board
+            .after_known_move(cand.square.bit(), cand.flips);
+        let child_hash = endgame::board_hash(child_board);
+
+        if eldest_deferred {
+            deferred.push(idx, child_hash);
+            if let Some(guess) = pv_guess
+                && in_flight.active_count(eldest_hash) != 0
+                && !abdada::eldest_tt_resolved(&context.runtime.table, &eldest_target, quality)
+                && let abdada::FreshClaim::Acquired(_claim) = in_flight.claim_fresh(child_hash)
+            {
+                let saved = context.abdada.speculation.replace(eldest_target);
+                let child_state = position.state.played(cand.square.bit(), cand.flips);
+                let res = context.nws_node(
+                    child_board,
+                    Some(&child_state),
+                    -guess - 1,
+                    child_spec,
+                    true,
+                );
+                context.abdada.ancestors.clear_speculation_unwind();
+                context.abdada.speculation = saved;
+                res?;
+                if context.aborted() {
+                    return Err(Aborted);
+                }
+            }
+            continue;
+        }
+
+        match in_flight.claim_fresh(child_hash) {
+            abdada::FreshClaim::Busy => {
+                deferred.push(idx, child_hash);
+            }
+            abdada::FreshClaim::Acquired(claim) => {
+                let line = search_root_sibling_abdada(
+                    context, position, cand, child_board, claim, alpha, beta, child_spec,
+                )?;
+                if line.score > best.score {
+                    best = line;
+                }
+                if best.score >= beta {
+                    return Ok(best);
+                }
+                alpha = alpha.max(best.score);
+            }
+        }
+    }
+
+    if eldest_deferred {
+        let tt_hit = context
+            .runtime
+            .table
+            .get_slot(eldest_idx, eldest_sig)
+            .filter(|&e| tree::entry_fits(e, child_spec, quality));
+        let mut resolved = None;
+        if let Some(e) = tt_hit {
+            let score_lo = -i32::from(e.upper);
+            let score_hi = -i32::from(e.lower);
+            if score_lo >= beta {
+                resolved = Some(score_lo);
+            } else if score_hi <= alpha {
+                resolved = Some(score_hi);
+            } else if e.lower == e.upper {
+                resolved = Some(score_lo);
+            }
+        }
+        let line = if let Some(score) = resolved {
+            root_line(eldest_cand.action(), score)
+        } else {
+            let _claim = in_flight.enter(eldest_hash);
+            let child = context.node(
+                eldest_cand.child(position, true),
+                -beta,
+                -alpha,
+                child_spec,
+            )?;
+            Line::prepend(eldest_cand.action(), &child)
+        };
+        if context.aborted() {
+            return Err(Aborted);
+        }
+        best = line;
+        if best.score >= beta {
+            return Ok(best);
+        }
+        alpha = alpha.max(best.score);
+    }
+
+    while !deferred.is_empty() {
+        if context.aborted() {
+            return Err(Aborted);
+        }
+        let (slot, _) = deferred.select_least_loaded(&in_flight);
+        let (idx, child_hash) = deferred.take(slot);
+        let cand = candidates[idx];
+        let child_board = position
+            .board
+            .after_known_move(cand.square.bit(), cand.flips);
+
+        if let Some(entry) = context.runtime.table.get(child_board)
+            && tree::entry_fits(entry, child_spec, quality)
+        {
+            let score_lo = -i32::from(entry.upper);
+            let score_hi = -i32::from(entry.lower);
+            if score_lo >= beta {
+                return Ok(root_line(cand.action(), score_lo));
+            }
+            if score_hi <= alpha {
+                if score_hi > best.score {
+                    best = root_line(cand.action(), score_hi);
+                }
+                continue;
+            }
+            if entry.lower == entry.upper {
+                let line = root_line(cand.action(), score_lo);
+                if line.score > best.score {
+                    best = line;
+                }
+                alpha = alpha.max(best.score);
+                if alpha >= beta {
+                    return Ok(best);
+                }
+                continue;
+            }
+        }
+
+        let claim = in_flight.enter(child_hash);
+        let line = search_root_sibling_abdada(
+            context, position, cand, child_board, claim, alpha, beta, child_spec,
+        )?;
+        if line.score > best.score {
+            best = line;
+        }
+        if best.score >= beta {
+            return Ok(best);
+        }
+        alpha = alpha.max(best.score);
+    }
+
+    Ok(best)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_root_sibling_abdada(
+    context: &mut Context,
+    position: Position,
+    cand: Candidate,
+    child_board: Board,
+    mut claim: abdada::Claim<'_>,
+    alpha: i32,
+    beta: i32,
+    child_spec: SearchSpec,
+) -> Result<Line, Aborted> {
+    let bit = cand.square.bit();
+    let child_state = position.state.played(bit, cand.flips);
+    let score = -context.nws_node(child_board, Some(&child_state), -alpha - 1, child_spec, true)?;
+    if context.aborted() {
+        return Err(Aborted);
+    }
+    if score > alpha && score < beta {
+        claim.release();
+        let child = context.node(
+            Position {
+                board: child_board,
+                state: child_state,
+            },
+            -beta,
+            -alpha,
+            child_spec,
+        )?;
+        return Ok(Line::prepend(cand.action(), &child));
+    }
+    Ok(root_line(cand.action(), score))
 }
 
 type ScoredMove = (MoveScore, Vec<Action>);
@@ -573,6 +866,7 @@ mod tests {
                     strict_probcut: false,
                 },
                 30,
+                None,
             )
             .unwrap();
         assert_eq!(line.score, 0);

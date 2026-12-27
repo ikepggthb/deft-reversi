@@ -511,9 +511,9 @@ fn selective_midgame_recovers_a_warm_pv_without_changing_the_result() {
 
 #[test]
 fn stopping_after_selective_preparation_does_not_report_exact() {
-    // Exact preparation stops endgame ProbCut below fourteen empties and starts
-    // at 83%; a rule at fourteen makes it search the same tree as the selective
-    // request.
+    // Run exact() once to observe the exact node budget where its 83% preparation
+    // stage finishes, then replay with that node limit and verify it stops before
+    // claiming an exact solution.
     let board = position(3, 15);
     let mut engine = engine(1);
     engine
@@ -527,15 +527,27 @@ fn stopping_after_selective_preparation_does_not_report_exact() {
             deviation: 0.0,
         }])
         .unwrap();
-    let preparation = exact()
-        .selectivity(Selectivity::Percent83)
-        .node_limit(u64::MAX);
-    let prepared = engine.search(board, &preparation).unwrap();
-    assert_eq!(prepared.stop_reason, StopReason::Completed);
-    engine.clear_tt().unwrap();
-    let stopped = engine
-        .search(board, &exact().node_limit(prepared.stats.nodes))
+    let mut stage83 = None;
+    let full = engine
+        .search_with(board, &exact().node_limit(u64::MAX), |p| {
+            if p.kind
+                == (ResultKind::Endgame {
+                    selectivity: Selectivity::Percent83,
+                })
+            {
+                stage83 = Some((p.nodes, p.score, p.best_move));
+            }
+        })
         .unwrap();
+    assert_eq!(full.stop_reason, StopReason::Completed);
+    let (limit, expected_score, expected_move) =
+        stage83.expect("exact search must report the 83% preparation stage");
+    assert!(
+        limit < full.stats.nodes,
+        "full solve must need additional nodes after 83% preparation"
+    );
+    engine.clear_tt().unwrap();
+    let stopped = engine.search(board, &exact().node_limit(limit)).unwrap();
     assert_eq!(stopped.stop_reason, StopReason::NodeLimit);
     assert!(!stopped.is_solved());
     assert_eq!(
@@ -544,8 +556,8 @@ fn stopping_after_selective_preparation_does_not_report_exact() {
             selectivity: Selectivity::Percent83
         })
     );
-    assert_eq!(stopped.score, prepared.score);
-    assert_eq!(stopped.best_move, prepared.best_move);
+    assert_eq!(stopped.score, Some(expected_score));
+    assert_eq!(stopped.best_move, expected_move);
 }
 
 #[test]

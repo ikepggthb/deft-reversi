@@ -40,6 +40,9 @@ impl Context {
         if beta - alpha == 1 {
             return self.narrow_endgame_ordering(&parent.state, child, bit, flips, empties, alpha);
         }
+        if (28..=31).contains(&empties) {
+            return self.pv_endgame_ordering_unified(&parent.state, child, bit, flips, empties);
+        }
         let selective = self.runtime.selective();
         let has_cal = !self.runtime.rules.is_empty();
         let depth = if empties >= 25 && selective && has_cal {
@@ -79,6 +82,68 @@ impl Context {
         Ok(-value * value_weight + mobility * mobility_weight + presence)
     }
 
+    /// 広域窓・PV ノード向け統合終盤オーダリング（1/128 石単位、NR7 `evaluate_moves::<PV>` 相当）。
+    pub(super) fn pv_endgame_ordering_unified(
+        &mut self,
+        parent_state: &EvalState,
+        child: Board,
+        bit: u64,
+        flips: u64,
+        empties: u8,
+    ) -> Result<i32, Aborted> {
+        const MOBILITY_SELECTIVE: i32 = 160;
+        const MOBILITY_EXACT_SEARCH: i32 = 320;
+        const MOBILITY_EXACT_STATIC: i32 = 400;
+        const POTENTIAL: i32 = 128;
+        const CORNER: i32 = 128;
+        let selective = self.runtime.selective();
+        let d1_min = 20u8;
+        let (value, moves) = if empties < d1_min {
+            let ord_thr: u8 = if self.runtime.model.has_ord16() { 17 } else { 15 };
+            let use_pen = selective || empties >= ord_thr;
+            self.stats.evaluations += 1;
+            if !use_pen {
+                self.runtime
+                    .model
+                    .evaluate_raw_child(parent_state, &child, bit, flips, false)
+            } else {
+                let (slot, cached) = self.end_cache.eval.probe(child, true);
+                if let Some(raw) = cached {
+                    (raw, child.get_moves())
+                } else {
+                    let (raw, moves) = self.runtime.model.evaluate_raw_child(
+                        parent_state,
+                        &child,
+                        bit,
+                        flips,
+                        true,
+                    );
+                    self.end_cache.eval.store(slot, child, raw, true);
+                    (raw, moves)
+                }
+            }
+        } else {
+            let moves = child.get_moves();
+            let value =
+                self.evaluate_depth1_from_parent(parent_state, child, bit, flips, moves, 65 * 128)?;
+            (value, moves)
+        };
+        let mover = child.opponent_bits();
+        let empty = !(mover | child.player_bits());
+        let weighted = |m: u64| (m.count_ones() + (m & CORNERS).count_ones()) as i32;
+        let mobility_scale = if selective {
+            MOBILITY_SELECTIVE
+        } else if empties < d1_min {
+            MOBILITY_EXACT_STATIC
+        } else {
+            MOBILITY_EXACT_SEARCH
+        };
+        Ok(-value
+            - weighted(moves) * mobility_scale
+            - weighted(potential_moves(mover, empty)) * POTENTIAL
+            + corner_stability(mover) * CORNER)
+    }
+
     /// Null-Window ノードの終盤オーダリングスコアを 1/128 石単位で計算します。
     ///
     /// 子局面の評価値（丸める前の値）から、相手の隅重み付きモビリティ（1 手あたり 2 石）と
@@ -102,13 +167,13 @@ impl Context {
         let selective = self.runtime.selective();
         let standalone_selective = selective && !self.runtime.exact_preparation;
         // 単独選択終盤（MPC）では Cut/All を問わず先頭手カットを引く価値が極めて高いため
-        // 15 空きから段階的に深いオーダリングを前倒しします。完全読みは 19 空きから 1 手先を用います。
+        // 15 空きから段階的に深いオーダリングを前倒しします。完全読みは 20 空きから 1 手先を用います。
         let (d1_min, d1_max) = if standalone_selective {
             (15, 19)
         } else if selective {
             (16, 26)
         } else {
-            (19, 31)
+            (20, 31)
         };
         let tt_bonus = if empties > d1_max && self.runtime.table.get(child).is_some() {
             256
@@ -119,26 +184,32 @@ impl Context {
             let ord_thr: u8 = if self.runtime.model.has_ord16() { 17 } else { 15 };
             let use_pen = selective || empties >= ord_thr;
             self.stats.evaluations += 1;
-            let (slot, cached) = self.end_cache.eval.probe(child, use_pen);
-            if let Some(raw) = cached {
-                (raw, child.get_moves())
+            if !use_pen {
+                self.runtime
+                    .model
+                    .evaluate_raw_child(parent_state, &child, bit, flips, false)
             } else {
-                let (raw, moves) = self.runtime.model.evaluate_raw_child(
-                    parent_state,
-                    &child,
-                    bit,
-                    flips,
-                    use_pen,
-                );
-                self.end_cache.eval.store(slot, child, raw, use_pen);
-                (raw, moves)
+                let (slot, cached) = self.end_cache.eval.probe(child, true);
+                if let Some(raw) = cached {
+                    (raw, child.get_moves())
+                } else {
+                    let (raw, moves) = self.runtime.model.evaluate_raw_child(
+                        parent_state,
+                        &child,
+                        bit,
+                        flips,
+                        true,
+                    );
+                    self.end_cache.eval.store(slot, child, raw, true);
+                    (raw, moves)
+                }
             }
         } else if empties <= d1_max {
-            let state = parent_state.played(bit, flips);
             let moves = child.get_moves();
             let margin = if selective { 12 } else { 6 };
             let beta_raw = (-alpha + margin).clamp(-64, 64) * 128;
-            let value = self.evaluate_depth1_raw(child, &state, moves, beta_raw)?;
+            let value =
+                self.evaluate_depth1_from_parent(parent_state, child, bit, flips, moves, beta_raw)?;
             (value, moves)
         } else {
             let state = parent_state.played(bit, flips);
@@ -184,28 +255,43 @@ impl Context {
             + tt_bonus)
     }
 
-    /// 1 手先までの丸めなしミニマックス評価値（1/128 石単位）を返します（終盤オーダリング用）。
-    /// 隅を優先して調べ、`beta_raw` 以上の応手が見つかった時点で打ち切ります。
-    fn evaluate_depth1_raw(
+    /// 親の `EvalState` から子局面の片側視点（`swapped` のみ）を差分計算し、1 手先ミニマックス評価を行います。
+    #[inline(always)]
+    fn evaluate_depth1_from_parent(
         &mut self,
-        board: Board,
-        state: &EvalState,
+        parent_state: &EvalState,
+        child: Board,
+        bit: u64,
+        flips: u64,
         moves: u64,
         beta_raw: i32,
     ) -> Result<i32, Aborted> {
         if moves == 0 {
-            let opp_moves = board.get_opponent_moves();
+            let opp_moves = child.get_opponent_moves();
             if opp_moves == 0 {
-                return Ok(board.final_score() * 128);
+                return Ok(child.final_score() * 128);
             }
-            let passed = state.passed();
-            return Ok(-self.evaluate_depth1_raw(
-                board.board_after_pass(),
-                &passed,
+            let passed_swapped = parent_state.played_current(bit, flips);
+            return Ok(-self.evaluate_depth1_raw_swapped(
+                child.board_after_pass(),
+                &passed_swapped,
                 opp_moves,
                 65 * 128,
             )?);
         }
+        let swapped = parent_state.played_swapped(bit, flips);
+        self.evaluate_depth1_raw_swapped(child, &swapped, moves, beta_raw)
+    }
+
+    /// 1 手先までの丸めなしミニマックス評価値（1/128 石単位）を返します（終盤オーダリング用）。
+    /// 隅を優先して調べ、`beta_raw` 以上の応手が見つかった時点で打ち切ります。
+    fn evaluate_depth1_raw_swapped(
+        &mut self,
+        board: Board,
+        swapped: &[u16; 64],
+        moves: u64,
+        beta_raw: i32,
+    ) -> Result<i32, Aborted> {
         let opponent = board.opponent_bits();
         let flip_ctx = crate::board::flip::BoardFlipCtx::new(board.player_bits(), opponent);
         let mut best = -65 * 128;
@@ -229,7 +315,7 @@ impl Context {
                     let (raw, child_moves) = self
                         .runtime
                         .model
-                        .evaluate_raw_child(state, &child, bit, flips, true);
+                        .evaluate_raw_from_swapped(swapped, &child, bit, flips, true);
                     let val = if child_moves == 0 && child.get_opponent_moves() == 0 {
                         child.final_score() * 128
                     } else {

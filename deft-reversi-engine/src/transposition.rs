@@ -7,10 +7,13 @@
 //!
 //! Linux 環境で 2 MiB 以上のテーブルを確保する場合は 2 MiB 境界へ揃えて
 //! `madvise(MADV_HUGEPAGE)` を発行し、ランダムアクセス時の dTLB ミスを削減します。
-use crate::Board;
+use crate::{Board, parallel::Pool};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
 /// 盤面 `(player, opponent)` からクラスタ索引ハッシュと 64 ビット検証署名のペアを高速に計算します。
 #[inline(always)]
@@ -183,6 +186,117 @@ impl ClusterBuffer {
             std::ptr::write_bytes(self.ptr.as_ptr().cast::<u8>(), 0, self.layout.size());
         }
     }
+
+    fn clear_parallel(&mut self, pool: &Pool, threads: usize) {
+        // glibc の memset が非テンポラルストア（vmovntdq）を使う閾値（L3 の約 3/4）を確実に上回るよう、
+        // 1 チャンクあたり最低 32 MiB を確保して RFO 帯域ロスを防ぎます。
+        // またデスクトップ級の 2ch DDR5 では 4〜8 スレッドでメモリ帯域が飽和するため上限を 8 とします。
+        const MIN_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_CLEAR_THREADS: usize = 8;
+        self.clear_parallel_with_min_chunk(pool, threads.min(MAX_CLEAR_THREADS), MIN_CHUNK_BYTES);
+    }
+
+    fn clear_parallel_with_min_chunk(&mut self, pool: &Pool, threads: usize, min_chunk_bytes: usize) {
+        const PAGE_BYTES: usize = 4096;
+        let total_bytes = self.layout.size();
+        let max_chunks = total_bytes / min_chunk_bytes.max(PAGE_BYTES);
+        let num_chunks = threads.min(max_chunks);
+        if num_chunks <= 1 {
+            self.clear();
+            return;
+        }
+        let total_pages = total_bytes / PAGE_BYTES;
+
+        struct SendRange {
+            ptr: *mut u8,
+            len: usize,
+        }
+        // SAFETY: 各チャンクは互いに重複しない排他的なサブ領域のみを指し、
+        // `clear_parallel_with_min_chunk(&mut self)` が完了を待つ間 `ClusterBuffer` は生存・排他所有されます。
+        unsafe impl Send for SendRange {}
+        impl SendRange {
+            unsafe fn zero(self) {
+                // SAFETY: 呼び出し元がこの非重複範囲に対する排他書き込み権を保証します。
+                unsafe {
+                    std::ptr::write_bytes(self.ptr, 0, self.len);
+                }
+            }
+        }
+
+        struct ClearBarrier {
+            remaining: AtomicUsize,
+            done_lock: Mutex<()>,
+            done_cv: Condvar,
+        }
+        impl ClearBarrier {
+            fn complete(&self) {
+                if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _guard = crate::parallel::lock(&self.done_lock);
+                    self.done_cv.notify_all();
+                }
+            }
+            fn wait(&self) {
+                if self.remaining.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                let mut guard = crate::parallel::lock(&self.done_lock);
+                while self.remaining.load(Ordering::Acquire) > 0 {
+                    guard = self.done_cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+        }
+        struct BarrierGuard(Arc<ClearBarrier>);
+        impl Drop for BarrierGuard {
+            fn drop(&mut self) {
+                self.0.complete();
+            }
+        }
+
+        let base = self.ptr.as_ptr().cast::<u8>();
+        let worker_chunks = num_chunks - 1;
+        let barrier = Arc::new(ClearBarrier {
+            remaining: AtomicUsize::new(worker_chunks),
+            done_lock: Mutex::new(()),
+            done_cv: Condvar::new(),
+        });
+
+        let mut jobs = Vec::with_capacity(worker_chunks);
+        for chunk in 1..num_chunks {
+            let start = (total_pages * chunk / num_chunks) * PAGE_BYTES;
+            let end = if chunk + 1 == num_chunks {
+                total_bytes
+            } else {
+                (total_pages * (chunk + 1) / num_chunks) * PAGE_BYTES
+            };
+            // SAFETY: `start <= end <= total_bytes` は所有バッファ内の互いに素な範囲です。
+            let range = SendRange {
+                ptr: unsafe { base.add(start) },
+                len: end - start,
+            };
+            let guard = BarrierGuard(barrier.clone());
+            jobs.push(Box::new(move || {
+                let _guard = guard;
+                // SAFETY: このワーカーが排他担当する非重複範囲を全 0 クリアします。
+                unsafe {
+                    range.zero();
+                }
+            }) as crate::parallel::Job);
+        }
+
+        let leftover = pool.dispatch_batch(jobs);
+        for job in leftover {
+            job();
+        }
+
+        // 先頭チャンクは呼び出し元スレッド自身が処理します。
+        let first_end = (total_pages / num_chunks) * PAGE_BYTES;
+        // SAFETY: `[0, first_end)` はワーカーに割り当てた範囲と重複しません。
+        unsafe {
+            std::ptr::write_bytes(base, 0, first_end);
+        }
+
+        barrier.wait();
+    }
 }
 
 impl Drop for ClusterBuffer {
@@ -203,9 +317,9 @@ pub(crate) struct Table {
     len: usize,
 }
 impl Table {
-    /// 既存のバッファを再利用して全スロットをゼロクリアします。
-    pub(crate) fn clear(&mut self) {
-        self.clusters.clear();
+    /// ワーカースレッドプールを使って全スロットを並列ゼロクリアします。
+    pub(crate) fn clear_parallel(&mut self, pool: &Pool, threads: usize) {
+        self.clusters.clear_parallel(pool, threads);
     }
 
     /// 指定サイズ（MiB）以下の最大の 2 のべき乗クラスタ数で置換表を確保します。
@@ -346,7 +460,7 @@ impl Table {
                     old.second
                 };
             } else if value.best >= 64 {
-                if merged_bounds.is_some() && value.lower == old.lower {
+                if (merged_bounds.is_some() && value.lower == old.lower) || value.lower <= -64 {
                     value.best = old.best;
                     value.second = old.second;
                 } else {
@@ -379,6 +493,12 @@ impl Table {
                 if r < victim_rank {
                     victim = i;
                     victim_rank = r;
+                }
+            }
+            if !value.exact_mode {
+                let v = snapshots[victim].unwrap().1;
+                if v.generation == value.generation && v.exact_mode {
+                    return;
                 }
             }
             victim
@@ -732,5 +852,47 @@ mod concurrent_tests {
         for thread in threads {
             thread.join().unwrap();
         }
+    }
+
+    #[test]
+    fn parallel_clear_zeroes_entire_table() {
+        let mut table = Table::new(4).unwrap();
+        let boards: Vec<Board> = (0..256u64)
+            .filter_map(|i| {
+                let p = 1u64 << (i % 32);
+                let o = 1u64 << (32 + ((i * 7 + 3) % 32));
+                Board::from_bits(p, o)
+            })
+            .collect();
+        let entry = Entry {
+            lower: 12,
+            upper: 12,
+            depth: 8,
+            quality: 0,
+            best: 19,
+            second: 26,
+            generation: 1,
+            exact_mode: true,
+        };
+        for &board in &boards {
+            table.store(board, entry);
+        }
+        assert!(boards.iter().all(|&b| table.get(b).is_some()));
+
+        let workers = crate::parallel::Workers::new(3).unwrap();
+        table
+            .clusters
+            .clear_parallel_with_min_chunk(&workers.pool, 4, 256 * 1024);
+
+        assert!(boards.iter().all(|&b| table.get(b).is_none()));
+        // Verify every single byte of the 4 MiB buffer is zeroed.
+        // SAFETY: `table.clusters` is exclusively owned here and valid for `layout.size()` bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                table.clusters.ptr.as_ptr().cast::<u8>(),
+                table.clusters.layout.size(),
+            )
+        };
+        assert!(bytes.iter().all(|&b| b == 0));
     }
 }

@@ -354,7 +354,7 @@ pub(in crate::search) struct EvalCache {
 
 impl EvalCache {
     const MIN_SLOTS: usize = 8_192;
-    const SINGLE_THREAD_SLOTS: usize = 131_072;
+    const SINGLE_THREAD_SLOTS: usize = 16_384;
 
     fn ensure_for(&mut self, threads: usize) {
         if self.table.is_empty() {

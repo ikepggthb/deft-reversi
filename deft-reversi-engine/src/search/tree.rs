@@ -54,10 +54,11 @@ struct OrderingWeights {
     tt: i32,
     parity: i32,
 }
+pub(super) const ORDERING_TT: i32 = 1 << 20;
 const ORDERING: OrderingWeights = OrderingWeights {
     mobility: 16,
     corner: 128,
-    tt: 1 << 20,
+    tt: ORDERING_TT,
     parity: 17,
 };
 /// 中盤オーダリング（1/128 石単位）で置換表の候補手（`second` 等）へ与える優先度です。
@@ -79,6 +80,7 @@ impl Context {
             ancestors,
             cuts,
             end_cache: EndgameCache::default(),
+            abdada: abdada::AbdadaState::default(),
             #[cfg(feature = "endgame-pattern-ordering")]
             end_ordering: [None; 2],
         }
@@ -113,7 +115,9 @@ impl Context {
     /// 現在のステージでスレッドローカル終盤ソルバが担当する最大空きマス数を返します。
     #[inline(always)]
     pub(super) fn exact_leaf_max(&self) -> u8 {
-        if self.runtime.selective() {
+        if self.abdada.active {
+            self.abdada.leaf_depth
+        } else if self.runtime.selective() {
             super::endgame::LOCAL_END_MAX
         } else {
             self.runtime.exact_leaf_max
@@ -144,9 +148,32 @@ impl Context {
             self.runtime.quality.load(Ordering::Relaxed)
         }
     }
-    /// 全体の停止条件または祖先分割点でのベータカットが発生しているかを返します。
+    /// 全体の停止条件、ABDADA エポック終了、または祖先分割点でのベータカットが発生しているかを返します。
     pub(super) fn aborted(&self) -> bool {
-        self.runtime.control.check() || self.cuts.iter().any(|cut| cut.load(Ordering::Acquire))
+        self.runtime.control.check()
+            || self.abdada.epoch_ended()
+            || self.cuts.iter().any(|cut| cut.load(Ordering::Acquire))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_abdada_unwind(&mut self, quality: u8) -> bool {
+        if self
+            .abdada
+            .ancestors
+            .check_tt_due(self.stats.nodes, &self.runtime.table, quality)
+        {
+            return true;
+        }
+        if let Some(target) = self.abdada.speculation
+            && let Some(in_flight) = self.runtime.in_flight.as_deref()
+            && (in_flight.active_count(target.eldest_hash) == 0
+                || abdada::eldest_tt_resolved(&self.runtime.table, &target, quality))
+        {
+            self.abdada.ancestors.trigger_speculation_unwind();
+            return true;
+        }
+        false
     }
     /// ノード訪問時に呼び出し、中断チェックとノード数上限の予約を行います。
     #[inline(always)]
@@ -246,7 +273,7 @@ impl Context {
     }
     /// 子ノードで `EvalState` の差分更新が必要かを判定します（完全読みローカル領域・pre-leaf 狭域では不要です）。
     #[inline(always)]
-    fn child_needs_eval(&self, board: Board, exact: bool, narrow: bool) -> bool {
+    pub(super) fn child_needs_eval(&self, board: Board, exact: bool, narrow: bool) -> bool {
         if !exact {
             return true;
         }
@@ -328,6 +355,17 @@ impl Context {
             return Ok(score);
         }
 
+        if exact && self.abdada.active && self.abdada.ancestors.is_check_due(self.stats.nodes) {
+            let q = if allow_probcut {
+                self.active_quality(strict_probcut)
+            } else {
+                0
+            };
+            if self.check_abdada_unwind(q) {
+                return Ok(0);
+            }
+        }
+
         if exact && empties == super::endgame::LOCAL_END_MAX && self.runtime.selective() {
             return self.nws_12_selective(board, state, alpha, spec, cut_node);
         }
@@ -338,7 +376,8 @@ impl Context {
             && empties == super::endgame::LOCAL_END_MAX + 1
             && (!self.runtime.selective() || empties < self.runtime.endgame_probcut_min)
             && !self.node_limited
-            && (!self.runtime.parallel || self.exact_split_empties() > leaf_max + 1)
+            && (!self.abdada.active || empties < self.abdada.defer_depth)
+            && (!self.runtime.parallel || self.abdada.active || self.exact_split_empties() > leaf_max + 1)
         {
             return self.nws_pre_leaf_exact(board, alpha, spec, empties, leaf_max);
         }
@@ -380,8 +419,6 @@ impl Context {
 
         let player = board.player_bits();
         let opponent = board.opponent_bits();
-        let flip_ctx = BoardFlipCtx::new(player, opponent);
-
         let selective = self.runtime.selective();
         let use_main_etc = if exact {
             empties >= super::endgame::LOCAL_END_MAX + 2
@@ -396,6 +433,20 @@ impl Context {
             && !use_main_etc
             && (!selective || leaf_max < self.runtime.endgame_probcut_min);
 
+        let quality = if allow_probcut {
+            self.active_quality(strict_probcut)
+        } else {
+            0
+        };
+        let exact_children = exact && empties <= self.runtime.endgame_probcut_min;
+        let store_quality = if exact_children { 0 } else { quality };
+        let use_mid_cache = !exact && !allow_probcut;
+        let mut mid_slot: Option<usize> = None;
+        let mut mid_best = 64u8;
+        let mut known_lower = -64;
+        let events_before = self.selective_events;
+
+        let flip_ctx = BoardFlipCtx::new(player, opponent);
         let mut raw_candidates = [const { MaybeUninit::<Candidate>::uninit() }; 64];
         let mut child_tt_slots = [const { MaybeUninit::<(usize, u64)>::uninit() }; 64];
         let mut raw_count = 0usize;
@@ -431,17 +482,6 @@ impl Context {
             raw_count += 1;
         }
 
-        let quality = if allow_probcut {
-            self.active_quality(strict_probcut)
-        } else {
-            0
-        };
-        let exact_children = exact && empties <= self.runtime.endgame_probcut_min;
-        let store_quality = if exact_children { 0 } else { quality };
-        let use_mid_cache = !exact && !allow_probcut;
-        let mut mid_slot: Option<usize> = None;
-        let mut mid_best = 64u8;
-        let mut known_lower = -64;
         if use_mid_cache {
             let (ms, bounds, mb) = self.end_cache.mid.probe(board, depth);
             mid_slot = Some(ms);
@@ -458,7 +498,6 @@ impl Context {
                 known_lower = known_lower.max(lower);
             }
         }
-        let events_before = self.selective_events;
         let cached = self.runtime.table.get_slot(tt_idx, tt_sig);
         if let Some(entry) = cached {
             self.stats.tt_hits += 1;
@@ -479,10 +518,7 @@ impl Context {
                     self.stats.tt_cuts += 1;
                     return Ok(lower);
                 }
-                if lower > known_lower {
-                    if entry.quality != 0 {
-                        self.selective_events += 1;
-                    }
+                if entry.quality == 0 && lower > known_lower {
                     known_lower = lower;
                 }
             }
@@ -496,6 +532,8 @@ impl Context {
         let mut count = raw_count;
         let mut skipped_upper = -65;
         let mut prior_cut: Option<(u8, u8, i32)> = None;
+        let mut tt_move_etc_failed_low = false;
+        let cached_best_for_etc = cached.map_or(64, |e| e.best);
 
         if use_main_etc {
             let mut write = 0usize;
@@ -546,14 +584,14 @@ impl Context {
                             if entry.quality != 0 {
                                 self.selective_events += 1;
                             }
+                            if cand.square.index() == cached_best_for_etc {
+                                tt_move_etc_failed_low = true;
+                            }
                             self.stats.tt_cuts += 1;
                             skipped_upper = skipped_upper.max(upper);
                             continue;
                         }
-                        if lower > known_lower {
-                            if entry.quality != 0 {
-                                self.selective_events += 1;
-                            }
+                        if entry.quality == 0 && lower > known_lower {
                             known_lower = lower;
                         }
                     } else if lower >= beta {
@@ -741,14 +779,28 @@ impl Context {
         }
 
         let probcut_selective = self.quality_override != 0 || selective;
+        let skip_fh_by_tt = exact
+            && cached.is_some_and(|e| {
+                e.exact_mode && e.depth == empties && i32::from(e.upper) < beta
+            });
         if allow_probcut
             && probcut_selective
             && (!exact || empties >= self.runtime.endgame_probcut_min)
+            && !(skip_fh_by_tt && self.runtime.exact_preparation)
         {
             let st = ensure_state!();
-            if let Some(score) =
-                self.probcut(board, st, depth, alpha, beta, exact, moves, strict_probcut)?
-            {
+            if let Some(score) = self.probcut_ex(
+                board,
+                st,
+                depth,
+                alpha,
+                beta,
+                exact,
+                moves,
+                strict_probcut,
+                cut_node,
+                skip_fh_by_tt,
+            )? {
                 self.selective_events += 1;
                 return Ok(score);
             }
@@ -778,6 +830,9 @@ impl Context {
                 child_spec,
                 !cut_node,
             )?;
+            if self.abdada.active && self.abdada.ancestors.is_unwinding() {
+                return Ok(0);
+            }
             let best_sq = if score >= beta {
                 self.stats.beta_cuts += 1;
                 cand.square.index()
@@ -835,9 +890,35 @@ impl Context {
         } else {
             (main_tt_move, main_second)
         };
+
+        if exact && self.abdada.active && empties >= self.abdada.defer_depth {
+            return self.nws_search_moves_abdada(
+                board,
+                state,
+                &mut owned_state,
+                candidates,
+                alpha,
+                beta,
+                spec,
+                child_spec,
+                cut_node,
+                empties,
+                tt_idx,
+                tt_sig,
+                tt_move,
+                second,
+                skipped_upper,
+                known_lower,
+                store_quality,
+                events_before,
+                update_child_eval,
+                selective,
+            );
+        }
+
         let mut best_score = -65;
         let mut best_sq = 64u8;
-        let mut tt_move_tried = false;
+        let mut tt_move_tried = tt_move_etc_failed_low;
         let mut remaining_count = count;
 
         // 置換表に記録された最善手をオーダリング前に先行探索します（中盤のみ次善手 `second` も先行）。
@@ -872,6 +953,9 @@ impl Context {
                         child_spec,
                         !cut_node,
                     )?;
+                    if self.abdada.active && self.abdada.ancestors.is_unwinding() {
+                        return Ok(0);
+                    }
                     if score >= beta {
                         self.stats.beta_cuts += 1;
                         let (final_score, q) =
@@ -1006,6 +1090,7 @@ impl Context {
         }
 
         let can_split = self.runtime.parallel
+            && !self.abdada.active
             && self.quality_override == 0
             && if exact {
                 child_spec.probcut && empties >= self.exact_split_empties()
@@ -1082,6 +1167,9 @@ impl Context {
                 child_spec,
                 !cut_node,
             )?;
+            if self.abdada.active && self.abdada.ancestors.is_unwinding() {
+                return Ok(0);
+            }
             if score > best_score {
                 best_score = score;
                 if score >= beta {
@@ -1315,6 +1403,36 @@ impl Context {
                 &mut child_nodes,
                 &super::endgame::NeverStop,
             )
+        } else if self.abdada.active {
+            struct AbdadaStop<'a> {
+                reason: &'a AtomicU8,
+                epoch: Option<&'a AtomicU64>,
+                bound: u64,
+            }
+            impl super::endgame::FastStop for AbdadaStop<'_> {
+                #[inline(always)]
+                fn stopped(&self) -> bool {
+                    self.reason.load(Ordering::Relaxed) != 0
+                        || self
+                            .epoch
+                            .is_some_and(|e| e.load(Ordering::Relaxed) != self.bound)
+                }
+            }
+            let stop = AbdadaStop {
+                reason: &self.runtime.control.reason,
+                epoch: self.abdada.epoch_atomic.as_deref(),
+                bound: self.abdada.bound_epoch,
+            };
+            ordered_fast_boundary(
+                board,
+                alpha,
+                moves,
+                empties,
+                tt_move,
+                &mut self.end_cache,
+                &mut child_nodes,
+                &stop,
+            )
         } else {
             struct YbwcStop<'a> {
                 reason: &'a AtomicU8,
@@ -1345,6 +1463,7 @@ impl Context {
         let prev_bucket = self.stats.nodes >> 8;
         self.stats.nodes += child_nodes;
         if self.runtime.control.reason.load(Ordering::Relaxed) != 0
+            || self.abdada.epoch_ended()
             || (!self.cuts.is_empty() && self.cuts.iter().any(|c| c.0.load(Ordering::Relaxed)))
             || ((self.stats.nodes >> 8) != prev_bucket && self.aborted())
         {
@@ -1809,7 +1928,7 @@ impl Context {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn store_nws_at(
+    pub(super) fn store_nws_at(
         &mut self,
         tt_idx: usize,
         tt_sig: u64,
@@ -1903,6 +2022,7 @@ impl Context {
         } else {
             0
         };
+        let events_before = self.selective_events;
         let cached = self.probe_tables(board, spec, quality, true);
         let mut known_lower = -64;
         if let Some(entry) = cached {
@@ -1918,12 +2038,20 @@ impl Context {
                     None
                 };
                 if let Some(score) = cut {
+                    if entry.quality != 0 {
+                        self.selective_events += 1;
+                    }
                     self.stats.tt_cuts += 1;
                     return Ok(Line::leaf(score));
                 }
+                if entry.quality != 0 && (lower > alpha || upper < beta) {
+                    self.selective_events += 1;
+                }
                 alpha = alpha.max(lower);
                 beta = beta.min(upper);
-                known_lower = lower;
+                if entry.quality == 0 || lower > window.0 {
+                    known_lower = lower;
+                }
             }
         }
         if self.quality_override != 0
@@ -1932,6 +2060,7 @@ impl Context {
             && let Some(score) =
                 self.probcut(board, &state, depth, alpha, beta, exact, moves, strict_probcut)?
         {
+            self.selective_events += 1;
             return Ok(Line::leaf(score));
         }
         let mut candidates = [Candidate {
@@ -1965,11 +2094,31 @@ impl Context {
             ..spec
         };
         let tt_move = cached.map_or(64, |e| e.best);
+        let second = cached.map_or(64, |e| e.second);
+        if exact && self.abdada.active && board.empty_count() >= self.abdada.defer_depth {
+            let candidates = &mut candidates[..count];
+            return self.node_search_moves_abdada(
+                position,
+                candidates,
+                window,
+                alpha,
+                beta,
+                search_alpha,
+                known_lower,
+                skipped_upper,
+                spec,
+                child_spec,
+                quality,
+                tt_move,
+                second,
+            );
+        }
         let preferred =
             if let Some(index) = (0..count).find(|&i| candidates[i].square.index() == tt_move) {
                 let candidate = candidates[index];
                 candidates.copy_within(index + 1..count, index);
                 count -= 1;
+                let child_events = self.selective_events;
                 let child = self.node(
                     candidate.child(
                         position,
@@ -1986,8 +2135,14 @@ impl Context {
                     if self.aborted() {
                         return Err(Aborted);
                     }
+                    let store_q = if exact && self.selective_events == child_events {
+                        self.selective_events = events_before;
+                        0
+                    } else {
+                        quality
+                    };
                     line.score = line.score.max(known_lower);
-                    self.store_node_line(board, &line, window, search_alpha, spec, quality);
+                    self.store_node_line(board, &line, window, search_alpha, spec, store_q);
                     return Ok(line);
                 }
                 Some(line)
@@ -1995,7 +2150,6 @@ impl Context {
                 None
             };
         let candidates = &mut candidates[..count];
-        let second = cached.map_or(64, |e| e.second);
         self.score_moves(position, candidates, alpha, beta, spec, second)?;
         let (start, first) = if let Some(line) = preferred {
             (0, line)
@@ -2028,7 +2182,12 @@ impl Context {
             best = Line::leaf(skipped_upper);
         }
         best.score = best.score.max(known_lower);
-        self.store_node_line(board, &best, window, search_alpha, spec, quality);
+        let store_q = if exact && self.selective_events == events_before {
+            0
+        } else {
+            quality
+        };
+        self.store_node_line(board, &best, window, search_alpha, spec, store_q);
         Ok(best)
     }
 
@@ -2101,14 +2260,25 @@ impl Context {
                 let lower = -i32::from(entry.upper);
                 let upper = -i32::from(entry.lower);
                 if lower >= bounds.beta {
+                    if entry.quality != 0 {
+                        self.selective_events += 1;
+                    }
                     return ControlFlow::Break(lower);
                 }
                 if upper <= bounds.original_alpha {
+                    if entry.quality != 0 {
+                        self.selective_events += 1;
+                    }
                     skipped_upper = skipped_upper.max(upper);
                     continue;
                 }
+                if entry.quality != 0 && lower > bounds.alpha {
+                    self.selective_events += 1;
+                }
                 bounds.alpha = bounds.alpha.max(lower);
-                bounds.known_lower = bounds.known_lower.max(lower);
+                if entry.quality == 0 || lower > bounds.original_alpha {
+                    bounds.known_lower = bounds.known_lower.max(lower);
+                }
             }
             candidates[count] = Candidate {
                 square: Square::lowest(bit),
@@ -2125,7 +2295,7 @@ impl Context {
 
     /// 各候補手にオーダリングキーを付与します（広域窓ノード向け）。
     #[inline(always)]
-    fn score_moves(
+    pub(super) fn score_moves(
         &mut self,
         position: Position,
         candidates: &mut [Candidate],
@@ -2191,6 +2361,7 @@ impl Context {
         let depth = child_spec.depth + 1;
         let empties = position.board.empty_count();
         let can_split = self.runtime.parallel
+            && !self.abdada.active
             && self.quality_override == 0
             && child_spec.probcut
             && if child_spec.exact {
@@ -2240,7 +2411,7 @@ impl Context {
         Ok(best)
     }
 
-    fn store_node_line(
+    pub(super) fn store_node_line(
         &mut self,
         board: Board,
         line: &Line,
@@ -2396,7 +2567,7 @@ impl Context {
         moves: u64,
         strict_probcut: bool,
     ) -> Result<Option<i32>, Aborted> {
-        self.probcut_with_hints(
+        self.probcut_with_hints_ex(
             board,
             state,
             depth,
@@ -2406,6 +2577,37 @@ impl Context {
             moves,
             strict_probcut,
             None,
+            true,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probcut_ex(
+        &mut self,
+        board: Board,
+        state: &EvalState,
+        depth: u8,
+        alpha: i32,
+        beta: i32,
+        exact: bool,
+        moves: u64,
+        strict_probcut: bool,
+        cut_node: bool,
+        skip_fail_high: bool,
+    ) -> Result<Option<i32>, Aborted> {
+        self.probcut_with_hints_ex(
+            board,
+            state,
+            depth,
+            alpha,
+            beta,
+            exact,
+            moves,
+            strict_probcut,
+            None,
+            cut_node,
+            skip_fail_high,
         )
     }
 
@@ -2420,7 +2622,37 @@ impl Context {
         exact: bool,
         moves: u64,
         strict_probcut: bool,
+        hints: Option<&mut super::endgame::E12EvalHints>,
+    ) -> Result<Option<i32>, Aborted> {
+        self.probcut_with_hints_ex(
+            board,
+            state,
+            depth,
+            alpha,
+            beta,
+            exact,
+            moves,
+            strict_probcut,
+            hints,
+            true,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probcut_with_hints_ex(
+        &mut self,
+        board: Board,
+        state: &EvalState,
+        depth: u8,
+        alpha: i32,
+        beta: i32,
+        exact: bool,
+        moves: u64,
+        strict_probcut: bool,
         mut hints: Option<&mut super::endgame::E12EvalHints>,
+        cut_node: bool,
+        skip_fail_high: bool,
     ) -> Result<Option<i32>, Aborted> {
         let quality = self.active_quality(strict_probcut);
         if quality == 0 {
@@ -2440,6 +2672,20 @@ impl Context {
             return Ok(None);
         };
         self.stats.probcut_tries += 1;
+        // 深い完全読み（29 空き以上）の準備段階 99% では保守的な Level4 橋渡しを掛け、
+        // ProbCut 無しの厳密部分木を quality=0 で TT へ先行昇格させて本探索（Full）の再探索を抑えます。
+        let l4_bridge = exact
+            && self.runtime.exact_preparation
+            && quality == Selectivity::Percent99.quality()
+            && self.runtime.exact_leaf_max >= super::endgame::LOCAL_END_MAX + 2;
+        let l4_mult = if l4_bridge {
+            let delta = f64::from(empties) - 20.0;
+            let slope = if delta > 0.0 { 0.095 } else { 0.045 };
+            let factor = (1.0 + slope * delta).max(0.25);
+            1.5 * factor
+        } else {
+            1.0
+        };
         let use_sm = self.runtime.sigma_mult.as_ref().is_some_and(|sm| {
             if exact {
                 sm.apply_exact
@@ -2447,7 +2693,34 @@ impl Context {
                 sm.apply_midgame
             }
         });
-        let (sigma, eff_dev, eval_opt) = if use_sm {
+        // 完全読み準備の終盤 ProbCut は fail-high 専用のため、最小倍率（0.15; L4 時は 0.35）で既に `high >= 64` なら NNUE 呼び出しを省きます。
+        let fh_only = exact && self.runtime.exact_preparation;
+        if fh_only {
+            let base_sigma = if use_sm {
+                let sm = self.runtime.sigma_mult.as_ref().unwrap();
+                let s = if sm.use_recal_sigmas {
+                    sm.sigmas.get(exact, quality)
+                } else {
+                    self.runtime.sigmas.get(exact, quality)
+                };
+                s * sm.scale * l4_mult
+            } else {
+                self.runtime.sigmas.get(exact, quality) * l4_mult
+            };
+            let min_mult = if use_sm {
+                if l4_bridge { 0.35 } else { 0.15 }
+            } else {
+                1.0
+            };
+            let min_high =
+                ((f64::from(beta) - rule.intercept + base_sigma * rule.deviation * min_mult)
+                    / rule.slope)
+                    .ceil();
+            if min_high >= 64.0 {
+                return Ok(None);
+            }
+        }
+        let (mut sigma, eff_dev, eval_opt) = if use_sm {
             let eval = self.evaluate_with_moves(board, state, moves);
             let sm = self.runtime.sigma_mult.as_ref().unwrap();
             let mob1 = (moves.count_ones() as usize).min(21);
@@ -2475,6 +2748,7 @@ impl Context {
                 None,
             )
         };
+        sigma *= l4_mult;
         let high = ((f64::from(beta) - rule.intercept + sigma * eff_dev) / rule.slope).ceil();
         let low = ((f64::from(alpha) - rule.intercept - sigma * eff_dev) / rule.slope).floor();
         let try_high = high < 64.0;
@@ -2495,7 +2769,7 @@ impl Context {
             } else if empties >= 34 {
                 (12.0, 12.0)
             } else if empties >= 28 {
-                (8.0, 8.0)
+                if !cut_node { (3.5, 8.0) } else { (8.0, 8.0) }
             } else if empties >= 25 {
                 (4.0, 5.0)
             } else {
@@ -2506,8 +2780,8 @@ impl Context {
         };
         let bound_hi = high.max(-64.0) as i32;
         let bound_lo = low.min(64.0) as i32;
-        let do_high = try_high && expected_shallow >= high - upper_margin;
-        let do_low = try_low && expected_shallow <= low + lower_margin;
+        let do_high = try_high && !skip_fail_high && expected_shallow >= high - upper_margin;
+        let do_low = !fh_only && try_low && expected_shallow <= low + lower_margin;
         if rule.shallow_depth <= 1 {
             if do_high {
                 let score = if rule.shallow_depth == 0 {
@@ -2870,6 +3144,10 @@ impl Context {
 
 /// 置換表エントリが現在の探索仕様（深さ・品質・完全読みモード）に適合し、その上下界が有効かを判定します。
 #[inline(always)]
+pub(super) fn entry_fits(entry: Entry, spec: SearchSpec, quality: u8) -> bool {
+    fits(entry, spec, quality)
+}
+
 fn fits(entry: Entry, spec: SearchSpec, quality: u8) -> bool {
     entry.depth == spec.depth
         && entry.exact_mode == spec.exact
@@ -2889,7 +3167,7 @@ struct ChildBounds {
 
 /// `candidates` に高速なモビリティ＋隅確定石ベースのオーダリングスコアを付与します。
 #[inline(always)]
-fn score_fast_ordering(
+pub(super) fn score_fast_ordering(
     board: Board,
     candidates: &mut [Candidate],
     second: u8,

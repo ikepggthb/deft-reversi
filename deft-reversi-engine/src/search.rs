@@ -17,6 +17,7 @@ use std::{
 
 mod api;
 pub use api::*;
+mod abdada;
 mod session;
 use session::*;
 mod endgame;
@@ -36,6 +37,7 @@ pub struct Engine {
     table: Arc<Table>,
     pv_table: Arc<Table>,
     workers: Workers,
+    in_flight: Option<Arc<abdada::InFlightTable>>,
     options: EngineOptions,
     generation: u8,
     calibration: Arc<[Option<ProbCutRule>]>,
@@ -62,6 +64,7 @@ impl Engine {
         }
         let (table, pv_table) = new_tables(options.tt_mib)?;
         let workers = Workers::new(options.threads - 1).map_err(EngineError::Thread)?;
+        let in_flight = (options.threads > 1).then(|| Arc::new(abdada::InFlightTable::new()));
         let (rules, sigmas) = split_calibration(model.calibration);
         Ok(Self {
             model: Arc::new(model.pattern),
@@ -72,6 +75,7 @@ impl Engine {
             table,
             pv_table,
             workers,
+            in_flight,
             options,
             generation: 0,
             end_cache: EndgameCache::default(),
@@ -94,6 +98,7 @@ impl Engine {
             table,
             pv_table,
             workers: Workers::new(options.threads - 1).map_err(EngineError::Thread)?,
+            in_flight: (options.threads > 1).then(|| Arc::new(abdada::InFlightTable::new())),
             options,
             generation: 0,
             end_cache: EndgameCache::default(),
@@ -170,8 +175,8 @@ impl Engine {
             Arc::get_mut(&mut self.table),
             Arc::get_mut(&mut self.pv_table),
         ) {
-            table.clear();
-            pv_table.clear();
+            table.clear_parallel(&self.workers.pool, self.options.threads);
+            pv_table.clear_parallel(&self.workers.pool, self.options.threads);
         } else {
             (self.table, self.pv_table) = new_tables(self.options.tt_mib)?;
         }
@@ -466,17 +471,32 @@ impl Engine {
         } else {
             (0, self.model.evaluate(&board))
         };
+        let use_abdada_endgame = self.options.threads > 1
+            && job.node_limit.is_none()
+            && board.empty_count() > abdada::MIN_DEFER_DEPTH;
+        let mut abdada_session: Option<(Arc<abdada::AbdadaSession>, abdada::AbdadaSessionGuard)> =
+            None;
         for (index, &iteration) in plan.iter().enumerate().skip(skip) {
             runtime.drain();
             runtime.set_stage(iteration.selectivity);
+            if iteration.exact && use_abdada_endgame && abdada_session.is_none() {
+                let s = abdada::AbdadaSession::start(runtime.clone());
+                let g = abdada::AbdadaSessionGuard::new(s.clone());
+                abdada_session = Some((s, g));
+            }
+            let session_ref = if iteration.exact {
+                abdada_session.as_ref().map(|(s, _)| s.as_ref())
+            } else {
+                None
+            };
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if index + 1 == plan.len()
                     && let Some(minimum) = job.minimum_score
-                    && root.below_minimum(&mut context, iteration.spec(), minimum)?
+                    && root.below_minimum(&mut context, iteration.spec(), minimum, session_ref)?
                 {
                     return Ok((Line::leaf(minimum - 1), true));
                 }
-                root.iteration(&mut context, iteration.spec(), prediction)
+                root.iteration(&mut context, iteration.spec(), prediction, session_ref)
                     .map(|line| (line, false))
             }));
             let completed = match attempt {
@@ -511,6 +531,7 @@ impl Engine {
                 moves: Vec::new(),
             });
         }
+        drop(abdada_session);
         runtime.drain();
         // 置換表で枝刈り（カットオフ）が起きたときは再帰によって PV が構築されないため、
         // 確定スコアと一致する手を置換表や再探索から個別に辿って PV を復元します。
@@ -639,6 +660,7 @@ impl Engine {
             table: self.table.clone(),
             pv_table: self.pv_table.clone(),
             pool: self.workers.pool.clone(),
+            in_flight: self.in_flight.clone(),
             control: Control {
                 reason: AtomicU8::new(0),
                 stop: job.stop.clone(),

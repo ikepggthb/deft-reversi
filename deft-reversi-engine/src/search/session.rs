@@ -56,6 +56,7 @@ pub(super) struct Runtime {
     pub(super) table: Arc<Table>,
     pub(super) pv_table: Arc<Table>,
     pub(super) pool: Arc<Pool>,
+    pub(super) in_flight: Option<Arc<abdada::InFlightTable>>,
     pub(super) control: Control,
     pub(super) generation: u8,
     pub(super) stats: Padded<Mutex<SearchStats>>,
@@ -189,6 +190,7 @@ pub(super) struct Context {
     pub(super) ancestors: Vec<Arc<Helper>>,
     pub(super) cuts: Vec<Arc<Padded<AtomicBool>>>,
     pub(super) end_cache: EndgameCache,
+    pub(super) abdada: abdada::AbdadaState,
     /// ノード数上限が設定されているか（`enter` の高速経路用）。
     pub(super) node_limited: bool,
     /// ムーブオーダリング専用 MPC 探索中の一時的な選択率品質上書き（0 なら `runtime.quality` を使用）。
@@ -223,6 +225,7 @@ pub(super) fn test_context() -> Context {
         table: Arc::new(Table::new(1).unwrap()),
         pv_table: Arc::new(Table::new(1).unwrap()),
         pool: workers.pool.clone(),
+        in_flight: None,
         control: Control {
             reason: AtomicU8::new(0),
             stop: StopHandle::new(),

@@ -276,7 +276,7 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
         for i in 0..len {
             // SAFETY: `0..len` は `generate` により初期化済みです。
             let mv = unsafe { list.items.get_unchecked(i).assume_init() };
-            let child_slot = cache.deep.slot_hi(board_hash(mv.child));
+            let child_slot = cache.deep.slot(board_hash(mv.child), n_empties - 1);
             if let Some(child_score) = cache.deep.probe(child_slot, mv.child, -beta) {
                 let score = -child_score;
                 if score >= beta {
@@ -489,7 +489,7 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         for i in 0..len {
             // SAFETY: `0..len` は `generate` により初期化済みです。
             let mv = unsafe { list.items.get_unchecked(i).assume_init() };
-            let child_slot = cache.deep.slot_hi(board_hash(mv.child));
+            let child_slot = cache.deep.slot(board_hash(mv.child), n_empties - 1);
             if let Some(child_score) = cache.deep.probe(child_slot, mv.child, -beta) {
                 let score = -child_score;
                 if score >= beta {

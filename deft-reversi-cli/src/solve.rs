@@ -5,7 +5,7 @@
 use crate::{EngineArgs, GoalArgs, Result, display, stop};
 use clap::Args;
 use deft_reversi_engine::{Action, Engine, Goal, Position, ResultKind, SearchResult, Selectivity};
-use std::{path::PathBuf, time::Instant};
+use std::{path::PathBuf, time::Duration};
 
 /// `solve` サブコマンドの引数。
 #[derive(Args, Debug)]
@@ -104,7 +104,7 @@ pub fn run(args: SolveArgs) -> Result<()> {
     } else {
         println!("{rule}\n{header}\n{rule}");
     }
-    let (mut nodes, mut wrong, start) = (0, 0, Instant::now());
+    let (mut nodes, mut wrong, mut elapsed) = (0, 0, Duration::ZERO);
     let mut processed = 0;
     let mut incomplete = 0;
     for (i, problem) in problems.iter().enumerate() {
@@ -138,6 +138,7 @@ pub fn run(args: SolveArgs) -> Result<()> {
             }
         };
         nodes += result.stats.nodes;
+        elapsed += result.elapsed;
         if args.tsv {
             print_tsv(i + 1, problem.position, &result);
             if result.stop_reason == deft_reversi_engine::StopReason::Requested {
@@ -178,8 +179,12 @@ pub fn run(args: SolveArgs) -> Result<()> {
             break;
         }
     }
-    let elapsed = start.elapsed();
     if !args.tsv {
+        let nps = if elapsed.is_zero() {
+            0.0
+        } else {
+            nodes as f64 / elapsed.as_secs_f64()
+        };
         println!("{rule}");
         println!(
             "{:>4} | {:>5} | {:>4} | {:>7} | {:>KIND_WIDTH$} | {:>12} | {:>12.0} | {:>12} | {:>3} |",
@@ -189,7 +194,7 @@ pub fn run(args: SolveArgs) -> Result<()> {
             "",
             "",
             nodes,
-            nodes as f64 / elapsed.as_secs_f64(),
+            nps,
             display::duration(elapsed),
             ""
         );

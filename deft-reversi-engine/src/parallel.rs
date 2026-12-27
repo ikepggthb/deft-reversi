@@ -375,6 +375,44 @@ impl Pool {
         self.wake_cv.notify_one();
         Ok(Dispatch::Worker)
     }
+
+    /// 終盤 ABDADA ヘルパーなど、空きの有無にかかわらずワーカープールへ直接ジョブを投入します。
+    pub(crate) fn dispatch_direct(&self, job: Job) -> Result<(), Job> {
+        let mut state = lock(&self.wake_state);
+        if state.shutdown {
+            return Err(job);
+        }
+        state.direct_jobs.push_back(job);
+        self.direct_pending.fetch_add(1, Ordering::AcqRel);
+        self.work_epoch.fetch_add(1, Ordering::Release);
+        self.wake_cv.notify_one();
+        Ok(())
+    }
+
+    /// 複数の直接ジョブを 1 回のロック取得で投入し、休眠中のワーカーを一斉に起床させます。
+    /// シャットダウン済みで投入できなかったジョブはそのまま返します。
+    pub(crate) fn dispatch_batch(&self, jobs: Vec<Job>) -> Vec<Job> {
+        if jobs.is_empty() {
+            return jobs;
+        }
+        let mut state = lock(&self.wake_state);
+        if state.shutdown {
+            return jobs;
+        }
+        let count = jobs.len();
+        state.direct_jobs.extend(jobs);
+        self.direct_pending.fetch_add(count, Ordering::AcqRel);
+        self.work_epoch.fetch_add(1, Ordering::Release);
+        let sleeping = self.sleeping_workers.load(Ordering::SeqCst);
+        if count >= sleeping {
+            self.wake_cv.notify_all();
+        } else {
+            for _ in 0..count {
+                self.wake_cv.notify_one();
+            }
+        }
+        Vec::new()
+    }
 }
 
 /// 待機中の祖先ヘルパーの内部状態です。
