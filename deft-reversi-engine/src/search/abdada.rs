@@ -1764,8 +1764,14 @@ impl Context {
                 let score_lo = -i32::from(e.upper);
                 let score_hi = -i32::from(e.lower);
                 if score_lo >= beta || e.lower == e.upper {
+                    if e.quality != 0 {
+                        self.selective_events += 1;
+                    }
                     resolved = Some(score_lo);
                 } else if score_hi <= alpha {
+                    if e.quality != 0 {
+                        self.selective_events += 1;
+                    }
                     resolved = Some(score_hi);
                 }
             }
@@ -1811,6 +1817,9 @@ impl Context {
                 let score_lo = -i32::from(entry.upper);
                 let score_hi = -i32::from(entry.lower);
                 if score_lo >= beta {
+                    if entry.quality != 0 {
+                        self.selective_events += 1;
+                    }
                     let mut l = Line::leaf(score_lo.max(known_lower));
                     l.actions[0] = Some(cand.action());
                     l.len = 1;
@@ -1818,6 +1827,9 @@ impl Context {
                     return Ok(l);
                 }
                 if score_hi <= alpha {
+                    if entry.quality != 0 {
+                        self.selective_events += 1;
+                    }
                     if score_hi > best.score {
                         let mut l = Line::leaf(score_hi);
                         l.actions[0] = Some(cand.action());
@@ -1827,6 +1839,9 @@ impl Context {
                     continue;
                 }
                 if entry.lower == entry.upper {
+                    if entry.quality != 0 {
+                        self.selective_events += 1;
+                    }
                     let mut l = Line::leaf(score_lo);
                     l.actions[0] = Some(cand.action());
                     l.len = 1;

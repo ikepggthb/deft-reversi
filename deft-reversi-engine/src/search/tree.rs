@@ -2135,13 +2135,22 @@ impl Context {
                     if self.aborted() {
                         return Err(Aborted);
                     }
-                    let store_q = if exact && self.selective_events == child_events {
+                    // 元の `window.1` に対して独立にカットを証明できたか、先行する選択的イベントが
+                    // ゼロの場合のみ `quality = 0`（完全）へ昇格する。
+                    // 選択的 TT で狭まった `beta < window.1` でのカットでは、`store_node_line` が
+                    // 元の `window` 基準で exact 値として誤登録しないよう `quality` を維持する。
+                    let store_q = if exact
+                        && self.selective_events == child_events
+                        && (line.score >= window.1 || child_events == events_before)
+                    {
                         self.selective_events = events_before;
                         0
                     } else {
                         quality
                     };
-                    line.score = line.score.max(known_lower);
+                    if store_q != 0 || child_events == events_before {
+                        line.score = line.score.max(known_lower);
+                    }
                     self.store_node_line(board, &line, window, search_alpha, spec, store_q);
                     return Ok(line);
                 }
@@ -3497,5 +3506,87 @@ mod tt_tests {
         assert_eq!(search(&mut context, 0, 10), 0);
         assert_eq!(context.stats.nodes, 1);
         assert_eq!(context.stats.evaluations, 0);
+    }
+    #[test]
+    fn selective_narrowed_beta_pv_cutoff_does_not_promote_to_exact() {
+        // 7 空き局面を作り、選択的 TT により狭まった beta (< window.1) での preferred child カットが
+        // `quality = 0` の exact 値へ誤昇格しないことを検証する。
+        let mut board = Board::new();
+        while board.empty_count() > 7 {
+            let moves = board.get_moves();
+            if moves == 0 {
+                board = board.board_after_pass();
+            } else {
+                board = board.board_after_move(moves.isolate_lowest_one());
+            }
+        }
+        let moves = board.get_moves();
+        assert!(moves != 0);
+        let first_bit = moves.isolate_lowest_one();
+        let first_sq = first_bit.trailing_zeros() as u8;
+        let spec = SearchSpec {
+            depth: board.empty_count(),
+            exact: true,
+            probcut: true,
+            strict_probcut: false,
+        };
+        let child_board = board.board_after_move(first_bit);
+        let mut ref_ctx = test_context();
+        let child_score = -ref_ctx
+            .node(
+                Position {
+                    board: child_board,
+                    state: EvalState::from_board(child_board),
+                },
+                -64,
+                64,
+                SearchSpec {
+                    depth: spec.depth - 1,
+                    exact: true,
+                    probcut: false,
+                    strict_probcut: false,
+                },
+            )
+            .unwrap()
+            .score;
+        assert!(child_score > -60 && child_score < 64);
+
+        let narrowed_upper = (child_score - 2) as i8;
+        let mut context = test_context();
+        context.quality_override = 1;
+        context.runtime.table.store(
+            board,
+            Entry {
+                lower: -64,
+                upper: narrowed_upper,
+                depth: spec.depth,
+                quality: 1,
+                best: first_sq,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        let line = context
+            .node(
+                Position {
+                    board,
+                    state: EvalState::from_board(board),
+                },
+                -64,
+                64,
+                spec,
+            )
+            .unwrap();
+        assert!(line.score >= i32::from(narrowed_upper) && line.score < 64);
+        assert!(
+            context.selective_events > 0,
+            "selective_events must not be reset when cutting against selectively narrowed beta"
+        );
+        let saved = context.runtime.table.get(board).unwrap();
+        assert_ne!(
+            saved.quality, 0,
+            "narrowed-beta cutoff must not be promoted to an exact (quality=0) TT entry"
+        );
     }
 }
