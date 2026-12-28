@@ -21,7 +21,7 @@ const TOTAL_SHALLOW_BYTES: usize = 128 * 1024;
 /// 1 スレッドあたりの Deep キャッシュ最小容量（バイト）です。
 const MIN_DEEP_BYTES: usize = 512 * 1024;
 /// 1 スレッドあたりの Shallow キャッシュ最小・最大容量（バイト）です。
-const MIN_SHALLOW_BYTES: usize = 64 * 1024;
+const MIN_SHALLOW_BYTES: usize = 32 * 1024;
 const MAX_SHALLOW_BYTES: usize = 64 * 1024;
 
 /// 盤面 `(player, opponent)` から高速に 64 ビットハッシュを計算します（単一 128 ビット乗算混合）。

@@ -14,9 +14,9 @@ use super::*;
 use crate::search::endgame::{LOCAL_END_MAX, MAX_LOCAL_END};
 use std::num::NonZeroU8;
 
-/// 探索中テーブルのバケット数（2 のべき乗）です。
-const IN_FLIGHT_BUCKETS: usize = 1 << 14;
-/// 探索中テーブルの各バケットの連想度です（4 × 8B = 32B）。
+/// 探索中テーブルのバケット数（2 のべき乗・各バケット 64B アラインで隣接偽共有を排除、計 512 KiB）です。
+const IN_FLIGHT_BUCKETS: usize = 1 << 13;
+/// 探索中テーブルの各バケットの連想度です（4 × 8B = 32B、64B 境界へ整列）。
 const IN_FLIGHT_WAYS: usize = 4;
 const IN_FLIGHT_EMPTY: u64 = 0;
 const IN_FLIGHT_COUNT_MASK: u64 = 0xFF;
@@ -47,7 +47,7 @@ const LEAF_WAIT_CHECK_INTERVAL: u32 = 64;
 const LEAF_WAIT_LIMIT: Duration = Duration::from_micros(10);
 
 /// ヘルパーのエポック待機スピン回数です（超過後は `yield_now` します）。
-const WAIT_SPINS: u32 = 2048;
+const WAIT_SPINS: u32 = 64;
 
 /// 祖先 TT 巻き戻しスタックの最大段数・最小深さ・定期チェック間隔です。
 const MAX_ANCESTORS: usize = 32;
@@ -89,17 +89,20 @@ enum SlotLookup<'a> {
     Full,
 }
 
+#[repr(align(64))]
+struct InFlightBucket([AtomicU64; IN_FLIGHT_WAYS]);
+
 /// 複数スレッドが現在探索中の子局面を追跡するロックフリー 4-way ハッシュテーブルです。
 pub(super) struct InFlightTable {
-    buckets: Box<[[AtomicU64; IN_FLIGHT_WAYS]; IN_FLIGHT_BUCKETS]>,
+    buckets: Box<[InFlightBucket; IN_FLIGHT_BUCKETS]>,
 }
 
 impl InFlightTable {
     pub(super) fn new() -> Self {
-        let buckets: Box<[[AtomicU64; IN_FLIGHT_WAYS]]> = (0..IN_FLIGHT_BUCKETS)
-            .map(|_| std::array::from_fn(|_| AtomicU64::new(IN_FLIGHT_EMPTY)))
+        let buckets: Box<[InFlightBucket]> = (0..IN_FLIGHT_BUCKETS)
+            .map(|_| InFlightBucket(std::array::from_fn(|_| AtomicU64::new(IN_FLIGHT_EMPTY))))
             .collect();
-        let buckets: Box<[[AtomicU64; IN_FLIGHT_WAYS]; IN_FLIGHT_BUCKETS]> = buckets
+        let buckets: Box<[InFlightBucket; IN_FLIGHT_BUCKETS]> = buckets
             .try_into()
             .unwrap_or_else(|_| unreachable!("allocated exact bucket count"));
         Self { buckets }
@@ -107,7 +110,7 @@ impl InFlightTable {
 
     #[inline(always)]
     fn bucket(&self, hash: u64) -> &[AtomicU64; IN_FLIGHT_WAYS] {
-        &self.buckets[(hash as usize) & (IN_FLIGHT_BUCKETS - 1)]
+        &self.buckets[(hash as usize) & (IN_FLIGHT_BUCKETS - 1)].0
     }
 
     #[inline(always)]
@@ -471,11 +474,15 @@ pub(super) struct SpeculationTarget {
 /// 各スレッドの `Context` 内に保持する終盤 ABDADA 状態です。
 pub(super) struct AbdadaState {
     pub(super) active: bool,
+    pub(super) thread_id: u8,
+    pub(super) epoch_quality: u8,
     pub(super) leaf_depth: u8,
     pub(super) defer_depth: u8,
     pub(super) defer_first_once: bool,
     pub(super) bound_epoch: u64,
-    pub(super) epoch_atomic: Option<Arc<AtomicU64>>,
+    epoch_atomic: Option<Arc<Padded<AtomicU64>>>,
+    epoch_ptr: *const AtomicU64,
+    in_flight_ptr: *const InFlightTable,
     pub(super) ancestors: AncestorStack,
     pub(super) speculation: Option<SpeculationTarget>,
 }
@@ -484,11 +491,15 @@ impl Default for AbdadaState {
     fn default() -> Self {
         Self {
             active: false,
+            thread_id: 0,
+            epoch_quality: 0,
             leaf_depth: LOCAL_END_MAX,
             defer_depth: MIN_DEFER_DEPTH,
             defer_first_once: false,
             bound_epoch: 0,
             epoch_atomic: None,
+            epoch_ptr: std::ptr::null(),
+            in_flight_ptr: std::ptr::null(),
             ancestors: AncestorStack::default(),
             speculation: None,
         }
@@ -497,13 +508,25 @@ impl Default for AbdadaState {
 
 impl AbdadaState {
     #[inline(always)]
+    pub(super) fn epoch_ref(&self) -> &AtomicU64 {
+        debug_assert!(self.active && !self.epoch_ptr.is_null());
+        // SAFETY: `active == true` の間は `self.epoch_atomic` が同じ `Padded<AtomicU64>` を所有しています。
+        unsafe { &*self.epoch_ptr }
+    }
+
+    #[inline(always)]
+    pub(super) fn in_flight_raw(&self) -> *const InFlightTable {
+        debug_assert!(self.active && !self.in_flight_ptr.is_null());
+        self.in_flight_ptr
+    }
+
+    #[inline(always)]
     pub(super) fn epoch_ended(&self) -> bool {
         if !self.active {
             return false;
         }
-        self.epoch_atomic
-            .as_ref()
-            .is_some_and(|e| e.load(Ordering::Relaxed) != self.bound_epoch)
+        // SAFETY: `active == true` の間は `epoch_ptr` が有効な `AtomicU64` を指します。
+        unsafe { (*self.epoch_ptr).load(Ordering::Relaxed) != self.bound_epoch }
     }
 
     #[inline(always)]
@@ -511,17 +534,25 @@ impl AbdadaState {
         std::mem::replace(&mut self.defer_first_once, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_epoch(
         &mut self,
-        epoch_atomic: Arc<AtomicU64>,
+        epoch_atomic: Arc<Padded<AtomicU64>>,
+        in_flight: &InFlightTable,
+        thread_id: u8,
         bound_epoch: u64,
+        epoch_quality: u8,
         leaf_depth: u8,
         defer_depth: u8,
         n_nodes: u64,
     ) {
-        self.active = true;
-        self.bound_epoch = bound_epoch;
+        self.epoch_ptr = &epoch_atomic.0 as *const AtomicU64;
+        self.in_flight_ptr = in_flight as *const InFlightTable;
         self.epoch_atomic = Some(epoch_atomic);
+        self.active = true;
+        self.thread_id = thread_id;
+        self.epoch_quality = epoch_quality;
+        self.bound_epoch = bound_epoch;
         self.leaf_depth = leaf_depth;
         self.defer_depth = defer_depth;
         self.defer_first_once = false;
@@ -531,7 +562,10 @@ impl AbdadaState {
 
     pub(super) fn unbind(&mut self) {
         self.active = false;
+        self.epoch_quality = 0;
         self.bound_epoch = 0;
+        self.epoch_ptr = std::ptr::null();
+        self.in_flight_ptr = std::ptr::null();
         self.epoch_atomic = None;
         self.defer_first_once = false;
         self.speculation = None;
@@ -539,10 +573,13 @@ impl AbdadaState {
     }
 }
 
+/// オセロの 1 局面における最大合法手数（33 手）＋余裕分です。
+const MAX_DEFERRED_MOVES: usize = 34;
+
 /// 探索中だったため後回しにした兄弟候補のリストです。
 pub(super) struct DeferredMoves {
-    indices: [u8; 64],
-    hashes: [u64; 64],
+    indices: [u8; MAX_DEFERRED_MOVES],
+    hashes: [u64; MAX_DEFERRED_MOVES],
     len: u8,
 }
 
@@ -550,8 +587,8 @@ impl DeferredMoves {
     #[inline(always)]
     pub(super) fn new() -> Self {
         Self {
-            indices: [0; 64],
-            hashes: [0; 64],
+            indices: [0; MAX_DEFERRED_MOVES],
+            hashes: [0; MAX_DEFERRED_MOVES],
             len: 0,
         }
     }
@@ -564,19 +601,30 @@ impl DeferredMoves {
     #[inline(always)]
     pub(super) fn push(&mut self, move_idx: usize, hash: u64) {
         let len = usize::from(self.len);
-        debug_assert!(len < 64);
+        debug_assert!(len < MAX_DEFERRED_MOVES);
         self.indices[len] = move_idx as u8;
         self.hashes[len] = hash;
         self.len += 1;
     }
 
     /// 探索者数が最も少ない遅延手を選び `(slot, active_count)` を返します。
+    /// 同数タイ時はスレッド ID に応じて走査開始位置をずらし、複数スレッドの同一手集中を防ぎます。
     #[inline(always)]
-    pub(super) fn select_least_loaded(&self, table: &InFlightTable) -> (usize, u8) {
-        let mut best_slot = 0usize;
+    pub(super) fn select_least_loaded(&self, table: &InFlightTable, thread_id: u8) -> (usize, u8) {
+        let len = usize::from(self.len);
+        let start = if len <= 1 {
+            0
+        } else {
+            usize::from(thread_id) % len
+        };
+        let mut best_slot = start;
         let mut min_cnt = u8::MAX;
-        for (k, &hash) in self.hashes[..usize::from(self.len)].iter().enumerate() {
-            let cnt = table.active_count(hash);
+        for offset in 0..len {
+            let k = {
+                let idx = start + offset;
+                if idx < len { idx } else { idx - len }
+            };
+            let cnt = table.active_count(self.hashes[k]);
             if cnt < min_cnt {
                 min_cnt = cnt;
                 best_slot = k;
@@ -658,7 +706,6 @@ fn spin_or_yield(spins: &mut u32) {
 }
 
 /// 1 エポック分のルート窓探索仕様です。
-#[derive(Clone)]
 struct EpochSpec {
     position: Position,
     candidates: Vec<Candidate>,
@@ -676,60 +723,58 @@ enum EpochJob {
     Idle,
     Running {
         epoch: u64,
-        spec: EpochSpec,
+        spec: Arc<EpochSpec>,
     },
     HelperWon {
         epoch: u64,
-        line: Line,
+        line: Box<Line>,
     },
 }
 
-/// 1 回の終盤探索全体を通じてヘルパースレッド群を維持し、各 Aspiration 窓をエポックとして配布します。
+/// 1 回の終盤探索全体を通じてヘルパースレッド群を維持し、各 Aspiration 窓をバリアなしで配布します。
 pub(super) struct AbdadaSession {
     runtime: Arc<Runtime>,
-    epoch: Arc<AtomicU64>,
+    epoch: Arc<Padded<AtomicU64>>,
     job: Mutex<EpochJob>,
-    finished: AtomicBool,
-    active_helpers: AtomicUsize,
-    live_helpers: AtomicUsize,
+    finished: Padded<AtomicBool>,
+    live_helpers: Padded<AtomicUsize>,
 }
 
-struct ActiveHelperGuard<'a>(&'a AtomicUsize);
-impl Drop for ActiveHelperGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-struct LiveHelperGuard<'a>(&'a AtomicUsize);
+struct LiveHelperGuard<'a>(&'a Padded<AtomicUsize>);
 impl Drop for LiveHelperGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.0.0.fetch_sub(1, Ordering::Release);
     }
 }
 
 impl AbdadaSession {
-    /// `runtime.threads - 1` 本の常駐 ABDADA ヘルパーをプールへ投入してセッションを開始します。
+    /// `runtime.threads - 1` 本の常駐 ABDADA ヘルパーをプールへ一括投入してセッションを開始します。
     pub(super) fn start(runtime: Arc<Runtime>) -> Arc<Self> {
         let session = Arc::new(Self {
             runtime: runtime.clone(),
-            epoch: Arc::new(AtomicU64::new(0)),
+            epoch: Arc::new(Padded(AtomicU64::new(0))),
             job: Mutex::new(EpochJob::Idle),
-            finished: AtomicBool::new(false),
-            active_helpers: AtomicUsize::new(0),
-            live_helpers: AtomicUsize::new(0),
+            finished: Padded(AtomicBool::new(false)),
+            live_helpers: Padded(AtomicUsize::new(0)),
         });
         let helper_count = runtime.threads.saturating_sub(1);
-        for _ in 0..helper_count {
-            let s = session.clone();
-            s.live_helpers.fetch_add(1, Ordering::AcqRel);
-            let dispatched = runtime.pool.dispatch_direct(Box::new(move || {
-                s.run_helper();
-            }));
-            if dispatched.is_err() {
-                session.live_helpers.fetch_sub(1, Ordering::AcqRel);
+        if helper_count > 0 {
+            session.live_helpers.0.store(helper_count, Ordering::Release);
+            let mut jobs = Vec::with_capacity(helper_count);
+            for helper_idx in 0..helper_count {
+                let s = session.clone();
+                let tid = (helper_idx + 1).min(u8::MAX as usize) as u8;
+                jobs.push(Box::new(move || {
+                    s.run_helper(tid);
+                }) as parallel::Job);
+            }
+            let leftover = runtime.pool.dispatch_batch(jobs);
+            if !leftover.is_empty() {
+                session
+                    .live_helpers
+                    .0
+                    .fetch_sub(leftover.len(), Ordering::AcqRel);
             }
         }
         session
@@ -737,11 +782,11 @@ impl AbdadaSession {
 
     /// セッションを終了し、全ヘルパーが完全に抜けるまで待機します。
     pub(super) fn shutdown(&self) {
-        self.finished.store(true, Ordering::Release);
+        self.finished.0.store(true, Ordering::Release);
         {
             let mut job = parallel::lock(&self.job);
             if let EpochJob::Running { epoch, .. } = std::mem::take(&mut *job) {
-                let _ = self.epoch.compare_exchange(
+                let _ = self.epoch.0.compare_exchange(
                     epoch,
                     epoch + 1,
                     Ordering::Release,
@@ -750,7 +795,7 @@ impl AbdadaSession {
             }
         }
         let mut spins = 0u32;
-        while self.live_helpers.load(Ordering::Acquire) != 0 {
+        while self.live_helpers.0.load(Ordering::Acquire) != 0 {
             spin_or_yield(&mut spins);
         }
     }
@@ -758,12 +803,12 @@ impl AbdadaSession {
     fn wait_for_next_epoch(&self, last_epoch: u64) -> Option<u64> {
         let mut spins = 0u32;
         loop {
-            if self.finished.load(Ordering::Acquire)
+            if self.finished.0.load(Ordering::Acquire)
                 || self.runtime.control.reason.load(Ordering::Relaxed) != 0
             {
                 return None;
             }
-            let cur = self.epoch.load(Ordering::Acquire);
+            let cur = self.epoch.0.load(Ordering::Acquire);
             if (cur & 1) == 1 && cur != last_epoch {
                 return Some(cur);
             }
@@ -771,21 +816,18 @@ impl AbdadaSession {
         }
     }
 
-    fn try_join_epoch(&self, epoch: u64) -> Option<(EpochSpec, ActiveHelperGuard<'_>)> {
+    fn try_join_epoch(&self, epoch: u64) -> Option<Arc<EpochSpec>> {
         let job = parallel::lock(&self.job);
         match &*job {
             EpochJob::Running {
                 epoch: running,
                 spec,
-            } if *running == epoch => {
-                self.active_helpers.fetch_add(1, Ordering::AcqRel);
-                Some((spec.clone(), ActiveHelperGuard(&self.active_helpers)))
-            }
+            } if *running == epoch => Some(spec.clone()),
             _ => None,
         }
     }
 
-    fn run_helper(&self) {
+    fn run_helper(&self, thread_id: u8) {
         let _live = LiveHelperGuard(&self.live_helpers);
         let mut context = Context::new(self.runtime.clone(), Vec::new(), Vec::new());
         let cache_epoch = self.runtime.cache_epoch;
@@ -794,19 +836,25 @@ impl AbdadaSession {
             .end_cache
             .sync_history_epoch(self.runtime.history_epoch);
         context.end_cache.prepare_eval(self.runtime.threads);
+        let in_flight = self
+            .runtime
+            .in_flight
+            .as_deref()
+            .expect("ABDADA requires in_flight table");
 
         let mut last_epoch = 0u64;
         while let Some(epoch) = self.wait_for_next_epoch(last_epoch) {
             last_epoch = epoch;
-            let Some((spec, active)) = self.try_join_epoch(epoch) else {
+            let Some(spec) = self.try_join_epoch(epoch) else {
                 continue;
             };
             context.stats.helper_jobs += 1;
-            let prev_quality = self.runtime.quality.load(Ordering::Relaxed);
-            debug_assert_eq!(prev_quality, spec.quality);
             context.abdada.bind_epoch(
                 self.epoch.clone(),
+                in_flight,
+                thread_id,
                 epoch,
+                spec.quality,
                 spec.leaf_depth,
                 spec.defer_depth,
                 context.stats.nodes,
@@ -823,12 +871,17 @@ impl AbdadaSession {
             }));
             context.abdada.unbind();
             match outcome {
-                Ok(Ok(line)) if !context.aborted() && self.epoch.load(Ordering::Acquire) == epoch => {
+                Ok(Ok(line))
+                    if !context.aborted() && self.epoch.0.load(Ordering::Acquire) == epoch =>
+                {
                     let mut job = parallel::lock(&self.job);
                     if matches!(*job, EpochJob::Running { epoch: running, .. } if running == epoch)
                     {
-                        *job = EpochJob::HelperWon { epoch, line };
-                        let _ = self.epoch.compare_exchange(
+                        *job = EpochJob::HelperWon {
+                            epoch,
+                            line: Box::new(line),
+                        };
+                        let _ = self.epoch.0.compare_exchange(
                             epoch,
                             epoch + 1,
                             Ordering::Release,
@@ -841,7 +894,6 @@ impl AbdadaSession {
                     self.runtime.control.fail();
                 }
             }
-            drop(active);
         }
 
         std::mem::take(&mut context.end_cache).put_thread(cache_epoch);
@@ -862,45 +914,54 @@ impl AbdadaSession {
         let selective = quality != 0;
         let leaf_depth = leaf_depth_for(root_empties, self.runtime.threads, selective);
         let defer_depth = defer_depth_for(root_empties, leaf_depth);
+        let in_flight = self
+            .runtime
+            .in_flight
+            .as_deref()
+            .expect("ABDADA requires in_flight table");
 
-        // 前エポックのヘルパーが完全に抜けるのを待ってから次エポックを発行します。
-        let mut spins = 0u32;
-        while self.active_helpers.load(Ordering::Acquire) != 0 {
-            spin_or_yield(&mut spins);
-        }
+        let epoch_spec = Arc::new(EpochSpec {
+            position,
+            candidates: candidates.to_vec(),
+            alpha,
+            beta,
+            spec,
+            quality,
+            leaf_depth,
+            defer_depth,
+        });
 
         let epoch = {
             let mut job = parallel::lock(&self.job);
-            let cur = self.epoch.load(Ordering::Relaxed);
+            let cur = self.epoch.0.load(Ordering::Relaxed);
             // 実行中エポックは常に奇数、アイドル（終了済み）は偶数とします。
             let next = (cur + 1) | 1;
             *job = EpochJob::Running {
                 epoch: next,
-                spec: EpochSpec {
-                    position,
-                    candidates: candidates.to_vec(),
-                    alpha,
-                    beta,
-                    spec,
-                    quality,
-                    leaf_depth,
-                    defer_depth,
-                },
+                spec: epoch_spec.clone(),
             };
-            self.epoch.store(next, Ordering::Release);
+            self.epoch.0.store(next, Ordering::Release);
             next
         };
         context.stats.splits += 1;
 
         context.abdada.bind_epoch(
             self.epoch.clone(),
+            in_flight,
+            0,
             epoch,
+            quality,
             leaf_depth,
             defer_depth,
             context.stats.nodes,
         );
         let main_result = root::search_root_window_abdada(
-            context, position, candidates, spec, alpha, beta,
+            context,
+            position,
+            &epoch_spec.candidates,
+            spec,
+            alpha,
+            beta,
         );
         context.abdada.unbind();
 
@@ -909,7 +970,7 @@ impl AbdadaSession {
             match std::mem::take(&mut *job) {
                 EpochJob::Running { epoch: running, .. } => {
                     debug_assert_eq!(running, epoch);
-                    let _ = self.epoch.compare_exchange(
+                    let _ = self.epoch.0.compare_exchange(
                         running,
                         running + 1,
                         Ordering::Release,
@@ -920,15 +981,10 @@ impl AbdadaSession {
                 EpochJob::HelperWon {
                     epoch: won_epoch,
                     line,
-                } if won_epoch == epoch => Some(line),
+                } if won_epoch == epoch => Some(*line),
                 _ => None,
             }
         };
-
-        let mut spins = 0u32;
-        while self.active_helpers.load(Ordering::Acquire) != 0 {
-            spin_or_yield(&mut spins);
-        }
 
         if self.runtime.control.check() {
             return Err(Aborted);
@@ -1019,7 +1075,7 @@ impl Context {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn wait_busy_leaf_nws(
+    pub(super) fn wait_busy_leaf_nws(
         &mut self,
         in_flight: &InFlightTable,
         parent_idx: usize,
@@ -1093,10 +1149,12 @@ impl Context {
         child_spec: SearchSpec,
         cut_node: bool,
         empties: u8,
+        mid_slot: Option<usize>,
         tt_idx: usize,
         tt_sig: u64,
         tt_move: u8,
         second: u8,
+        tt_move_etc_failed_low: bool,
         skipped_upper: i32,
         known_lower: i32,
         store_quality: u8,
@@ -1115,12 +1173,9 @@ impl Context {
             }};
         }
 
-        let in_flight = self
-            .runtime
-            .in_flight
-            .as_ref()
-            .expect("ABDADA requires in_flight table")
-            .clone();
+        // SAFETY: `self.abdada.active` の間は `self.runtime.in_flight` が不変に生存し続けるため、
+        // `Arc::clone` による共有参照カウントのキャッシュライン競合を完全に回避して直接借用できる。
+        let in_flight: &InFlightTable = unsafe { &*self.abdada.in_flight_raw() };
         let all_node = !cut_node;
         let joined_contended = self.abdada.take_defer_first_once() && all_node;
         let defer_all_tt_move =
@@ -1147,9 +1202,9 @@ impl Context {
         let mut remaining_count = candidates.len();
         let mut best_score = -65;
         let mut best_sq = 64u8;
-        let mut tt_move_tried = false;
+        let mut tt_move_tried = tt_move_etc_failed_low;
+        let mut tt_move_deferred = false;
         let mut exact_cutoff = false;
-        let mut deferred = DeferredMoves::new();
 
         // 1. TT 手の先行探索（All-node では他スレッド探索中なら後回し）
         if tt_move < 64
@@ -1164,13 +1219,14 @@ impl Context {
             let mut claimed: Option<(Claim<'_>, bool)> = None;
 
             if remaining_count > 1 && defer_all_tt_move {
-                if let FreshClaim::Acquired(c) = in_flight.claim_fresh(child_hash) {
-                    claimed = Some((c, false));
+                match in_flight.claim_fresh(child_hash) {
+                    FreshClaim::Acquired(c) => claimed = Some((c, false)),
+                    FreshClaim::Busy => tt_move_deferred = true,
                 }
             } else if empties <= self.abdada.leaf_depth + 1 {
                 if in_flight.active_count(child_hash) != 0
                     && let Some(cut_score) = self.wait_busy_leaf_nws(
-                        &in_flight,
+                        in_flight,
                         tt_idx,
                         tt_sig,
                         alpha,
@@ -1230,10 +1286,12 @@ impl Context {
                         (score.max(known_lower), store_quality)
                     };
                     self.abdada.ancestors.pop(saved_anc);
-                    if !self.aborted() {
-                        self.store_nws_at(
+                    if !self.abdada_aborted() {
+                        self.store_nws_caches(
+                            mid_slot,
                             tt_idx,
                             tt_sig,
+                            board,
                             final_score,
                             alpha,
                             beta,
@@ -1250,6 +1308,7 @@ impl Context {
         }
 
         // 2. 残り候補手のオーダリング
+        let mut deferred = DeferredMoves::new();
         let rem = &mut candidates[..remaining_count];
         if remaining_count > 1 {
             let hist_side = usize::from(empties & 1);
@@ -1266,7 +1325,7 @@ impl Context {
             } else {
                 let skip_eval_ordering = !(selective && !self.runtime.exact_preparation)
                     && !cut_node
-                    && (tt_move_tried || {
+                    && (tt_move_tried || tt_move_deferred || {
                         let st: &EvalState = ensure_st!();
                         let use_pen =
                             selective || !self.runtime.model.has_ord16() || empties >= 17;
@@ -1274,18 +1333,11 @@ impl Context {
                             self.evaluate(board, st)
                         } else {
                             self.stats.evaluations += 1;
-                            let (slot, cached_eval) = self.end_cache.eval.probe(board, false);
-                            let raw = if let Some(raw) = cached_eval {
-                                raw
-                            } else {
-                                let (raw, _) = self.runtime.model.evaluate_raw_indices_and_moves(
-                                    &board,
-                                    st.current_indices(),
-                                    false,
-                                );
-                                self.end_cache.eval.store(slot, board, raw, false);
-                                raw
-                            };
+                            let (raw, _) = self.runtime.model.evaluate_raw_indices_and_moves(
+                                &board,
+                                st.current_indices(),
+                                false,
+                            );
                             ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
                         };
                         eval + 10 < alpha
@@ -1371,6 +1423,7 @@ impl Context {
             let child_hash = endgame::board_hash(child_board);
 
             let can_defer = tt_move_tried
+                || tt_move_deferred
                 || step > 0
                 || (all_node && empties <= SPECULATIVE_DEFER_MAX_DEPTH)
                 || cut_speculation;
@@ -1386,7 +1439,7 @@ impl Context {
             } else if empties <= self.abdada.leaf_depth + 1 {
                 if in_flight.active_count(child_hash) != 0
                     && let Some(cut_score) = self.wait_busy_leaf_nws(
-                        &in_flight,
+                        in_flight,
                         tt_idx,
                         tt_sig,
                         alpha,
@@ -1440,6 +1493,19 @@ impl Context {
                     self.stats.beta_cuts += 1;
                     best_sq = cand.square.index();
                     exact_cutoff = self.selective_events == child_events;
+                    if selective {
+                        let failed = if reverse_contended {
+                            &rem[idx + 1..remaining_count]
+                        } else {
+                            &rem[..step]
+                        };
+                        self.end_cache.record_cutoff(
+                            usize::from(empties & 1),
+                            best_sq,
+                            i32::from(spec.depth.min(20)) * 24,
+                            failed.iter().map(|c| c.square.index()),
+                        );
+                    }
                     cut_found = true;
                     break;
                 }
@@ -1464,7 +1530,8 @@ impl Context {
                 let (idx, child_hash) = {
                     let mut waiter = LeafWaiter::new();
                     loop {
-                        let (slot, active) = deferred.select_least_loaded(&in_flight);
+                        let (slot, active) =
+                            deferred.select_least_loaded(in_flight, self.abdada.thread_id);
                         if active == 0
                             || child_empties >= self.abdada.defer_depth
                             || (cut_node && child_empties > self.abdada.leaf_depth)
@@ -1472,7 +1539,7 @@ impl Context {
                             break deferred.take(slot);
                         }
                         if waiter.should_poll() {
-                            if self.aborted() {
+                            if self.abdada_aborted() {
                                 self.abdada.ancestors.pop(saved_anc);
                                 return Err(Aborted);
                             }
@@ -1554,6 +1621,14 @@ impl Context {
                         self.stats.beta_cuts += 1;
                         best_sq = cand.square.index();
                         exact_cutoff = self.selective_events == child_events;
+                        if selective {
+                            self.end_cache.record_cutoff(
+                                usize::from(empties & 1),
+                                best_sq,
+                                i32::from(spec.depth.min(20)) * 24,
+                                std::iter::empty(),
+                            );
+                        }
                         break;
                     }
                 }
@@ -1561,7 +1636,7 @@ impl Context {
         }
 
         self.abdada.ancestors.pop(saved_anc);
-        if self.aborted() {
+        if self.abdada_aborted() {
             return Err(Aborted);
         }
         let (final_score, q) = if best_score >= beta && exact_cutoff {
@@ -1573,9 +1648,11 @@ impl Context {
             (best_score.max(skipped_upper).max(known_lower), store_quality)
         };
         let store_sq = if final_score >= beta { best_sq } else { 64 };
-        self.store_nws_at(
+        self.store_nws_caches(
+            mid_slot,
             tt_idx,
             tt_sig,
+            board,
             final_score,
             alpha,
             beta,
@@ -1601,17 +1678,14 @@ impl Context {
         spec: SearchSpec,
         child_spec: SearchSpec,
         quality: u8,
+        events_before: u64,
         tt_move: u8,
         second: u8,
     ) -> Result<Line, Aborted> {
         let board = position.board;
         let empties = board.empty_count();
-        let in_flight = self
-            .runtime
-            .in_flight
-            .as_ref()
-            .expect("ABDADA requires in_flight table")
-            .clone();
+        // SAFETY: `self.abdada.active` の間は `self.runtime.in_flight` が不変に生存し続ける。
+        let in_flight: &InFlightTable = unsafe { &*self.abdada.in_flight_raw() };
 
         // TT 手があれば先頭へ移動し、残り候補をオーダリングして降順ソートします。
         let has_tt = if let Some(idx) = candidates.iter().position(|c| c.square.index() == tt_move)
@@ -1662,6 +1736,7 @@ impl Context {
             } else {
                 Claim::untracked()
             };
+            let child_events = self.selective_events;
             let child = self.node(
                 eldest_cand.child(position, self.child_needs_eval(board, true, false)),
                 -beta,
@@ -1669,15 +1744,25 @@ impl Context {
                 child_spec,
             )?;
             drop(_claim);
-            if self.aborted() {
+            if self.abdada_aborted() {
                 return Err(Aborted);
             }
             best = Line::prepend(eldest_cand.action(), &child);
             alpha = alpha.max(best.score);
             if alpha >= beta {
                 self.stats.beta_cuts += 1;
-                best.score = best.score.max(known_lower);
-                self.store_node_line(board, &best, window, search_alpha, spec, quality);
+                let store_q = if self.selective_events == child_events
+                    && (best.score >= window.1 || child_events == events_before)
+                {
+                    self.selective_events = events_before;
+                    0
+                } else {
+                    quality
+                };
+                if store_q != 0 || child_events == events_before {
+                    best.score = best.score.max(known_lower);
+                }
+                self.store_node_line(board, &best, window, search_alpha, spec, store_q);
                 return Ok(best);
             }
         }
@@ -1692,7 +1777,7 @@ impl Context {
         };
 
         for (idx, &cand) in candidates.iter().enumerate().skip(1) {
-            if self.aborted() {
+            if self.abdada_aborted() {
                 return Err(Aborted);
             }
             let child_board = board.after_known_move(cand.square.bit(), cand.flips);
@@ -1711,6 +1796,7 @@ impl Context {
                     } else {
                         None
                     };
+                    let child_events = self.selective_events;
                     let res = self.nws_node(
                         child_board,
                         child_state.as_ref(),
@@ -1718,11 +1804,35 @@ impl Context {
                         child_spec,
                         true,
                     );
+                    let unwound = self.abdada.ancestors.is_unwinding();
                     self.abdada.ancestors.clear_speculation_unwind();
                     self.abdada.speculation = saved;
-                    res?;
-                    if self.aborted() {
+                    let child_score = res?;
+                    if self.abdada_aborted() {
                         return Err(Aborted);
+                    }
+                    // `-guess - 1 == -beta` なので、巻き戻しなしで `-child_score >= beta` が成立したら
+                    // 長男の完了を待たずに PV ベータカットを即確定できる。
+                    if !unwound && -child_score >= beta {
+                        self.stats.beta_cuts += 1;
+                        let score = -child_score;
+                        let store_q = if self.selective_events == child_events
+                            && (score >= window.1 || child_events == events_before)
+                        {
+                            self.selective_events = events_before;
+                            0
+                        } else {
+                            quality
+                        };
+                        let mut l = Line::leaf(if store_q != 0 || child_events == events_before {
+                            score.max(known_lower)
+                        } else {
+                            score
+                        });
+                        l.actions[0] = Some(cand.action());
+                        l.len = 1;
+                        self.store_node_line(board, &l, window, search_alpha, spec, store_q);
+                        return Ok(l);
                     }
                 }
                 continue;
@@ -1733,10 +1843,11 @@ impl Context {
                     deferred.push(idx, child_hash);
                 }
                 FreshClaim::Acquired(mut claim) => {
+                    let child_events = self.selective_events;
                     let (line, _) =
                         self.sibling(position, cand, (alpha, beta), child_spec, true, None)?;
                     claim.release();
-                    if self.aborted() {
+                    if self.abdada_aborted() {
                         return Err(Aborted);
                     }
                     if line.score > best.score {
@@ -1745,8 +1856,18 @@ impl Context {
                     alpha = alpha.max(best.score);
                     if alpha >= beta {
                         self.stats.beta_cuts += 1;
-                        best.score = best.score.max(known_lower);
-                        self.store_node_line(board, &best, window, search_alpha, spec, quality);
+                        let store_q = if self.selective_events == child_events
+                            && (best.score >= window.1 || child_events == events_before)
+                        {
+                            self.selective_events = events_before;
+                            0
+                        } else {
+                            quality
+                        };
+                        if store_q != 0 || child_events == events_before {
+                            best.score = best.score.max(known_lower);
+                        }
+                        self.store_node_line(board, &best, window, search_alpha, spec, store_q);
                         return Ok(best);
                     }
                 }
@@ -1759,6 +1880,7 @@ impl Context {
                 .table
                 .get_slot(eldest_idx, eldest_sig)
                 .filter(|&e| tree::entry_fits(e, child_spec, quality));
+            let child_events = self.selective_events;
             let mut resolved = None;
             if let Some(e) = tt_hit {
                 let score_lo = -i32::from(e.upper);
@@ -1790,23 +1912,33 @@ impl Context {
                 )?;
                 Line::prepend(eldest_cand.action(), &child)
             };
-            if self.aborted() {
+            if self.abdada_aborted() {
                 return Err(Aborted);
             }
             alpha = alpha.max(best.score);
             if alpha >= beta {
                 self.stats.beta_cuts += 1;
-                best.score = best.score.max(known_lower);
-                self.store_node_line(board, &best, window, search_alpha, spec, quality);
+                let store_q = if self.selective_events == child_events
+                    && (best.score >= window.1 || child_events == events_before)
+                {
+                    self.selective_events = events_before;
+                    0
+                } else {
+                    quality
+                };
+                if store_q != 0 || child_events == events_before {
+                    best.score = best.score.max(known_lower);
+                }
+                self.store_node_line(board, &best, window, search_alpha, spec, store_q);
                 return Ok(best);
             }
         }
 
         while !deferred.is_empty() {
-            if self.aborted() {
+            if self.abdada_aborted() {
                 return Err(Aborted);
             }
-            let (slot, _) = deferred.select_least_loaded(&in_flight);
+            let (slot, _) = deferred.select_least_loaded(in_flight, self.abdada.thread_id);
             let (idx, child_hash) = deferred.take(slot);
             let cand = candidates[idx];
             let child_board = board.after_known_move(cand.square.bit(), cand.flips);
@@ -1820,10 +1952,22 @@ impl Context {
                     if entry.quality != 0 {
                         self.selective_events += 1;
                     }
-                    let mut l = Line::leaf(score_lo.max(known_lower));
+                    let store_q = if entry.quality == 0
+                        && (score_lo >= window.1 || self.selective_events == events_before)
+                    {
+                        self.selective_events = events_before;
+                        0
+                    } else {
+                        quality
+                    };
+                    let mut l = Line::leaf(if store_q != 0 || self.selective_events == events_before {
+                        score_lo.max(known_lower)
+                    } else {
+                        score_lo
+                    });
                     l.actions[0] = Some(cand.action());
                     l.len = 1;
-                    self.store_node_line(board, &l, window, search_alpha, spec, quality);
+                    self.store_node_line(board, &l, window, search_alpha, spec, store_q);
                     return Ok(l);
                 }
                 if score_hi <= alpha {
@@ -1851,19 +1995,30 @@ impl Context {
                     alpha = alpha.max(best.score);
                     if alpha >= beta {
                         self.stats.beta_cuts += 1;
-                        best.score = best.score.max(known_lower);
-                        self.store_node_line(board, &best, window, search_alpha, spec, quality);
+                        let store_q = if entry.quality == 0
+                            && (best.score >= window.1 || self.selective_events == events_before)
+                        {
+                            self.selective_events = events_before;
+                            0
+                        } else {
+                            quality
+                        };
+                        if store_q != 0 || self.selective_events == events_before {
+                            best.score = best.score.max(known_lower);
+                        }
+                        self.store_node_line(board, &best, window, search_alpha, spec, store_q);
                         return Ok(best);
                     }
                     continue;
                 }
             }
 
+            let child_events = self.selective_events;
             let mut claim = in_flight.enter(child_hash);
             let (line, _) =
                 self.sibling(position, cand, (alpha, beta), child_spec, true, None)?;
             claim.release();
-            if self.aborted() {
+            if self.abdada_aborted() {
                 return Err(Aborted);
             }
             if line.score > best.score {
@@ -1872,18 +2027,35 @@ impl Context {
             alpha = alpha.max(best.score);
             if alpha >= beta {
                 self.stats.beta_cuts += 1;
-                break;
+                let store_q = if self.selective_events == child_events
+                    && (best.score >= window.1 || child_events == events_before)
+                {
+                    self.selective_events = events_before;
+                    0
+                } else {
+                    quality
+                };
+                if store_q != 0 || child_events == events_before {
+                    best.score = best.score.max(known_lower);
+                }
+                self.store_node_line(board, &best, window, search_alpha, spec, store_q);
+                return Ok(best);
             }
         }
 
-        if self.aborted() {
+        if self.abdada_aborted() {
             return Err(Aborted);
         }
         if skipped_upper > best.score {
             best = Line::leaf(skipped_upper);
         }
         best.score = best.score.max(known_lower);
-        self.store_node_line(board, &best, window, search_alpha, spec, quality);
+        let store_q = if self.selective_events == events_before {
+            0
+        } else {
+            quality
+        };
+        self.store_node_line(board, &best, window, search_alpha, spec, store_q);
         Ok(best)
     }
 }

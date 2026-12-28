@@ -43,7 +43,7 @@ impl Context {
         if (28..=31).contains(&empties) {
             return self.pv_endgame_ordering_unified(&parent.state, child, bit, flips, empties);
         }
-        let selective = self.runtime.selective();
+        let selective = self.is_selective();
         let has_cal = !self.runtime.rules.is_empty();
         let depth = if empties >= 25 && selective && has_cal {
             (((empties / 3) & !1) | (empties & 1)).clamp(4, 12)
@@ -96,7 +96,7 @@ impl Context {
         const MOBILITY_EXACT_STATIC: i32 = 400;
         const POTENTIAL: i32 = 128;
         const CORNER: i32 = 128;
-        let selective = self.runtime.selective();
+        let selective = self.is_selective();
         let d1_min = 20u8;
         let (value, moves) = if empties < d1_min {
             let ord_thr: u8 = if self.runtime.model.has_ord16() { 17 } else { 15 };
@@ -164,7 +164,7 @@ impl Context {
         const MOBILITY_EXACT_STATIC: i32 = 400;
         const POTENTIAL: i32 = 128;
         const CORNER: i32 = 128;
-        let selective = self.runtime.selective();
+        let selective = self.is_selective();
         let standalone_selective = selective && !self.runtime.exact_preparation;
         // 単独選択終盤（MPC）では Cut/All を問わず先頭手カットを引く価値が極めて高いため
         // 15 空きから段階的に深いオーダリングを前倒しします。完全読みは 20 空きから 1 手先を用います。

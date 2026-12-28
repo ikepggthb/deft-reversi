@@ -149,17 +149,49 @@ impl Context {
                 self.end_cache.prepare(self.runtime.threads);
                 let empties = Empties::from_mask(empty);
                 let mut nodes = 0u64;
-                let score = ordered::ordered_fast(
-                    board,
-                    alpha,
-                    moves,
-                    empties,
-                    &mut self.end_cache,
-                    &mut nodes,
-                );
+                let score = if self.abdada.active && count >= LOCAL_END_MAX {
+                    struct AbdadaTailStop<'a> {
+                        reason: &'a std::sync::atomic::AtomicU8,
+                        epoch: &'a std::sync::atomic::AtomicU64,
+                        bound: u64,
+                    }
+                    impl ordered::FastStop for AbdadaTailStop<'_> {
+                        #[inline(always)]
+                        fn stopped(&self) -> bool {
+                            self.reason.load(std::sync::atomic::Ordering::Relaxed) != 0
+                                || self.epoch.load(std::sync::atomic::Ordering::Relaxed)
+                                    != self.bound
+                        }
+                    }
+                    let stop = AbdadaTailStop {
+                        reason: &self.runtime.control.reason,
+                        epoch: self.abdada.epoch_ref(),
+                        bound: self.abdada.bound_epoch,
+                    };
+                    ordered::ordered_fast_stop(
+                        board,
+                        alpha,
+                        moves,
+                        empties,
+                        &mut self.end_cache,
+                        &mut nodes,
+                        &stop,
+                    )
+                } else {
+                    ordered::ordered_fast(
+                        board,
+                        alpha,
+                        moves,
+                        empties,
+                        &mut self.end_cache,
+                        &mut nodes,
+                    )
+                };
                 let prev_bucket = self.stats.nodes >> 8;
                 self.stats.nodes += nodes;
-                if (self.stats.nodes >> 8) != prev_bucket && self.aborted() {
+                if self.abdada.epoch_ended()
+                    || ((self.stats.nodes >> 8) != prev_bucket && self.aborted())
+                {
                     return Err(Aborted);
                 }
                 return Ok((score, nodes));

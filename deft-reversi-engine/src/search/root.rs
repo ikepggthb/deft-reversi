@@ -444,12 +444,8 @@ pub(super) fn search_root_window_abdada(
         ..spec
     };
     let empties = position.board.empty_count();
-    let in_flight = context
-        .runtime
-        .in_flight
-        .as_ref()
-        .expect("ABDADA requires in_flight table")
-        .clone();
+    // SAFETY: `context.abdada.active` の間は `context.runtime.in_flight` が不変に生存し続ける。
+    let in_flight: &abdada::InFlightTable = unsafe { &*context.abdada.in_flight_raw() };
     let quality = if spec.probcut {
         context.active_quality(spec.strict_probcut)
     } else {
@@ -496,7 +492,7 @@ pub(super) fn search_root_window_abdada(
             )?;
             Line::prepend(eldest_cand.action(), &child)
         };
-        if context.aborted() {
+        if context.abdada_aborted() {
             return Err(Aborted);
         }
         best = child;
@@ -516,7 +512,7 @@ pub(super) fn search_root_window_abdada(
     };
 
     for (idx, &cand) in candidates.iter().enumerate().skip(1) {
-        if context.aborted() {
+        if context.abdada_aborted() {
             return Err(Aborted);
         }
         let child_board = position
@@ -540,11 +536,15 @@ pub(super) fn search_root_window_abdada(
                     child_spec,
                     true,
                 );
+                let unwound = context.abdada.ancestors.is_unwinding();
                 context.abdada.ancestors.clear_speculation_unwind();
                 context.abdada.speculation = saved;
-                res?;
-                if context.aborted() {
+                let child_score = res?;
+                if context.abdada_aborted() {
                     return Err(Aborted);
+                }
+                if !unwound && -child_score >= beta {
+                    return Ok(root_line(cand.action(), -child_score));
                 }
             }
             continue;
@@ -599,7 +599,7 @@ pub(super) fn search_root_window_abdada(
             )?;
             Line::prepend(eldest_cand.action(), &child)
         };
-        if context.aborted() {
+        if context.abdada_aborted() {
             return Err(Aborted);
         }
         best = line;
@@ -610,10 +610,10 @@ pub(super) fn search_root_window_abdada(
     }
 
     while !deferred.is_empty() {
-        if context.aborted() {
+        if context.abdada_aborted() {
             return Err(Aborted);
         }
-        let (slot, _) = deferred.select_least_loaded(&in_flight);
+        let (slot, _) = deferred.select_least_loaded(in_flight, context.abdada.thread_id);
         let (idx, child_hash) = deferred.take(slot);
         let cand = candidates[idx];
         let child_board = position

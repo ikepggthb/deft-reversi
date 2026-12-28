@@ -477,6 +477,10 @@ impl Table {
                 value.lower = lower;
                 value.upper = upper;
             }
+            // 内容が全く同一なら書き込みを省き、多スレッド並列時のキャッシュライン無効化（S→M）を防ぐ。
+            if value.pack() == old.pack() {
+                return;
+            }
             i
         } else if let Some(empty) = snapshots.iter().position(Option::is_none) {
             empty

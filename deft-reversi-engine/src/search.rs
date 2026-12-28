@@ -742,7 +742,21 @@ impl Engine {
             // TT 最善手と予測値をウォームスタートしてから終盤選択ステージへ入ります（浅い終盤は深さ 2 のみ）。
             // `Goal::Plan` の未使用な中盤深さ（例: CLI `--endgame` の既定値 10）で準備探索が切られないよう、
             // 較正済み終盤ステージでは目標空きマス数から直接ウォームアップ深さを決定します。
-            if target >= 28 {
+            // 多スレッド ABDADA 終盤（`e <= 34`）では、並列効率の低い YBWC 中盤深読み（d16..18）を省き、
+            // `e <= 28` は深さ 2 のみ、`e = 29..34` は軽量な最大深さ 12 で初期予測を整えて即 ABDADA 終盤へ移行する。
+            let use_abdada_fast_warmup =
+                self.options.threads > 1 && job.node_limit.is_none() && target <= 34;
+            if use_abdada_fast_warmup {
+                if target >= 29 {
+                    let mut warmup = target.saturating_sub(12).clamp(5, 12);
+                    if (warmup & 1) != (target & 1) {
+                        warmup -= 1;
+                    }
+                    iterative_depths(warmup)
+                } else {
+                    vec![2u8.min(target)]
+                }
+            } else if target >= 28 {
                 let mut warmup = target.saturating_sub(12).clamp(5, 30);
                 if (warmup & 1) != (target & 1) {
                     warmup -= 1;

@@ -88,7 +88,7 @@ impl Context {
     /// 現在のステージにおいて中盤の内部ノード（`nws_node` / `search_siblings`）が並列分割を行う最小残り深さを返します。
     /// ルートノード（`RootSearch::window`）は浅い深さ指定でもルート並列化を維持するため `SPLIT_DEPTH` を使います。
     pub(super) fn midgame_split_depth(&self) -> u8 {
-        if self.runtime.selective() && !self.runtime.exact_preparation {
+        if self.is_selective() && !self.runtime.exact_preparation {
             if self.runtime.threads >= 8 {
                 8
             } else if self.runtime.threads >= 4 {
@@ -103,7 +103,7 @@ impl Context {
     /// 現在のステージにおいて空きワーカー不在時でも事前分割（proactive split）を許可する最小空きマス数を返します。
     pub(super) fn proactive_split_empties(&self) -> u8 {
         if self.runtime.threads >= 8 {
-            if self.runtime.selective() && !self.runtime.exact_preparation {
+            if self.is_selective() && !self.runtime.exact_preparation {
                 19
             } else {
                 18
@@ -117,7 +117,7 @@ impl Context {
     pub(super) fn exact_leaf_max(&self) -> u8 {
         if self.abdada.active {
             self.abdada.leaf_depth
-        } else if self.runtime.selective() {
+        } else if self.is_selective() {
             super::endgame::LOCAL_END_MAX
         } else {
             self.runtime.exact_leaf_max
@@ -125,7 +125,7 @@ impl Context {
     }
     /// 現在のステージにおいて完全読みノードが並列分割を行う最小空きマス数を返します。
     pub(super) fn exact_split_empties(&self) -> u8 {
-        if self.runtime.selective() {
+        if self.is_selective() {
             if !self.runtime.exact_preparation && self.runtime.threads >= 8 {
                 16
             } else {
@@ -137,6 +137,21 @@ impl Context {
                 .max(self.runtime.exact_leaf_max + 1)
         }
     }
+    /// 現在の探索が選択的（ProbCut 有効）かどうかを返します。
+    /// ABDADA 実行中はエポック固有の `epoch_quality` を参照し、次ステージへの切替と競合しないようにします。
+    #[inline(always)]
+    pub(super) fn is_selective(&self) -> bool {
+        if self.abdada.active {
+            self.abdada.epoch_quality != 0
+        } else {
+            self.runtime.selective()
+        }
+    }
+    /// ABDADA ホットパス向けの軽量中断チェックです（時刻確認や YBWC カット配列を省きます）。
+    #[inline(always)]
+    pub(super) fn abdada_aborted(&self) -> bool {
+        self.runtime.control.reason.load(Ordering::Relaxed) != 0 || self.abdada.epoch_ended()
+    }
     /// 現在のノードで適用する ProbCut 選択率品質を返します（`quality_override` はスレッド専有）。
     #[inline(always)]
     pub(super) fn active_quality(&self, strict_probcut: bool) -> u8 {
@@ -144,6 +159,8 @@ impl Context {
             Selectivity::Percent99.quality()
         } else if self.quality_override != 0 {
             self.quality_override
+        } else if self.abdada.active {
+            self.abdada.epoch_quality
         } else {
             self.runtime.quality.load(Ordering::Relaxed)
         }
@@ -287,7 +304,7 @@ impl Context {
         if empties == super::endgame::LOCAL_END_MAX + 2
             && leaf_max == super::endgame::LOCAL_END_MAX
         {
-            let selective = self.runtime.selective();
+            let selective = self.is_selective();
             let direct_pre = !selective || leaf_max + 1 < self.runtime.endgame_probcut_min;
             return !narrow || !direct_pre || cfg!(feature = "endgame-pattern-ordering");
         }
@@ -329,11 +346,11 @@ impl Context {
         let leaf_max = self.exact_leaf_max();
         if exact
             && empties <= leaf_max
-            && (!self.runtime.selective() || empties < self.runtime.endgame_probcut_min)
+            && (!self.is_selective() || empties < self.runtime.endgame_probcut_min)
         {
             #[cfg(not(feature = "endgame-pattern-ordering"))]
             if empties == leaf_max
-                && leaf_max > super::endgame::LOCAL_END_MAX
+                && (leaf_max > super::endgame::LOCAL_END_MAX || self.abdada.active)
                 && !self.node_limited
             {
                 return self.nws_leaf_boundary_exact(board, alpha, spec, empties, None, None);
@@ -366,7 +383,7 @@ impl Context {
             }
         }
 
-        if exact && empties == super::endgame::LOCAL_END_MAX && self.runtime.selective() {
+        if exact && empties == super::endgame::LOCAL_END_MAX && self.is_selective() {
             return self.nws_12_selective(board, state, alpha, spec, cut_node);
         }
 
@@ -374,7 +391,7 @@ impl Context {
         if exact
             && leaf_max == super::endgame::LOCAL_END_MAX
             && empties == super::endgame::LOCAL_END_MAX + 1
-            && (!self.runtime.selective() || empties < self.runtime.endgame_probcut_min)
+            && (!self.is_selective() || empties < self.runtime.endgame_probcut_min)
             && !self.node_limited
             && (!self.abdada.active || empties < self.abdada.defer_depth)
             && (!self.runtime.parallel || self.abdada.active || self.exact_split_empties() > leaf_max + 1)
@@ -419,7 +436,7 @@ impl Context {
 
         let player = board.player_bits();
         let opponent = board.opponent_bits();
-        let selective = self.runtime.selective();
+        let selective = self.is_selective();
         let use_main_etc = if exact {
             empties >= super::endgame::LOCAL_END_MAX + 2
                 || (empties == leaf_max + 1
@@ -802,6 +819,19 @@ impl Context {
                 skip_fh_by_tt,
             )? {
                 self.selective_events += 1;
+                if self.abdada.active && store_quality != 0 && !self.abdada_aborted() {
+                    let keep_best = cached.map_or(64, |e| e.best);
+                    self.store_nws_at(
+                        tt_idx,
+                        tt_sig,
+                        score,
+                        alpha,
+                        beta,
+                        keep_best,
+                        spec,
+                        store_quality,
+                    );
+                }
                 return Ok(score);
             }
         }
@@ -813,10 +843,43 @@ impl Context {
         };
         let update_child_eval = self.child_needs_eval(board, exact, true);
 
-        // 1 手確定時の即座探索（オーダリング不要）
+        // 1 手確定時の即座探索（オーダリング不要；ABDADA 実行中は葉待機・探索中通知に参加）
         if count == 1 {
             let cand = candidates[0];
             let child_board = board.after_known_move(cand.square.bit(), cand.flips);
+            let _claim = if exact && self.abdada.active && empties >= self.abdada.defer_depth {
+                // SAFETY: `self.abdada.active` の間は `self.runtime.in_flight` が不変に生存する。
+                let in_flight: &abdada::InFlightTable = unsafe { &*self.abdada.in_flight_raw() };
+                let child_hash = endgame::board_hash(child_board);
+                if empties <= self.abdada.leaf_depth + 1 {
+                    if in_flight.active_count(child_hash) != 0
+                        && let Some(cut_score) = self.wait_busy_leaf_nws(
+                            in_flight,
+                            tt_idx,
+                            tt_sig,
+                            alpha,
+                            beta,
+                            spec,
+                            child_board,
+                            child_hash,
+                            child_spec,
+                            store_quality,
+                        )?
+                    {
+                        return Ok(cut_score);
+                    }
+                    match in_flight.claim_fresh(child_hash) {
+                        abdada::FreshClaim::Acquired(c) => c,
+                        abdada::FreshClaim::Busy => in_flight.enter(child_hash),
+                    }
+                } else if empties >= abdada::DEEP_ELDEST_CLAIM_DEPTH {
+                    in_flight.enter(child_hash)
+                } else {
+                    abdada::Claim::untracked()
+                }
+            } else {
+                abdada::Claim::untracked()
+            };
             let child_state = if update_child_eval {
                 Some(ensure_state!().played(cand.square.bit(), cand.flips))
             } else {
@@ -830,6 +893,7 @@ impl Context {
                 child_spec,
                 !cut_node,
             )?;
+            drop(_claim);
             if self.abdada.active && self.abdada.ancestors.is_unwinding() {
                 return Ok(0);
             }
@@ -903,10 +967,12 @@ impl Context {
                 child_spec,
                 cut_node,
                 empties,
+                mid_slot,
                 tt_idx,
                 tt_sig,
                 tt_move,
                 second,
+                tt_move_etc_failed_low,
                 skipped_upper,
                 known_lower,
                 store_quality,
@@ -1313,7 +1379,8 @@ impl Context {
             self.tail_score_entered_with_moves_and_hints(board, alpha, beta, moves, &hints)?;
         let final_score = score.max(known_lower);
         // 小規模サブツリーはローカル Deep キャッシュに任せて共有 TT のキャッシュライン競合・追い出しを防ぎます。
-        if subtree_nodes >= 256 {
+        let min_tt_nodes = if self.abdada.active { 64 } else { 256 };
+        if subtree_nodes >= min_tt_nodes {
             self.store_nws_at(tt_idx, tt_sig, final_score, alpha, beta, 64, spec, 0);
         }
         Ok(final_score)
@@ -1321,7 +1388,7 @@ impl Context {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn store_nws_caches(
+    pub(super) fn store_nws_caches(
         &mut self,
         mid_slot: Option<usize>,
         tt_idx: usize,
@@ -1406,21 +1473,19 @@ impl Context {
         } else if self.abdada.active {
             struct AbdadaStop<'a> {
                 reason: &'a AtomicU8,
-                epoch: Option<&'a AtomicU64>,
+                epoch: &'a AtomicU64,
                 bound: u64,
             }
             impl super::endgame::FastStop for AbdadaStop<'_> {
                 #[inline(always)]
                 fn stopped(&self) -> bool {
                     self.reason.load(Ordering::Relaxed) != 0
-                        || self
-                            .epoch
-                            .is_some_and(|e| e.load(Ordering::Relaxed) != self.bound)
+                        || self.epoch.load(Ordering::Relaxed) != self.bound
                 }
             }
             let stop = AbdadaStop {
                 reason: &self.runtime.control.reason,
-                epoch: self.abdada.epoch_atomic.as_deref(),
+                epoch: self.abdada.epoch_ref(),
                 bound: self.abdada.bound_epoch,
             };
             ordered_fast_boundary(
@@ -2109,6 +2174,7 @@ impl Context {
                 spec,
                 child_spec,
                 quality,
+                events_before,
                 tt_move,
                 second,
             );
@@ -2524,7 +2590,7 @@ impl Context {
                 }
             }
             if spec.exact
-                && self.runtime.selective()
+                && self.is_selective()
                 && beta - alpha == 2
                 && (alpha & 1) != 0
             {
@@ -2971,7 +3037,7 @@ impl Context {
             )?);
         }
         let can_probcut = allow_probcut
-            && (self.quality_override != 0 || self.runtime.selective())
+            && (self.quality_override != 0 || self.is_selective())
             && depth >= self.runtime.midgame_probcut_min;
         if can_probcut
             && let Some(score) = self.probcut(
