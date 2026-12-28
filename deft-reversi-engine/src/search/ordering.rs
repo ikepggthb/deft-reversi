@@ -395,7 +395,6 @@ impl Context {
             return self.ordering_search(board, &state, alpha, beta, depth);
         }
         let prev = self.quality_override;
-        let prev_events = self.selective_events;
         self.quality_override = Selectivity::Percent83.quality();
         let res = self.node(
             Position { board, state },
@@ -409,7 +408,6 @@ impl Context {
             },
         );
         self.quality_override = prev;
-        self.selective_events = prev_events;
         res.map(|line| line.score)
     }
 

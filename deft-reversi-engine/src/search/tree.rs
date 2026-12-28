@@ -74,7 +74,6 @@ impl Context {
         Self {
             node_limited: runtime.control.node_limit.is_some(),
             quality_override: 0,
-            selective_events: 0,
             runtime,
             stats: SearchStats::default(),
             ancestors,
@@ -175,12 +174,11 @@ impl Context {
     #[cold]
     #[inline(never)]
     fn check_abdada_unwind(&mut self, quality: u8) -> bool {
-        if self.abdada.ancestors.check_tt_due(
-            self.stats.nodes,
-            &self.runtime.table,
-            quality,
-            &mut self.selective_events,
-        ) {
+        if self
+            .abdada
+            .ancestors
+            .check_tt_due(self.stats.nodes, &self.runtime.table, quality)
+        {
             return true;
         }
         if let Some(target) = self.abdada.speculation
@@ -309,9 +307,11 @@ impl Context {
         };
         (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
     }
-    /// 子ノードで `EvalState` の差分更新が必要かを判定します（完全読みローカル領域・pre-leaf 狭域では不要です）。
+    /// Null-Window 子ノードで `EvalState` の差分更新が必要かを判定します。
+    /// 広域窓の `node()` へ渡す `Position` には常に最新の `EvalState` が必要なため、この判定は
+    /// `Option<&EvalState>` を受け取る Null-Window 経路専用です。
     #[inline(always)]
-    pub(super) fn child_needs_eval(&self, board: Board, exact: bool, narrow: bool) -> bool {
+    pub(super) fn child_needs_eval_nws(&self, board: Board, exact: bool) -> bool {
         if !exact {
             return true;
         }
@@ -327,7 +327,7 @@ impl Context {
         {
             let selective = self.is_selective();
             let direct_pre = !selective || leaf_max + 1 < self.runtime.endgame_probcut_min;
-            return !narrow || !direct_pre || cfg!(feature = "endgame-pattern-ordering");
+            return !direct_pre || cfg!(feature = "endgame-pattern-ordering");
         }
         true
     }
@@ -476,13 +476,15 @@ impl Context {
         } else {
             0
         };
+        // ProbCut が構造上発生し得ない浅い帯（`empties <= endgame_probcut_min`）のみ静的に
+        // `quality = 0`（完全読み）として TT へ保存する。それより深い帯での動的昇格は
+        // 速度寄与がなく、1 箇所の追跡漏れで完全読み誤答を招くため行わない。
         let exact_children = exact && empties <= self.runtime.endgame_probcut_min;
         let store_quality = if exact_children { 0 } else { quality };
         let use_mid_cache = !exact && !allow_probcut;
         let mut mid_slot: Option<usize> = None;
         let mut mid_best = 64u8;
         let mut known_lower = -64;
-        let events_before = self.selective_events;
 
         let flip_ctx = BoardFlipCtx::new(player, opponent);
         let mut raw_candidates = [const { MaybeUninit::<Candidate>::uninit() }; 64];
@@ -543,16 +545,10 @@ impl Context {
                 let lower = i32::from(entry.lower);
                 let upper = i32::from(entry.upper);
                 if upper <= alpha {
-                    if entry.quality != 0 {
-                        self.selective_events += 1;
-                    }
                     self.stats.tt_cuts += 1;
                     return Ok(upper);
                 }
                 if lower >= beta || lower == upper {
-                    if entry.quality != 0 {
-                        self.selective_events += 1;
-                    }
                     self.stats.tt_cuts += 1;
                     return Ok(lower);
                 }
@@ -596,15 +592,7 @@ impl Context {
                     if usable {
                         if lower >= beta {
                             self.stats.tt_cuts += 1;
-                            let (final_score, cut_q) = if exact && entry.quality == 0 {
-                                self.selective_events = events_before;
-                                (lower, 0)
-                            } else {
-                                if entry.quality != 0 {
-                                    self.selective_events += 1;
-                                }
-                                (lower.max(known_lower), store_quality)
-                            };
+                            let final_score = lower.max(known_lower);
                             self.store_nws_caches(
                                 mid_slot,
                                 tt_idx,
@@ -615,14 +603,11 @@ impl Context {
                                 beta,
                                 cand.square.index(),
                                 spec,
-                                cut_q,
+                                store_quality,
                             );
                             return Ok(lower);
                         }
                         if upper <= alpha {
-                            if entry.quality != 0 {
-                                self.selective_events += 1;
-                            }
                             if cand.square.index() == cached_best_for_etc {
                                 tt_move_etc_failed_low = true;
                             }
@@ -655,7 +640,6 @@ impl Context {
                     let score = -child_score;
                     self.stats.tt_cuts += 1;
                     if score >= beta {
-                        self.selective_events = events_before;
                         self.store_nws_at(
                             tt_idx,
                             tt_sig,
@@ -709,11 +693,6 @@ impl Context {
             count = write;
             if count == 0 {
                 let score = skipped_upper.max(known_lower);
-                let q = if exact && self.selective_events == events_before {
-                    0
-                } else {
-                    store_quality
-                };
                 self.store_nws_caches(
                     mid_slot,
                     tt_idx,
@@ -724,7 +703,7 @@ impl Context {
                     beta,
                     64,
                     spec,
-                    q,
+                    store_quality,
                 );
                 return Ok(score);
             }
@@ -788,7 +767,6 @@ impl Context {
                 if let Some(child_score) = self.end_cache.deep_fail_low(child, -beta) {
                     let score = -child_score;
                     self.stats.tt_cuts += 1;
-                    self.selective_events = events_before;
                     self.store_nws_at(
                         tt_idx,
                         tt_sig,
@@ -840,7 +818,6 @@ impl Context {
                 cut_node,
                 skip_fh_by_tt,
             )? {
-                self.selective_events += 1;
                 if self.abdada.active && store_quality != 0 && !self.abdada_aborted() {
                     let keep_best = cached.map_or(64, |e| e.best);
                     self.store_nws_at(
@@ -863,7 +840,7 @@ impl Context {
             depth: depth - 1,
             ..spec
         };
-        let update_child_eval = self.child_needs_eval(board, exact, true);
+        let update_child_eval = self.child_needs_eval_nws(board, exact);
 
         // 1 手確定時の即座探索（オーダリング不要；ABDADA 実行中は葉待機・探索中通知に参加）
         if count == 1 {
@@ -907,7 +884,6 @@ impl Context {
             } else {
                 None
             };
-            let child_events = self.selective_events;
             let score = -self.nws_node(
                 child_board,
                 child_state.as_ref(),
@@ -925,15 +901,7 @@ impl Context {
             } else {
                 64
             };
-            let (final_score, q) = if exact && score >= beta && self.selective_events == child_events
-            {
-                self.selective_events = events_before;
-                (score, 0)
-            } else if exact && self.selective_events == events_before {
-                (score.max(skipped_upper).max(known_lower), 0)
-            } else {
-                (score.max(skipped_upper).max(known_lower), store_quality)
-            };
+            let final_score = score.max(skipped_upper).max(known_lower);
             self.store_nws_caches(
                 mid_slot,
                 tt_idx,
@@ -944,7 +912,7 @@ impl Context {
                 beta,
                 best_sq,
                 spec,
-                q,
+                store_quality,
             );
             return Ok(final_score);
         }
@@ -998,7 +966,6 @@ impl Context {
                 skipped_upper,
                 known_lower,
                 store_quality,
-                events_before,
                 update_child_eval,
                 selective,
             );
@@ -1033,7 +1000,6 @@ impl Context {
                     } else {
                         None
                     };
-                    let child_events = self.selective_events;
                     let score = -self.nws_node(
                         child_board,
                         child_state.as_ref(),
@@ -1046,13 +1012,7 @@ impl Context {
                     }
                     if score >= beta {
                         self.stats.beta_cuts += 1;
-                        let (final_score, q) =
-                            if exact && self.selective_events == child_events {
-                                self.selective_events = events_before;
-                                (score, 0)
-                            } else {
-                                (score.max(known_lower), store_quality)
-                            };
+                        let final_score = score.max(known_lower);
                         self.store_nws_caches(
                             mid_slot,
                             tt_idx,
@@ -1063,7 +1023,7 @@ impl Context {
                             beta,
                             cand.square.index(),
                             spec,
-                            q,
+                            store_quality,
                         );
                         return Ok(final_score);
                     }
@@ -1172,7 +1132,6 @@ impl Context {
 
         let proactive_min_empties = self.proactive_split_empties();
         let mut index = 0usize;
-        let mut exact_cutoff = false;
         while index < remaining_count {
             let searched_eldest = tt_move_tried || index > 0;
             if can_split
@@ -1194,9 +1153,6 @@ impl Context {
                     None,
                     cut_node,
                 )?;
-                if store_quality != 0 {
-                    self.selective_events += 1;
-                }
                 let final_score = split_line.score.max(skipped_upper).max(known_lower);
                 let sq = match split_line.actions[0] {
                     Some(Action::Place(s)) if final_score >= beta => s.index(),
@@ -1227,7 +1183,6 @@ impl Context {
             } else {
                 None
             };
-            let child_events = self.selective_events;
             let score = -self.nws_node(
                 child_board,
                 child_state.as_ref(),
@@ -1243,7 +1198,6 @@ impl Context {
                 if score >= beta {
                     self.stats.beta_cuts += 1;
                     best_sq = cand.square.index();
-                    exact_cutoff = exact && self.selective_events == child_events;
                     if !exact || selective {
                         self.end_cache.record_cutoff(
                             usize::from(empties & 1),
@@ -1262,14 +1216,7 @@ impl Context {
         {
             return Err(Aborted);
         }
-        let (final_score, q) = if exact && best_score >= beta && exact_cutoff {
-            self.selective_events = events_before;
-            (best_score, 0)
-        } else if exact && self.selective_events == events_before {
-            (best_score.max(skipped_upper).max(known_lower), 0)
-        } else {
-            (best_score.max(skipped_upper).max(known_lower), store_quality)
-        };
+        let final_score = best_score.max(skipped_upper).max(known_lower);
         let store_sq = if final_score >= beta { best_sq } else { 64 };
         self.store_nws_caches(
             mid_slot,
@@ -1281,7 +1228,7 @@ impl Context {
             beta,
             store_sq,
             spec,
-            q,
+            store_quality,
         );
         Ok(final_score)
     }
@@ -1373,7 +1320,6 @@ impl Context {
                 false,
                 Some(&mut hints),
             )? {
-                self.selective_events += 1;
                 return Ok(score);
             }
         }
@@ -1529,7 +1475,8 @@ impl Context {
         };
         let prev_bucket = self.stats.nodes >> 8;
         self.stats.nodes += child_nodes;
-        if self.runtime.control.reason.load(Ordering::Relaxed) != 0
+        if super::endgame::is_aborted_score(score)
+            || self.runtime.control.reason.load(Ordering::Relaxed) != 0
             || self.abdada.epoch_ended()
             || (!self.cuts.is_empty() && self.cuts.iter().any(|c| c.0.load(Ordering::Relaxed)))
             || ((self.stats.nodes >> 8) != prev_bucket && self.aborted())
@@ -1864,7 +1811,7 @@ impl Context {
                     }
                     return Ok(final_score);
                 }
-                best_score = score;
+                best_score = best_score.max(score);
             }
         }
 
@@ -1980,7 +1927,7 @@ impl Context {
         {
             return Err(Aborted);
         }
-        let final_score = best_score.max(known_lower);
+        let final_score = best_score.max(skipped_upper).max(known_lower);
         if self.stats.nodes.saturating_sub(nodes_before) >= BOUNDARY_TT_MIN_NODES {
             self.store_nws_at(
                 tt_idx,
@@ -2009,6 +1956,7 @@ impl Context {
         spec: SearchSpec,
         quality: u8,
     ) {
+        debug_assert!((-64..=64).contains(&score), "invalid NWS TT score: {score}");
         // fail-low（上界のみ）ではどの手も下界を証明していないため `best` は未指定（64）とする。
         let (lower, upper, best) = if score <= alpha {
             (-64, score as i8, 64)
@@ -2092,7 +2040,6 @@ impl Context {
         } else {
             0
         };
-        let events_before = self.selective_events;
         let cached = self.probe_tables(board, spec, quality, true);
         let mut known_lower = -64;
         if let Some(entry) = cached {
@@ -2108,14 +2055,8 @@ impl Context {
                     None
                 };
                 if let Some(score) = cut {
-                    if entry.quality != 0 {
-                        self.selective_events += 1;
-                    }
                     self.stats.tt_cuts += 1;
                     return Ok(Line::leaf(score));
-                }
-                if entry.quality != 0 && (lower > alpha || upper < beta) {
-                    self.selective_events += 1;
                 }
                 alpha = alpha.max(lower);
                 beta = beta.min(upper);
@@ -2130,7 +2071,6 @@ impl Context {
             && let Some(score) =
                 self.probcut(board, &state, depth, alpha, beta, exact, moves, strict_probcut)?
         {
-            self.selective_events += 1;
             return Ok(Line::leaf(score));
         }
         let mut candidates = [Candidate {
@@ -2179,7 +2119,6 @@ impl Context {
                 spec,
                 child_spec,
                 quality,
-                events_before,
                 tt_move,
                 second,
             );
@@ -2189,12 +2128,8 @@ impl Context {
                 let candidate = candidates[index];
                 candidates.copy_within(index + 1..count, index);
                 count -= 1;
-                let child_events = self.selective_events;
                 let child = self.node(
-                    candidate.child(
-                        position,
-                        self.child_needs_eval(board, exact, beta - alpha == 1),
-                    ),
+                    candidate.child(position),
                     -beta,
                     -alpha,
                     child_spec,
@@ -2206,23 +2141,8 @@ impl Context {
                     if self.aborted() {
                         return Err(Aborted);
                     }
-                    // 元の `window.1` に対して独立にカットを証明できたか、先行する選択的イベントが
-                    // ゼロの場合のみ `quality = 0`（完全）へ昇格する。
-                    // 選択的 TT で狭まった `beta < window.1` でのカットでは、`store_node_line` が
-                    // 元の `window` 基準で exact 値として誤登録しないよう `quality` を維持する。
-                    let store_q = if exact
-                        && self.selective_events == child_events
-                        && (line.score >= window.1 || child_events == events_before)
-                    {
-                        self.selective_events = events_before;
-                        0
-                    } else {
-                        quality
-                    };
-                    if store_q != 0 || child_events == events_before {
-                        line.score = line.score.max(known_lower);
-                    }
-                    self.store_node_line(board, &line, window, search_alpha, spec, store_q);
+                    line.score = line.score.max(known_lower);
+                    self.store_node_line(board, &line, window, search_alpha, spec, quality);
                     return Ok(line);
                 }
                 Some(line)
@@ -2237,10 +2157,7 @@ impl Context {
             pick_best(candidates, 0);
             let first = candidates[0];
             let child = self.node(
-                first.child(
-                    position,
-                    self.child_needs_eval(board, exact, beta - alpha == 1),
-                ),
+                first.child(position),
                 -beta,
                 -alpha,
                 child_spec,
@@ -2262,12 +2179,7 @@ impl Context {
             best = Line::leaf(skipped_upper);
         }
         best.score = best.score.max(known_lower);
-        let store_q = if exact && self.selective_events == events_before {
-            0
-        } else {
-            quality
-        };
-        self.store_node_line(board, &best, window, search_alpha, spec, store_q);
+        self.store_node_line(board, &best, window, search_alpha, spec, quality);
         Ok(best)
     }
 
@@ -2341,20 +2253,11 @@ impl Context {
                     let lower = -i32::from(entry.upper);
                     let upper = -i32::from(entry.lower);
                     if lower >= bounds.beta {
-                        if entry.quality != 0 {
-                            self.selective_events += 1;
-                        }
                         return Ok(ControlFlow::Break(lower));
                     }
                     if upper <= bounds.original_alpha {
-                        if entry.quality != 0 {
-                            self.selective_events += 1;
-                        }
                         skipped_upper = skipped_upper.max(upper);
                         continue;
-                    }
-                    if entry.quality != 0 && lower > bounds.alpha {
-                        self.selective_events += 1;
                     }
                     bounds.alpha = bounds.alpha.max(lower);
                     if entry.quality == 0 || lower > bounds.original_alpha {
@@ -2503,6 +2406,11 @@ impl Context {
         spec: SearchSpec,
         quality: u8,
     ) {
+        debug_assert!(
+            (-64..=64).contains(&line.score),
+            "invalid node TT score: {}",
+            line.score
+        );
         let (lower, upper) = if line.score <= alpha {
             (-64, line.score as i8)
         } else if line.score >= beta {
@@ -2555,7 +2463,7 @@ impl Context {
     ) -> Result<(Line, i32), Aborted> {
         let bit = candidate.square.bit();
         let child_board = position.board.after_known_move(bit, candidate.flips);
-        let update_eval = self.child_needs_eval(position.board, spec.exact, true);
+        let update_eval = self.child_needs_eval_nws(position.board, spec.exact);
         let child_state = if update_eval {
             Some(position.state.played(bit, candidate.flips))
         } else {
@@ -3385,7 +3293,7 @@ mod tt_tests {
                 board,
                 state: EvalState::from_board(board),
             };
-            let next = candidate.child(position, true);
+            let next = candidate.child(position);
             let spec = SearchSpec {
                 depth: 13,
                 exact: true,
@@ -3691,14 +3599,186 @@ mod tt_tests {
             )
             .unwrap();
         assert!(line.score >= i32::from(narrowed_upper) && line.score < 64);
-        assert!(
-            context.selective_events > 0,
-            "selective_events must not be reset when cutting against selectively narrowed beta"
-        );
         let saved = context.runtime.table.get(board).unwrap();
         assert_ne!(
             saved.quality, 0,
-            "narrowed-beta cutoff must not be promoted to an exact (quality=0) TT entry"
+            "selective wide-window node must never be promoted to an exact (quality=0) TT entry"
         );
+    }
+
+    #[test]
+    fn thirteen_to_twelve_pv_keeps_eval_state_in_bounds() {
+        // C1 回帰テスト: 空き 13→12 マスの PV 遷移で `EvalState` 更新が省略されると
+        // パターン添字が `u16` ラップして範囲外アクセス（UB）になる。
+        let board = Board::from_bits(0xa557_0d1d_1519_a142, 0x10a0_f2e2_ea66_1408).unwrap();
+        assert_eq!(board.empty_count(), 13);
+        let c1 = Square::from_xy(2, 0).unwrap();
+        assert_ne!(board.get_moves() & c1.bit(), 0);
+        let model = Arc::new(PatternModel::nonzero_for_tests());
+        let mut context = test_context();
+        Arc::get_mut(&mut context.runtime).unwrap().model = model;
+        context.runtime.table.store(
+            board,
+            Entry {
+                lower: -64,
+                upper: 64,
+                depth: 13,
+                quality: 0,
+                best: c1.index(),
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        let spec = SearchSpec {
+            depth: 13,
+            exact: true,
+            probcut: false,
+            strict_probcut: false,
+        };
+        let line = context
+            .node(
+                Position {
+                    board,
+                    state: EvalState::from_board(board),
+                },
+                -64,
+                64,
+                spec,
+            )
+            .unwrap();
+        assert!((-64..=64).contains(&line.score));
+    }
+
+    #[test]
+    fn pre_leaf_exact_preserves_skipped_upper_after_tt_move_fail_low() {
+        // C2 回帰テスト: `nws_pre_leaf_exact` で ETC により上界 +16 で省略した手がある状態で
+        // TT 候補手（D6、スコア -64）が fail-low しても `skipped_upper`（+16）を失わないこと。
+        let board = Board::from_bits(0x0000_0000_0800_0000, 0xf2fe_f6f9_f3bf_ff7c).unwrap();
+        assert_eq!(board.empty_count(), 13);
+        let a1 = Square::from_xy(0, 0).unwrap();
+        let d6 = Square::from_xy(3, 5).unwrap();
+        assert_ne!(board.get_moves() & a1.bit(), 0);
+        assert_ne!(board.get_moves() & d6.bit(), 0);
+        let a1_child = board.board_after_move(a1.bit());
+
+        let mut context = test_context();
+        // A1 の子局面（空き 12 マス）を先に探索して、ローカル Deep キャッシュへ下界 -16 を登録する。
+        let child_score = context.tail_score_entered(a1_child, -17, -16).unwrap();
+        assert_eq!(child_score, -16);
+        context.runtime.table.store(
+            board,
+            Entry {
+                lower: -64,
+                upper: 64,
+                depth: 4,
+                quality: 0,
+                best: d6.index(),
+                second: 64,
+                generation: 1,
+                exact_mode: false,
+            },
+        );
+        let spec = SearchSpec {
+            depth: 13,
+            exact: true,
+            probcut: false,
+            strict_probcut: false,
+        };
+        let score = context.nws_node(board, None, 16, spec, true).unwrap();
+        assert_eq!(score, 16, "skipped_upper (+16) must not be overwritten by -64");
+    }
+
+    #[test]
+    fn abdada_tail_stop_never_leaks_zero_on_control_reason() {
+        // H1 回帰テスト: ABDADA のエポック未変更かつ 256 ノード未満でも、`Control.reason != 0` で
+        // 早期終了した `ordered_fast_stop` が中断センチネルを正常スコア 0 として漏らさないこと。
+        let parent = Board::from_bits(0x0cc5_c321_01ff_ac12, 0xf038_3cde_fe00_0000).unwrap();
+        assert_eq!(parent.empty_count(), 13);
+        let moves = parent.get_moves();
+        assert!(moves.is_power_of_two());
+        let child = parent.board_after_move(moves);
+        assert_eq!(child.empty_count(), 12);
+
+        let mut context = test_context();
+        let in_flight = Arc::new(abdada::InFlightTable::new());
+        let epoch = Arc::new(Padded(AtomicU64::new(1)));
+        Arc::get_mut(&mut context.runtime).unwrap().in_flight = Some(in_flight.clone());
+        context
+            .abdada
+            .bind_epoch(epoch, &in_flight, 0, 1, 1, 12, 13, 0);
+        // エポックは 1 のまま、`Control.reason` だけを停止状態にする。
+        context.runtime.control.set(StopReason::Requested);
+        let res = context.tail_score_entered_with_moves(child, 0, 1, child.get_moves());
+        context.abdada.unbind();
+        assert!(
+            res.is_err(),
+            "aborted ordered_fast_stop must return Err(Aborted), not Ok((0, _))"
+        );
+    }
+
+    #[test]
+    fn selective_wide_window_ybwc_split_never_stores_exact_tt_or_pv_entry() {
+        // C3 回帰テスト: 選択ステージの広い探索窓で YBWC 分割を行っても、
+        // 共有 TT および `pv_table` に `quality = 0`（完全読み）で誤昇格されないこと。
+        let board = crate::test_util::random_board(19, 15);
+        assert_eq!(board.empty_count(), 15);
+        let workers = Workers::new(3).unwrap();
+        let runtime = Arc::new(Runtime {
+            model: Arc::new(PatternModel::zero()),
+            table: Arc::new(Table::new(1).unwrap()),
+            pv_table: Arc::new(Table::new(1).unwrap()),
+            pool: workers.pool.clone(),
+            in_flight: None,
+            control: Control {
+                reason: AtomicU8::new(0),
+                stop: StopHandle::new(),
+                deadline: None,
+                node_limit: None,
+                issued: Padded(AtomicU64::new(0)),
+            },
+            generation: 1,
+            stats: Padded(Mutex::new(SearchStats::default())),
+            pending: Padded(AtomicUsize::new(0)),
+            pending_lock: Mutex::new(()),
+            pending_ready: Padded(std::sync::Condvar::new()),
+            parallel: true,
+            threads: 4,
+            split_empties: SPLIT_EMPTIES,
+            exact_leaf_max: super::endgame::LOCAL_END_MAX,
+            quality: AtomicU8::new(Selectivity::Percent83.quality()),
+            rules: Arc::from([]),
+            sigmas: ProbCutSigmas::NORMAL,
+            sigma_mult: None,
+            endgame_probcut_min: super::endgame::EXACT_PREPARATION_PROBCUT_MIN,
+            midgame_probcut_min: u8::MAX,
+            exact_preparation: true,
+            cache_epoch: 0,
+            history_epoch: 0,
+        });
+        let mut context = Context::new(runtime.clone(), Vec::new(), Vec::new());
+        let spec = SearchSpec {
+            depth: 15,
+            exact: true,
+            probcut: true,
+            strict_probcut: false,
+        };
+        let line = context
+            .node(
+                Position {
+                    board,
+                    state: EvalState::from_board(board),
+                },
+                -64,
+                64,
+                spec,
+            )
+            .unwrap();
+        runtime.drain();
+        assert!((-64..=64).contains(&line.score));
+        let main_entry = runtime.table.get(board).unwrap();
+        let pv_entry = runtime.pv_table.get(board).unwrap();
+        assert_eq!(main_entry.quality, Selectivity::Percent83.quality());
+        assert_eq!(pv_entry.quality, Selectivity::Percent83.quality());
     }
 }

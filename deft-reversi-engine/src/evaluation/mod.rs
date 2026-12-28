@@ -835,6 +835,10 @@ impl PatternModel {
                 let weights = self.phase_weights(phase);
                 for (p, &offset) in PATTERN_OFFSETS.iter().enumerate() {
                     let base = p * 4;
+                    debug_assert!(
+                        (0..4).all(|r| usize::from(indices[base + r]) < PATTERN_TABLE_SIZES[p]),
+                        "EvalState pattern index out of bounds at pattern {p}"
+                    );
                     // SAFETY: `indices[p * 4 + r] < PATTERN_TABLE_SIZES[p]` かつ `weights.len() == TOTAL_PATTERN_WEIGHTS` です。
                     unsafe {
                         let i0 = offset + usize::from(*indices.get_unchecked(base));

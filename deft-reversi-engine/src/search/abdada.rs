@@ -421,13 +421,7 @@ impl AncestorStack {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn check_tt_due(
-        &mut self,
-        n_nodes: u64,
-        table: &Table,
-        quality: u8,
-        selective_events: &mut u64,
-    ) -> bool {
+    pub(super) fn check_tt_due(&mut self, n_nodes: u64, table: &Table, quality: u8) -> bool {
         let interval = if self.len >= DEEP_STACK_THRESHOLD {
             ANCESTOR_CHECK_INTERVAL * 2
         } else {
@@ -453,10 +447,6 @@ impl AncestorStack {
                 } else {
                     continue;
                 };
-                // 巻き戻しで使った選択探索の境界を、親が完全読みの結果として保存しないようにします。
-                if tt.quality != 0 {
-                    *selective_events += 1;
-                }
                 self.unwind = Some(UnwindReason::Ancestor {
                     mark: AncestorMark::from_index(i),
                     score,
@@ -469,12 +459,14 @@ impl AncestorStack {
 }
 
 #[test]
-fn ancestor_cutoff_tracks_selective_bounds() {
-    for (quality, lower, upper, expected) in [
-        (1, -64, -2, Some(-2)),
-        (1, 2, 64, Some(2)),
-        (0, 2, 64, Some(2)),
-        (1, -2, 2, None),
+fn ancestor_cutoff_respects_quality_filter() {
+    for (entry_q, req_q, lower, upper, expected) in [
+        (1, 1, -64, -2, Some(-2)),
+        (1, 1, 2, 64, Some(2)),
+        (0, 1, 2, 64, Some(2)),
+        (1, 0, 2, 64, None),
+        (0, 0, 2, 64, Some(2)),
+        (1, 1, -2, 2, None),
     ] {
         let table = Table::new(1).unwrap();
         let (idx, sig) = table.slot(Board::new());
@@ -485,7 +477,7 @@ fn ancestor_cutoff_tracks_selective_bounds() {
                 lower,
                 upper,
                 depth: 18,
-                quality,
+                quality: entry_q,
                 best: 64,
                 second: 64,
                 generation: 1,
@@ -494,13 +486,11 @@ fn ancestor_cutoff_tracks_selective_bounds() {
         );
         let mut stack = AncestorStack::default();
         let mark = stack.push(idx, sig, 18, 0, 1);
-        let mut events = 0;
         assert_eq!(
-            stack.check_tt_due(ANCESTOR_CHECK_INTERVAL, &table, 1, &mut events),
+            stack.check_tt_due(ANCESTOR_CHECK_INTERVAL, &table, req_q),
             expected.is_some()
         );
         assert_eq!(stack.pop(mark), expected);
-        assert_eq!(events, u64::from(quality != 0 && expected.is_some()));
     }
 }
 
@@ -873,74 +863,80 @@ impl AbdadaSession {
 
     fn run_helper(&self, thread_id: u8) {
         let _live = LiveHelperGuard(&self.live_helpers);
-        let mut context = Context::new(self.runtime.clone(), Vec::new(), Vec::new());
-        let cache_epoch = self.runtime.cache_epoch;
-        context.end_cache = EndgameCache::take_thread(cache_epoch);
-        context
-            .end_cache
-            .sync_history_epoch(self.runtime.history_epoch);
-        context.end_cache.prepare_eval(self.runtime.threads);
-        let in_flight = self
-            .runtime
-            .in_flight
-            .as_deref()
-            .expect("ABDADA requires in_flight table");
+        let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut context = Context::new(self.runtime.clone(), Vec::new(), Vec::new());
+            let cache_epoch = self.runtime.cache_epoch;
+            context.end_cache = EndgameCache::take_thread(cache_epoch);
+            context
+                .end_cache
+                .sync_history_epoch(self.runtime.history_epoch);
+            context.end_cache.prepare_eval(self.runtime.threads);
+            let in_flight = self
+                .runtime
+                .in_flight
+                .as_deref()
+                .expect("ABDADA requires in_flight table");
 
-        let mut last_epoch = 0u64;
-        while let Some(epoch) = self.wait_for_next_epoch(last_epoch) {
-            last_epoch = epoch;
-            let Some(spec) = self.try_join_epoch(epoch) else {
-                continue;
-            };
-            context.stats.helper_jobs += 1;
-            context.abdada.bind_epoch(
-                self.epoch.clone(),
-                in_flight,
-                thread_id,
-                epoch,
-                spec.quality,
-                spec.leaf_depth,
-                spec.defer_depth,
-                context.stats.nodes,
-            );
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                root::search_root_window_abdada(
-                    &mut context,
-                    spec.position,
-                    &spec.candidates,
-                    spec.spec,
-                    spec.alpha,
-                    spec.beta,
-                )
-            }));
-            context.abdada.unbind();
-            match outcome {
-                Ok(Ok(line))
-                    if !context.aborted() && self.epoch.0.load(Ordering::Acquire) == epoch =>
-                {
-                    let mut job = parallel::lock(&self.job);
-                    if matches!(*job, EpochJob::Running { epoch: running, .. } if running == epoch)
+            let mut last_epoch = 0u64;
+            while let Some(epoch) = self.wait_for_next_epoch(last_epoch) {
+                last_epoch = epoch;
+                let Some(spec) = self.try_join_epoch(epoch) else {
+                    continue;
+                };
+                context.stats.helper_jobs += 1;
+                context.abdada.bind_epoch(
+                    self.epoch.clone(),
+                    in_flight,
+                    thread_id,
+                    epoch,
+                    spec.quality,
+                    spec.leaf_depth,
+                    spec.defer_depth,
+                    context.stats.nodes,
+                );
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    root::search_root_window_abdada(
+                        &mut context,
+                        spec.position,
+                        &spec.candidates,
+                        spec.spec,
+                        spec.alpha,
+                        spec.beta,
+                    )
+                }));
+                context.abdada.unbind();
+                match outcome {
+                    Ok(Ok(line))
+                        if !context.aborted()
+                            && self.epoch.0.load(Ordering::Acquire) == epoch =>
                     {
-                        *job = EpochJob::HelperWon {
-                            epoch,
-                            line: Box::new(line),
-                        };
-                        let _ = self.epoch.0.compare_exchange(
-                            epoch,
-                            epoch + 1,
-                            Ordering::Release,
-                            Ordering::Relaxed,
-                        );
+                        let mut job = parallel::lock(&self.job);
+                        if matches!(*job, EpochJob::Running { epoch: running, .. } if running == epoch)
+                        {
+                            *job = EpochJob::HelperWon {
+                                epoch,
+                                line: Box::new(line),
+                            };
+                            let _ = self.epoch.0.compare_exchange(
+                                epoch,
+                                epoch + 1,
+                                Ordering::Release,
+                                Ordering::Relaxed,
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        self.runtime.control.fail();
                     }
                 }
-                Ok(_) => {}
-                Err(_) => {
-                    self.runtime.control.fail();
-                }
             }
-        }
 
-        std::mem::take(&mut context.end_cache).put_thread(cache_epoch);
+            std::mem::take(&mut context.end_cache).put_thread(cache_epoch);
+        }));
+        if outer.is_err() {
+            self.runtime.control.fail();
+        }
     }
 
     /// 全スレッドでルート窓 `[alpha, beta]` を並列探索し、最初に完了したスレッドの結果を返します。
@@ -1099,16 +1095,10 @@ impl Context {
         let lower = i32::from(entry.lower);
         let upper = i32::from(entry.upper);
         if upper <= alpha {
-            if entry.quality != 0 {
-                self.selective_events += 1;
-            }
             self.stats.tt_cuts += 1;
             return Some(upper);
         }
         if lower >= beta || lower == upper {
-            if entry.quality != 0 {
-                self.selective_events += 1;
-            }
             self.stats.tt_cuts += 1;
             return Some(lower);
         }
@@ -1169,9 +1159,6 @@ impl Context {
         {
             let score_lo = -i32::from(entry.upper);
             if score_lo >= parent_beta {
-                if entry.quality != 0 {
-                    self.selective_events += 1;
-                }
                 self.stats.tt_cuts += 1;
                 return Ok(Some(score_lo));
             }
@@ -1202,7 +1189,6 @@ impl Context {
         skipped_upper: i32,
         known_lower: i32,
         store_quality: u8,
-        events_before: u64,
         update_child_eval: bool,
         selective: bool,
     ) -> Result<i32, Aborted> {
@@ -1246,7 +1232,6 @@ impl Context {
         let mut best_sq = 64u8;
         let mut tt_move_tried = tt_move_etc_failed_low;
         let mut tt_move_deferred = false;
-        let mut exact_cutoff = false;
 
         // 1. TT 手の先行探索（All-node では他スレッド探索中なら後回し）
         if tt_move < 64
@@ -1305,7 +1290,6 @@ impl Context {
                 } else {
                     None
                 };
-                let child_events = self.selective_events;
                 let do_split = cut_node && contended;
                 let score = with_contended_split(self, do_split, empties - 1, |ctx| {
                     ctx.nws_node(
@@ -1321,12 +1305,7 @@ impl Context {
                 check_unwind!();
                 if score >= beta {
                     self.stats.beta_cuts += 1;
-                    let (final_score, q) = if self.selective_events == child_events {
-                        self.selective_events = events_before;
-                        (score, 0)
-                    } else {
-                        (score.max(known_lower), store_quality)
-                    };
+                    let final_score = score.max(known_lower);
                     self.abdada.ancestors.pop(saved_anc);
                     if !self.abdada_aborted() {
                         self.store_nws_caches(
@@ -1339,7 +1318,7 @@ impl Context {
                             beta,
                             cand.square.index(),
                             spec,
-                            q,
+                            store_quality,
                         );
                     }
                     return Ok(final_score);
@@ -1501,7 +1480,6 @@ impl Context {
             } else {
                 None
             };
-            let child_events = self.selective_events;
             let do_split = cut_node && contended;
             let score = with_contended_split(self, do_split, empties - 1, |ctx| {
                 ctx.nws_node(
@@ -1520,7 +1498,6 @@ impl Context {
                 if score >= beta {
                     self.stats.beta_cuts += 1;
                     best_sq = cand.square.index();
-                    exact_cutoff = self.selective_events == child_events;
                     if selective {
                         let failed = if reverse_contended {
                             &rem[idx + 1..remaining_count]
@@ -1602,17 +1579,10 @@ impl Context {
                         self.stats.tt_cuts += 1;
                         best_score = lower;
                         best_sq = cand.square.index();
-                        exact_cutoff = entry.quality == 0;
-                        if entry.quality != 0 {
-                            self.selective_events += 1;
-                        }
                         break;
                     }
                     if upper <= alpha {
                         self.stats.tt_cuts += 1;
-                        if entry.quality != 0 {
-                            self.selective_events += 1;
-                        }
                         if upper > best_score {
                             best_score = upper;
                         }
@@ -1629,7 +1599,6 @@ impl Context {
                 } else {
                     None
                 };
-                let child_events = self.selective_events;
                 let do_split = cut_node && contended;
                 let score = with_contended_split(self, do_split, child_empties, |ctx| {
                     ctx.nws_node(
@@ -1648,7 +1617,6 @@ impl Context {
                     if score >= beta {
                         self.stats.beta_cuts += 1;
                         best_sq = cand.square.index();
-                        exact_cutoff = self.selective_events == child_events;
                         if selective {
                             self.end_cache.record_cutoff(
                                 usize::from(empties & 1),
@@ -1667,14 +1635,7 @@ impl Context {
         if self.abdada_aborted() {
             return Err(Aborted);
         }
-        let (final_score, q) = if best_score >= beta && exact_cutoff {
-            self.selective_events = events_before;
-            (best_score, 0)
-        } else if self.selective_events == events_before {
-            (best_score.max(skipped_upper).max(known_lower), 0)
-        } else {
-            (best_score.max(skipped_upper).max(known_lower), store_quality)
-        };
+        let final_score = best_score.max(skipped_upper).max(known_lower);
         let store_sq = if final_score >= beta { best_sq } else { 64 };
         self.store_nws_caches(
             mid_slot,
@@ -1686,7 +1647,7 @@ impl Context {
             beta,
             store_sq,
             spec,
-            q,
+            store_quality,
         );
         Ok(final_score)
     }
@@ -1706,7 +1667,6 @@ impl Context {
         spec: SearchSpec,
         child_spec: SearchSpec,
         quality: u8,
-        events_before: u64,
         tt_move: u8,
         second: u8,
     ) -> Result<Line, Aborted> {
@@ -1764,9 +1724,8 @@ impl Context {
             } else {
                 Claim::untracked()
             };
-            let child_events = self.selective_events;
             let child = self.node(
-                eldest_cand.child(position, self.child_needs_eval(board, true, false)),
+                eldest_cand.child(position),
                 -beta,
                 -alpha,
                 child_spec,
@@ -1779,18 +1738,8 @@ impl Context {
             alpha = alpha.max(best.score);
             if alpha >= beta {
                 self.stats.beta_cuts += 1;
-                let store_q = if self.selective_events == child_events
-                    && (best.score >= window.1 || child_events == events_before)
-                {
-                    self.selective_events = events_before;
-                    0
-                } else {
-                    quality
-                };
-                if store_q != 0 || child_events == events_before {
-                    best.score = best.score.max(known_lower);
-                }
-                self.store_node_line(board, &best, window, search_alpha, spec, store_q);
+                best.score = best.score.max(known_lower);
+                self.store_node_line(board, &best, window, search_alpha, spec, quality);
                 return Ok(best);
             }
         }
@@ -1819,12 +1768,11 @@ impl Context {
                     && let FreshClaim::Acquired(_claim) = in_flight.claim_fresh(child_hash)
                 {
                     let saved = self.abdada.speculation.replace(eldest_target);
-                    let child_state = if self.child_needs_eval(board, true, true) {
+                    let child_state = if self.child_needs_eval_nws(board, true) {
                         Some(position.state.played(cand.square.bit(), cand.flips))
                     } else {
                         None
                     };
-                    let child_events = self.selective_events;
                     let res = self.nws_node(
                         child_board,
                         child_state.as_ref(),
@@ -1843,23 +1791,11 @@ impl Context {
                     // 長男の完了を待たずに PV ベータカットを即確定できる。
                     if !unwound && -child_score >= beta {
                         self.stats.beta_cuts += 1;
-                        let score = -child_score;
-                        let store_q = if self.selective_events == child_events
-                            && (score >= window.1 || child_events == events_before)
-                        {
-                            self.selective_events = events_before;
-                            0
-                        } else {
-                            quality
-                        };
-                        let mut l = Line::leaf(if store_q != 0 || child_events == events_before {
-                            score.max(known_lower)
-                        } else {
-                            score
-                        });
+                        let score = (-child_score).max(known_lower);
+                        let mut l = Line::leaf(score);
                         l.actions[0] = Some(cand.action());
                         l.len = 1;
-                        self.store_node_line(board, &l, window, search_alpha, spec, store_q);
+                        self.store_node_line(board, &l, window, search_alpha, spec, quality);
                         return Ok(l);
                     }
                 }
@@ -1871,7 +1807,6 @@ impl Context {
                     deferred.push(idx, child_hash);
                 }
                 FreshClaim::Acquired(mut claim) => {
-                    let child_events = self.selective_events;
                     let (line, _) =
                         self.sibling(position, cand, (alpha, beta), child_spec, true, None)?;
                     claim.release();
@@ -1884,18 +1819,8 @@ impl Context {
                     alpha = alpha.max(best.score);
                     if alpha >= beta {
                         self.stats.beta_cuts += 1;
-                        let store_q = if self.selective_events == child_events
-                            && (best.score >= window.1 || child_events == events_before)
-                        {
-                            self.selective_events = events_before;
-                            0
-                        } else {
-                            quality
-                        };
-                        if store_q != 0 || child_events == events_before {
-                            best.score = best.score.max(known_lower);
-                        }
-                        self.store_node_line(board, &best, window, search_alpha, spec, store_q);
+                        best.score = best.score.max(known_lower);
+                        self.store_node_line(board, &best, window, search_alpha, spec, quality);
                         return Ok(best);
                     }
                 }
@@ -1908,20 +1833,13 @@ impl Context {
                 .table
                 .get_slot(eldest_idx, eldest_sig)
                 .filter(|&e| tree::entry_fits(e, child_spec, quality));
-            let child_events = self.selective_events;
             let mut resolved = None;
             if let Some(e) = tt_hit {
                 let score_lo = -i32::from(e.upper);
                 let score_hi = -i32::from(e.lower);
                 if score_lo >= beta || e.lower == e.upper {
-                    if e.quality != 0 {
-                        self.selective_events += 1;
-                    }
                     resolved = Some(score_lo);
                 } else if score_hi <= alpha {
-                    if e.quality != 0 {
-                        self.selective_events += 1;
-                    }
                     resolved = Some(score_hi);
                 }
             }
@@ -1933,7 +1851,7 @@ impl Context {
             } else {
                 let _claim = in_flight.enter(eldest_hash);
                 let child = self.node(
-                    eldest_cand.child(position, self.child_needs_eval(board, true, false)),
+                    eldest_cand.child(position),
                     -beta,
                     -alpha,
                     child_spec,
@@ -1946,18 +1864,8 @@ impl Context {
             alpha = alpha.max(best.score);
             if alpha >= beta {
                 self.stats.beta_cuts += 1;
-                let store_q = if self.selective_events == child_events
-                    && (best.score >= window.1 || child_events == events_before)
-                {
-                    self.selective_events = events_before;
-                    0
-                } else {
-                    quality
-                };
-                if store_q != 0 || child_events == events_before {
-                    best.score = best.score.max(known_lower);
-                }
-                self.store_node_line(board, &best, window, search_alpha, spec, store_q);
+                best.score = best.score.max(known_lower);
+                self.store_node_line(board, &best, window, search_alpha, spec, quality);
                 return Ok(best);
             }
         }
@@ -1977,31 +1885,13 @@ impl Context {
                 let score_lo = -i32::from(entry.upper);
                 let score_hi = -i32::from(entry.lower);
                 if score_lo >= beta {
-                    if entry.quality != 0 {
-                        self.selective_events += 1;
-                    }
-                    let store_q = if entry.quality == 0
-                        && (score_lo >= window.1 || self.selective_events == events_before)
-                    {
-                        self.selective_events = events_before;
-                        0
-                    } else {
-                        quality
-                    };
-                    let mut l = Line::leaf(if store_q != 0 || self.selective_events == events_before {
-                        score_lo.max(known_lower)
-                    } else {
-                        score_lo
-                    });
+                    let mut l = Line::leaf(score_lo.max(known_lower));
                     l.actions[0] = Some(cand.action());
                     l.len = 1;
-                    self.store_node_line(board, &l, window, search_alpha, spec, store_q);
+                    self.store_node_line(board, &l, window, search_alpha, spec, quality);
                     return Ok(l);
                 }
                 if score_hi <= alpha {
-                    if entry.quality != 0 {
-                        self.selective_events += 1;
-                    }
                     if score_hi > best.score {
                         let mut l = Line::leaf(score_hi);
                         l.actions[0] = Some(cand.action());
@@ -2011,9 +1901,6 @@ impl Context {
                     continue;
                 }
                 if entry.lower == entry.upper {
-                    if entry.quality != 0 {
-                        self.selective_events += 1;
-                    }
                     let mut l = Line::leaf(score_lo);
                     l.actions[0] = Some(cand.action());
                     l.len = 1;
@@ -2023,25 +1910,14 @@ impl Context {
                     alpha = alpha.max(best.score);
                     if alpha >= beta {
                         self.stats.beta_cuts += 1;
-                        let store_q = if entry.quality == 0
-                            && (best.score >= window.1 || self.selective_events == events_before)
-                        {
-                            self.selective_events = events_before;
-                            0
-                        } else {
-                            quality
-                        };
-                        if store_q != 0 || self.selective_events == events_before {
-                            best.score = best.score.max(known_lower);
-                        }
-                        self.store_node_line(board, &best, window, search_alpha, spec, store_q);
+                        best.score = best.score.max(known_lower);
+                        self.store_node_line(board, &best, window, search_alpha, spec, quality);
                         return Ok(best);
                     }
                     continue;
                 }
             }
 
-            let child_events = self.selective_events;
             let mut claim = in_flight.enter(child_hash);
             let (line, _) =
                 self.sibling(position, cand, (alpha, beta), child_spec, true, None)?;
@@ -2055,18 +1931,8 @@ impl Context {
             alpha = alpha.max(best.score);
             if alpha >= beta {
                 self.stats.beta_cuts += 1;
-                let store_q = if self.selective_events == child_events
-                    && (best.score >= window.1 || child_events == events_before)
-                {
-                    self.selective_events = events_before;
-                    0
-                } else {
-                    quality
-                };
-                if store_q != 0 || child_events == events_before {
-                    best.score = best.score.max(known_lower);
-                }
-                self.store_node_line(board, &best, window, search_alpha, spec, store_q);
+                best.score = best.score.max(known_lower);
+                self.store_node_line(board, &best, window, search_alpha, spec, quality);
                 return Ok(best);
             }
         }
@@ -2078,12 +1944,7 @@ impl Context {
             best = Line::leaf(skipped_upper);
         }
         best.score = best.score.max(known_lower);
-        let store_q = if self.selective_events == events_before {
-            0
-        } else {
-            quality
-        };
-        self.store_node_line(board, &best, window, search_alpha, spec, store_q);
+        self.store_node_line(board, &best, window, search_alpha, spec, quality);
         Ok(best)
     }
 }

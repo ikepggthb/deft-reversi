@@ -274,7 +274,7 @@ impl RootSearch {
             (alpha, beta)
         };
         let child = context.node(
-            candidate.child(self.position, true),
+            candidate.child(self.position),
             -high,
             -low,
             SearchSpec {
@@ -379,7 +379,7 @@ impl RootSearch {
                 continue;
             }
             let child = context.node(
-                candidate.child(self.position, true),
+                candidate.child(self.position),
                 -alpha - 1,
                 -alpha,
                 SearchSpec {
@@ -485,7 +485,7 @@ pub(super) fn search_root_window_abdada(
             root_line(eldest_cand.action(), score)
         } else {
             let child = context.node(
-                eldest_cand.child(position, true),
+                eldest_cand.child(position),
                 -beta,
                 -alpha,
                 child_spec,
@@ -592,7 +592,7 @@ pub(super) fn search_root_window_abdada(
         } else {
             let _claim = in_flight.enter(eldest_hash);
             let child = context.node(
-                eldest_cand.child(position, true),
+                eldest_cand.child(position),
                 -beta,
                 -alpha,
                 child_spec,
@@ -716,7 +716,7 @@ fn score_candidate(
     keep_pv: bool,
 ) -> Result<ScoredMove, Aborted> {
     let child = context.node(
-        candidate.child(position, true),
+        candidate.child(position),
         -64,
         64,
         SearchSpec {

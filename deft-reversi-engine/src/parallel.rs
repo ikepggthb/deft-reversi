@@ -127,18 +127,23 @@ impl Workers {
             }),
             wake_cv: Condvar::new(),
         });
-        let mut threads = Vec::with_capacity(count);
+        // 途中のスレッド生成に失敗しても `Drop for Workers` が起動済みワーカーを確実に終了・join できるよう、
+        // 先に `Workers` を構築してからハンドルを順次追加します。
+        let mut workers = Self {
+            pool,
+            threads: Vec::with_capacity(count),
+        };
         for index in 0..count {
-            let worker_pool = pool.clone();
+            let worker_pool = workers.pool.clone();
             let handle = thread::Builder::new()
                 .name(format!("deft-search-{index}"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     worker_loop(&worker_pool);
                 })?;
-            threads.push(handle);
+            workers.threads.push(handle);
         }
-        Ok(Self { pool, threads })
+        Ok(workers)
     }
 }
 
@@ -163,7 +168,8 @@ fn worker_loop(pool: &Pool) {
             };
             if let Some(job) = job {
                 spin_rounds = 0;
-                job();
+                // 直接投入ジョブ内で万一パニックしてもワーカースレッド自体を消滅させないため捕捉します。
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 continue;
             }
         }

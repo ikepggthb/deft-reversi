@@ -165,16 +165,14 @@ pub(super) struct Candidate {
     pub(super) ordering: i32,
 }
 impl Candidate {
-    /// 候補手を適用した子局面を生成します。`update_eval` が false のときは `EvalState` 更新を省略します。
-    pub(super) fn child(self, parent: Position, update_eval: bool) -> Position {
+    /// 候補手を適用した子局面を生成します。
+    /// `Position` は常に盤面と一致した `EvalState` を保持する不変条件を守るため、差分評価状態も必ず更新します。
+    /// （評価状態が不要な Null-Window 経路では `Position` ではなく `Board` と `Option<&EvalState>` を使います。）
+    pub(super) fn child(self, parent: Position) -> Position {
         let bit = self.square.bit();
         Position {
             board: parent.board.after_known_move(bit, self.flips),
-            state: if update_eval {
-                parent.state.played(bit, self.flips)
-            } else {
-                parent.state
-            },
+            state: parent.state.played(bit, self.flips),
         }
     }
     /// 候補手を [`Action`] に変換します。
@@ -195,9 +193,6 @@ pub(super) struct Context {
     pub(super) node_limited: bool,
     /// ムーブオーダリング専用 MPC 探索中の一時的な選択率品質上書き（0 なら `runtime.quality` を使用）。
     pub(super) quality_override: u8,
-    /// 現在の探索枝で ProbCut または選択的 TT エントリによる近似が実際に発生した回数です。
-    /// 選択的終盤探索中に一度も増加しなかったサブツリー（および近似なしで β カットした子）は厳密値（`quality = 0`）として TT へ昇格できます。
-    pub(super) selective_events: u64,
     #[cfg(feature = "endgame-pattern-ordering")]
     pub(super) end_ordering: [Option<(Board, EvalState)>; 2],
 }

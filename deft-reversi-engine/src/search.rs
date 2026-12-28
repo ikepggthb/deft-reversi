@@ -30,14 +30,36 @@ mod root;
 mod tree;
 mod ybwc;
 
+/// ワーカースレッドプールと ABDADA 用の探索中テーブルを対で管理し、
+/// `threads > 1` のとき必ず `in_flight` が存在する不変条件を型レベルで保証します。
+struct ThreadResources {
+    workers: Workers,
+    in_flight: Option<Arc<abdada::InFlightTable>>,
+}
+
+impl ThreadResources {
+    fn new(threads: usize) -> Result<Self, EngineError> {
+        let workers = Workers::new(threads - 1).map_err(EngineError::Thread)?;
+        let in_flight = (threads > 1).then(|| Arc::new(abdada::InFlightTable::new()));
+        Ok(Self { workers, in_flight })
+    }
+
+    fn resize(&mut self, threads: usize) -> Result<(), EngineError> {
+        // 旧ワーカーを先に join してから新スレッドを起動し、一時的なスレッド数倍増を防ぎます。
+        self.workers = Workers::new(0).map_err(EngineError::Thread)?;
+        self.in_flight = None;
+        *self = Self::new(threads)?;
+        Ok(())
+    }
+}
+
 /// 評価モデル・置換表（TT）・ワーカースレッドプールを所有する探索エンジンです。
 /// 1 インスタンスにつき同時に 1 つの探索を実行できます（非同期実行には [`EngineWorker`](crate::EngineWorker) を使います）。
 pub struct Engine {
     model: Arc<PatternModel>,
     table: Arc<Table>,
     pv_table: Arc<Table>,
-    workers: Workers,
-    in_flight: Option<Arc<abdada::InFlightTable>>,
+    resources: ThreadResources,
     options: EngineOptions,
     generation: u8,
     calibration: Arc<[Option<ProbCutRule>]>,
@@ -63,8 +85,7 @@ impl Engine {
             ));
         }
         let (table, pv_table) = new_tables(options.tt_mib)?;
-        let workers = Workers::new(options.threads - 1).map_err(EngineError::Thread)?;
-        let in_flight = (options.threads > 1).then(|| Arc::new(abdada::InFlightTable::new()));
+        let resources = ThreadResources::new(options.threads)?;
         let (rules, sigmas) = split_calibration(model.calibration);
         Ok(Self {
             model: Arc::new(model.pattern),
@@ -74,8 +95,7 @@ impl Engine {
             sigma_mult: model.sigma_mult,
             table,
             pv_table,
-            workers,
-            in_flight,
+            resources,
             options,
             generation: 0,
             end_cache: EndgameCache::default(),
@@ -89,6 +109,7 @@ impl Engine {
             return Err(EngineError::InvalidOptions("threads must be 1..=256"));
         }
         let (table, pv_table) = new_tables(options.tt_mib)?;
+        let resources = ThreadResources::new(options.threads)?;
         Ok(Self {
             model: self.model.clone(),
             calibration: self.calibration.clone(),
@@ -97,8 +118,7 @@ impl Engine {
             sigma_mult_from_model: self.sigma_mult_from_model,
             table,
             pv_table,
-            workers: Workers::new(options.threads - 1).map_err(EngineError::Thread)?,
-            in_flight: (options.threads > 1).then(|| Arc::new(abdada::InFlightTable::new())),
+            resources,
             options,
             generation: 0,
             end_cache: EndgameCache::default(),
@@ -117,11 +137,11 @@ impl Engine {
             self.options.tt_mib = options.tt_mib;
         }
         if options.threads != self.options.threads {
-            self.workers = Workers::new(0).map_err(EngineError::Thread)?;
             self.options.threads = 1;
-            self.workers = Workers::new(options.threads - 1).map_err(EngineError::Thread)?;
+            self.resources.resize(options.threads)?;
         }
         self.options = options;
+        debug_assert_eq!(self.options.threads > 1, self.resources.in_flight.is_some());
         Ok(())
     }
     /// 現在の [`EngineOptions`] を返します。
@@ -175,8 +195,8 @@ impl Engine {
             Arc::get_mut(&mut self.table),
             Arc::get_mut(&mut self.pv_table),
         ) {
-            table.clear_parallel(&self.workers.pool, self.options.threads);
-            pv_table.clear_parallel(&self.workers.pool, self.options.threads);
+            table.clear_parallel(&self.resources.workers.pool, self.options.threads);
+            pv_table.clear_parallel(&self.resources.workers.pool, self.options.threads);
         } else {
             (self.table, self.pv_table) = new_tables(self.options.tt_mib)?;
         }
@@ -471,8 +491,11 @@ impl Engine {
         } else {
             (0, self.model.evaluate(&board))
         };
+        // `RootSearch::window` が ABDADA を使う条件（候補 2 手以上）と一致させ、
+        // ルート 1 手の局面でワーカーが待機ループに占有されるのを防ぎます。
         let use_abdada_endgame = self.options.threads > 1
             && job.node_limit.is_none()
+            && mask.count_ones() >= 2
             && board.empty_count() > abdada::MIN_DEFER_DEPTH;
         let mut abdada_session: Option<(Arc<abdada::AbdadaSession>, abdada::AbdadaSessionGuard)> =
             None;
@@ -659,8 +682,8 @@ impl Engine {
             model: self.model.clone(),
             table: self.table.clone(),
             pv_table: self.pv_table.clone(),
-            pool: self.workers.pool.clone(),
-            in_flight: self.in_flight.clone(),
+            pool: self.resources.workers.pool.clone(),
+            in_flight: self.resources.in_flight.clone(),
             control: Control {
                 reason: AtomicU8::new(0),
                 stop: job.stop.clone(),
@@ -1125,6 +1148,48 @@ mod resource_tests {
         let table = engine.table.clone();
         engine.set_resources(engine.options()).unwrap();
         assert!(Arc::ptr_eq(&engine.table, &table));
+    }
+
+    #[test]
+    fn resize_from_single_to_multi_thread_initializes_abdada_and_completes_repeated_searches() {
+        // H2 回帰テスト: 1 スレッドで初期化後に複数スレッドへ変更しても
+        // `in_flight` が正しく生成され、ABDADA 終盤探索・並列 clear_tt を連続実行できること。
+        let mut engine = Engine::new(
+            Model::from_pattern(PatternModel::zero()),
+            EngineOptions::default().threads(1).tt_mib(1),
+        )
+        .unwrap();
+        assert!(engine.resources.in_flight.is_none());
+
+        let board = crate::test_util::random_board(42, 15);
+        assert_eq!(board.empty_count(), 15);
+        let req = SearchRequest::new(Goal::Endgame).selectivity(Selectivity::Full);
+        let exact_1t = engine.search(board, &req).unwrap();
+        assert_eq!(exact_1t.stop_reason, StopReason::Completed);
+
+        engine
+            .set_resources(EngineOptions::default().threads(4).tt_mib(1))
+            .unwrap();
+        assert!(engine.resources.in_flight.is_some());
+
+        for _ in 0..2 {
+            engine.clear_tt().unwrap();
+            let res = engine.search(board, &req).unwrap();
+            assert_eq!(res.stop_reason, StopReason::Completed);
+            assert_eq!(res.score, exact_1t.score);
+        }
+
+        // L2 回帰テスト: ルート候補を 1 手に制限しても複数スレッド完全読みが正常完了すること。
+        let first_bit = board.get_moves().isolate_lowest_one();
+        let restricted = engine
+            .search(board, &req.clone().root_moves(first_bit))
+            .unwrap();
+        assert_eq!(restricted.stop_reason, StopReason::Completed);
+
+        engine
+            .set_resources(EngineOptions::default().threads(1).tt_mib(1))
+            .unwrap();
+        assert!(engine.resources.in_flight.is_none());
     }
 }
 

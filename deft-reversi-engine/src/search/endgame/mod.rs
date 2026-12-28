@@ -18,7 +18,8 @@ pub(super) use local_tt::{EndgameCache, new_cache_epoch, new_history_epoch};
 pub(super) use ordered::endgame_ordering;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) use ordered::{
-    FastStop, NeverStop, endgame_ordering_sq, ordered_fast, ordered_fast_boundary,
+    FastStop, NeverStop, endgame_ordering_sq, is_aborted_score, ordered_fast,
+    ordered_fast_boundary,
 };
 pub(in crate::search) use ordered::E12EvalHints;
 use parity::{Empties, odd_quadrants, odd_regions, sort_last4};
@@ -189,7 +190,8 @@ impl Context {
                 };
                 let prev_bucket = self.stats.nodes >> 8;
                 self.stats.nodes += nodes;
-                if self.abdada.epoch_ended()
+                if ordered::is_aborted_score(score)
+                    || self.abdada_aborted()
                     || ((self.stats.nodes >> 8) != prev_bucket && self.aborted())
                 {
                     return Err(Aborted);

@@ -258,6 +258,19 @@ pub(in crate::search) fn ordered_fast(
     ordered_fast_stop(board, alpha, moves, empties, cache, nodes, &NeverStop)
 }
 
+/// 高速終盤探索が中断（停止要求・エポック終了・YBWC カット）で早期終了したときに返すセンチネル値です。
+/// オセロの有効な石差（`-64..=64`）の範囲外であり、パス等による符号反転（`-ABORTED_SCORE = +127`）後も
+/// 範囲外のまま維持されるため、正当な引き分け（`0`）と誤認されません。
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+const ABORTED_SCORE: i32 = -127;
+
+/// 高速終盤探索の戻り値が中断センチネルかどうかを返します。
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[inline(always)]
+pub(in crate::search) fn is_aborted_score(score: i32) -> bool {
+    score.abs() > 64
+}
+
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
     board: Board,
@@ -520,7 +533,7 @@ fn ordered_fast_high<S: FastStop>(
             }
         };
         if n_empties >= 12 && env.stop.stopped() {
-            return 0;
+            return ABORTED_SCORE;
         }
         env.cache.deep.store(slot, board, n_empties, alpha, score);
         return score;
@@ -570,7 +583,7 @@ fn ordered_fast_high<S: FastStop>(
         action.next_moves = action.child.get_moves();
         let score = search_ordered_child_high(action, n_empties, beta, presorted, env);
         if n_empties >= 12 && env.stop.stopped() {
-            return 0;
+            return ABORTED_SCORE;
         }
         let final_score = score.max(skipped_upper);
         env.cache
@@ -584,7 +597,7 @@ fn ordered_fast_high<S: FastStop>(
     let mut best = skipped_upper;
     for from in 0..list.len {
         if n_empties >= 12 && env.stop.stopped() {
-            return 0;
+            return ABORTED_SCORE;
         }
         let action = if from + 1 < list.len {
             list.take_best(from)
@@ -601,7 +614,7 @@ fn ordered_fast_high<S: FastStop>(
     }
 
     if n_empties >= 12 && env.stop.stopped() {
-        return 0;
+        return ABORTED_SCORE;
     }
     env.cache.deep.store(slot, board, n_empties, alpha, best);
     best
@@ -692,7 +705,7 @@ fn ordered_fast_boundary_inner<S: FastStop>(
         let score =
             search_child_dispatch(child, n_empties, beta, next_moves, next_presorted, env);
         if env.stop.stopped() {
-            return (0, 64);
+            return (ABORTED_SCORE, 64);
         }
         env.cache.deep.store(slot, board, n_empties, alpha, score);
         return (score, if score >= beta { sq as u8 } else { 64 });
@@ -778,7 +791,7 @@ fn ordered_fast_boundary_inner<S: FastStop>(
             env,
         );
         if env.stop.stopped() {
-            return (0, 64);
+            return (ABORTED_SCORE, 64);
         }
         if score >= beta {
             best = score;
@@ -794,7 +807,7 @@ fn ordered_fast_boundary_inner<S: FastStop>(
 
     for from in 0..list.len {
         if env.stop.stopped() {
-            return (0, 64);
+            return (ABORTED_SCORE, 64);
         }
         let action = if from + 1 < list.len {
             list.take_best(from)
@@ -813,7 +826,7 @@ fn ordered_fast_boundary_inner<S: FastStop>(
             env,
         );
         if env.stop.stopped() {
-            return (0, 64);
+            return (ABORTED_SCORE, 64);
         }
         if score >= beta {
             best = score;
