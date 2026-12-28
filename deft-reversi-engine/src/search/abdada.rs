@@ -421,7 +421,13 @@ impl AncestorStack {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn check_tt_due(&mut self, n_nodes: u64, table: &Table, quality: u8) -> bool {
+    pub(super) fn check_tt_due(
+        &mut self,
+        n_nodes: u64,
+        table: &Table,
+        quality: u8,
+        selective_events: &mut u64,
+    ) -> bool {
         let interval = if self.len >= DEEP_STACK_THRESHOLD {
             ANCESTOR_CHECK_INTERVAL * 2
         } else {
@@ -440,23 +446,61 @@ impl AncestorStack {
             {
                 let lower = i32::from(tt.lower);
                 let upper = i32::from(tt.upper);
-                if upper <= entry.alpha {
-                    self.unwind = Some(UnwindReason::Ancestor {
-                        mark: AncestorMark::from_index(i),
-                        score: upper,
-                    });
-                    return true;
+                let score = if upper <= entry.alpha {
+                    upper
+                } else if lower >= entry.beta || lower == upper {
+                    lower
+                } else {
+                    continue;
+                };
+                // 巻き戻しで使った選択探索の境界を、親が完全読みの結果として保存しないようにします。
+                if tt.quality != 0 {
+                    *selective_events += 1;
                 }
-                if lower >= entry.beta || lower == upper {
-                    self.unwind = Some(UnwindReason::Ancestor {
-                        mark: AncestorMark::from_index(i),
-                        score: lower,
-                    });
-                    return true;
-                }
+                self.unwind = Some(UnwindReason::Ancestor {
+                    mark: AncestorMark::from_index(i),
+                    score,
+                });
+                return true;
             }
         }
         false
+    }
+}
+
+#[test]
+fn ancestor_cutoff_tracks_selective_bounds() {
+    for (quality, lower, upper, expected) in [
+        (1, -64, -2, Some(-2)),
+        (1, 2, 64, Some(2)),
+        (0, 2, 64, Some(2)),
+        (1, -2, 2, None),
+    ] {
+        let table = Table::new(1).unwrap();
+        let (idx, sig) = table.slot(Board::new());
+        table.store_slot(
+            idx,
+            sig,
+            Entry {
+                lower,
+                upper,
+                depth: 18,
+                quality,
+                best: 64,
+                second: 64,
+                generation: 1,
+                exact_mode: true,
+            },
+        );
+        let mut stack = AncestorStack::default();
+        let mark = stack.push(idx, sig, 18, 0, 1);
+        let mut events = 0;
+        assert_eq!(
+            stack.check_tt_due(ANCESTOR_CHECK_INTERVAL, &table, 1, &mut events),
+            expected.is_some()
+        );
+        assert_eq!(stack.pop(mark), expected);
+        assert_eq!(events, u64::from(quality != 0 && expected.is_some()));
     }
 }
 

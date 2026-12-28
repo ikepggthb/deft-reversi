@@ -175,11 +175,12 @@ impl Context {
     #[cold]
     #[inline(never)]
     fn check_abdada_unwind(&mut self, quality: u8) -> bool {
-        if self
-            .abdada
-            .ancestors
-            .check_tt_due(self.stats.nodes, &self.runtime.table, quality)
-        {
+        if self.abdada.ancestors.check_tt_due(
+            self.stats.nodes,
+            &self.runtime.table,
+            quality,
+            &mut self.selective_events,
+        ) {
             return true;
         }
         if let Some(target) = self.abdada.speculation
@@ -2754,15 +2755,22 @@ impl Context {
             return Ok(None);
         };
         self.stats.probcut_tries += 1;
-        // 深い完全読み（25 空き以上）の準備段階 99% では保守的な Level4 橋渡しを掛け、
-        // ProbCut 無しの厳密部分木を quality=0 で TT へ先行昇格させて本探索（Full）の再探索を抑えます。
+        // 空き 25 マス以上からの完全読みでは、直前の 99% 探索で ProbCut を控えます。
         let l4_bridge = exact
             && self.runtime.exact_preparation
             && quality == Selectivity::Percent99.quality()
             && self.runtime.exact_leaf_max > super::endgame::LOCAL_END_MAX;
         let l4_mult = if l4_bridge {
             let delta = f64::from(empties) - 20.0;
-            let slope = if delta > 0.0 { 0.095 } else { 0.045 };
+            // ABDADA では深い部分木の再探索が複数スレッドに及ぶため、
+            // 空き 20 マス超で判定の余裕幅を広げ、共有置換表に厳密な上下界を残します。
+            let slope = if delta <= 0.0 {
+                0.045
+            } else if self.abdada.active {
+                0.15
+            } else {
+                0.095
+            };
             let factor = (1.0 + slope * delta).max(0.25);
             1.5 * factor
         } else {
