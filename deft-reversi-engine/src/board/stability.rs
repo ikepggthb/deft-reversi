@@ -38,8 +38,9 @@ pub(crate) fn null_window_upper(board: Board, alpha: i32) -> Option<i32> {
 /// 空きマス数 `empties` が既知（または定数）な場合の高速な確定石上界枝刈り判定です。
 #[inline(always)]
 pub(crate) fn null_window_upper_with_empties(board: Board, empties: u8, alpha: i32) -> Option<i32> {
+    // 値域は 6..=99 のため `i8`（64 バイト＝1 キャッシュライン）に収め、L1 データキャッシュ専有を抑えます。
     #[rustfmt::skip]
-    const THRESHOLD: [i32; 64] = [
+    const THRESHOLD: [i8; 64] = [
         99, 99, 99, 99,  6,  8, 10, 12,
         14, 16, 20, 22, 24, 26, 28, 30,
         32, 34, 36, 38, 40, 42, 44, 46,
@@ -53,7 +54,7 @@ pub(crate) fn null_window_upper_with_empties(board: Board, empties: u8, alpha: i
         return None;
     }
     // SAFETY: 上のチェックにより `empties < 64` が保証されます。
-    let threshold = unsafe { *THRESHOLD.get_unchecked(usize::from(empties)) };
+    let threshold = i32::from(unsafe { *THRESHOLD.get_unchecked(usize::from(empties)) });
     if alpha < threshold {
         return None;
     }

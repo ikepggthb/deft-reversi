@@ -1162,8 +1162,6 @@ impl Context {
         update_child_eval: bool,
         selective: bool,
     ) -> Result<i32, Aborted> {
-        use crate::board::CORNERS;
-
         macro_rules! ensure_st {
             () => {{
                 match state {
@@ -1315,13 +1313,7 @@ impl Context {
             if empties <= LOCAL_END_MAX + 1
                 && (!selective || (self.runtime.exact_preparation && !cut_node))
             {
-                tree::score_fast_ordering(
-                    board,
-                    rem,
-                    second,
-                    tree::ORDERING_TT,
-                    &self.end_cache.history[hist_side],
-                );
+                self.score_fast_ordering(board, rem, second, tree::ORDERING_TT, hist_side)?;
             } else {
                 let skip_eval_ordering = !(selective && !self.runtime.exact_preparation)
                     && !cut_node
@@ -1343,15 +1335,7 @@ impl Context {
                         eval + 10 < alpha
                     });
                 if skip_eval_ordering {
-                    for cand in rem.iter_mut() {
-                        let child = board.after_known_move(cand.square.bit(), cand.flips);
-                        let m = child.get_moves();
-                        let mut ord = -((m.count_ones() + (m & CORNERS).count_ones()) as i32);
-                        if cand.square.index() == second {
-                            ord += 4;
-                        }
-                        cand.ordering = ord;
-                    }
+                    self.score_mobility_only(board, rem, second)?;
                 } else {
                     let st: &EvalState = ensure_st!();
                     for cand in rem.iter_mut() {

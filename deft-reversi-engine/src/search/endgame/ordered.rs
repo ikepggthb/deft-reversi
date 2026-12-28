@@ -1,4 +1,4 @@
-//! 空き 7〜12 マス向けの、ムーブオーダリング付き Null-Window 終盤探索モジュールです。
+//! 空き 7〜15 マス向けの、ムーブオーダリング付き Null-Window 終盤探索モジュールです。
 //!
 //! ## 出典
 //!
@@ -10,6 +10,8 @@ use super::EvalState;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 use super::local_tt::EndgameCache;
 use super::local_tt::board_hash;
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+use super::parity::without_presorted;
 use super::parity::{Empties, odd_quadrants};
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 use super::shallow::shallow_fast;
@@ -58,6 +60,32 @@ impl E12EvalHints {
     }
 }
 
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[inline(always)]
+fn pack_alpha_empties(alpha: i32, n_empties: u8) -> u64 {
+    u64::from(alpha as u32) | (u64::from(n_empties) << 32)
+}
+
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[inline(always)]
+fn unpack_alpha(alpha_n: u64) -> i32 {
+    alpha_n as u32 as i32
+}
+
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[inline(always)]
+fn unpack_empties(alpha_n: u64) -> u8 {
+    (alpha_n >> 32) as u8
+}
+
+/// `ordered_fast_high` のキャッシュ参照と停止検査を 1 本のポインタへ束ね、
+/// System V ABI の 6 整数レジスタ以内に収めるための環境構造体です。
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+struct LeafEnv<'a, S> {
+    cache: &'a mut EndgameCache,
+    stop: &'a S,
+}
+
 /// 空き 12 マスの選択的探索入口専用：`d=1` ProbCut で評価済みのスコアをオーダリングに再利用します。
 /// 子ノード（空き 11 マス以下）は既存の `ordered_fast` をそのまま呼ぶため、完全読みカーネルへの影響はゼロです。
 #[cfg(not(feature = "endgame-pattern-ordering"))]
@@ -70,7 +98,23 @@ pub(in crate::search) fn ordered_fast_with_hints(
     cache: &mut EndgameCache,
     nodes: &mut u64,
 ) -> i32 {
+    cache.shallow.nodes = 0;
+    let score = ordered_fast_with_hints_inner(board, alpha, moves, empties, hints, cache);
+    *nodes += cache.shallow.nodes;
+    score
+}
+
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+fn ordered_fast_with_hints_inner(
+    board: Board,
+    alpha: i32,
+    moves: u64,
+    empties: Empties,
+    hints: &E12EvalHints,
+    cache: &mut EndgameCache,
+) -> i32 {
     let n_empties = empties.count();
+    let presorted = empties.presorted();
     debug_assert_eq!(n_empties, LOCAL_END_MAX);
     let beta = alpha + 1;
 
@@ -86,10 +130,20 @@ pub(in crate::search) fn ordered_fast_with_hints(
     }
 
     if moves.is_power_of_two() {
-        return ordered_fast(board, alpha, moves, empties, cache, nodes);
+        let mut env = LeafEnv {
+            cache,
+            stop: &NeverStop,
+        };
+        return ordered_fast_high(
+            board,
+            pack_alpha_empties(alpha, n_empties),
+            moves,
+            presorted,
+            &mut env,
+        );
     }
 
-    let mut list = SmallMoveList::new();
+    let mut list = SmallMoveList::<{ MAX_LOCAL_END as usize }>::new();
     if !list.generate(board, moves) {
         return 64;
     }
@@ -126,12 +180,17 @@ pub(in crate::search) fn ordered_fast_with_hints(
     if list.len == 1 {
         let mut action = unsafe { list.items.get_unchecked(0).assume_init() };
         action.next_moves = action.child.get_moves();
-        let score = search_ordered_child(action, n_empties, beta, empties, cache, nodes);
+        let mut env = LeafEnv {
+            cache,
+            stop: &NeverStop,
+        };
+        let score = search_ordered_child_high(action, n_empties, beta, presorted, &mut env);
         let final_score = score.max(skipped_upper);
-        cache.deep.store(slot, board, n_empties, alpha, final_score);
+        env.cache.deep.store(slot, board, n_empties, alpha, final_score);
         return final_score;
     }
 
+    cache.shallow.nodes += list.len as u64;
     let use_hints = hints.complete;
     for mv in list.as_mut_slice() {
         let next_moves = mv.child.get_moves();
@@ -144,6 +203,10 @@ pub(in crate::search) fn ordered_fast_with_hints(
         mv.ordering = ord;
     }
 
+    let mut env = LeafEnv {
+        cache,
+        stop: &NeverStop,
+    };
     let mut best = skipped_upper;
     for from in 0..list.len {
         let action = if from + 1 < list.len {
@@ -151,7 +214,7 @@ pub(in crate::search) fn ordered_fast_with_hints(
         } else {
             unsafe { list.items.get_unchecked(from).assume_init() }
         };
-        let score = search_ordered_child(action, n_empties, beta, empties, cache, nodes);
+        let score = search_ordered_child_high(action, n_empties, beta, presorted, &mut env);
         if score >= beta {
             best = score;
             break;
@@ -159,7 +222,7 @@ pub(in crate::search) fn ordered_fast_with_hints(
         best = best.max(score);
     }
 
-    cache.deep.store(slot, board, n_empties, alpha, best);
+    env.cache.deep.store(slot, board, n_empties, alpha, best);
     best
 }
 
@@ -207,6 +270,45 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
 ) -> i32 {
     let n_empties = empties.count();
     debug_assert!((7..=MAX_LOCAL_END).contains(&n_empties));
+    cache.shallow.nodes = 0;
+    let score = if n_empties <= 10 {
+        ordered_fast_low(
+            board,
+            pack_alpha_empties(alpha, n_empties),
+            moves,
+            empties.presorted(),
+            cache,
+        )
+    } else {
+        let mut env = LeafEnv { cache, stop };
+        ordered_fast_high(
+            board,
+            pack_alpha_empties(alpha, n_empties),
+            moves,
+            empties.presorted(),
+            &mut env,
+        )
+    };
+    *nodes += cache.shallow.nodes;
+    score
+}
+
+/// 空き 7〜10 マス専用の非ジェネリック 6 整数レジスタ ABI カーネルです。
+/// - 2 パス（`SmallMoveList::generate` → `get_moves` + オーダリング）を維持して AVX2 YMM スピルを防ぎます。
+/// - `FastStop` を排除して単一実体に保ち、`e >= 11` ETC や `e >= 12` 停止判定の分岐を省きます。
+/// - 引数を 6 整数レジスタ（`board(2), alpha_n, moves, presorted, cache`）に収め、再帰時のスタック退避をゼロにします。
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[inline(never)]
+fn ordered_fast_low(
+    board: Board,
+    alpha_n: u64,
+    moves: u64,
+    presorted: u64,
+    cache: &mut EndgameCache,
+) -> i32 {
+    let alpha = unpack_alpha(alpha_n);
+    let n_empties = unpack_empties(alpha_n);
+    debug_assert!((7..=10).contains(&n_empties));
     debug_assert_eq!(board.empty_count(), n_empties);
     let beta = alpha + 1;
 
@@ -216,8 +318,14 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
         if next_moves == 0 {
             return board.final_score();
         }
-        *nodes += 1;
-        return -ordered_fast_stop(passed, -beta, next_moves, empties, cache, nodes, stop);
+        cache.shallow.nodes += 1;
+        return -ordered_fast_low(
+            passed,
+            pack_alpha_empties(-beta, n_empties),
+            next_moves,
+            presorted,
+            cache,
+        );
     }
 
     let slot = cache.deep.slot(board_hash(board), n_empties);
@@ -239,90 +347,30 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
         } else {
             let child = board.after_known_move(moves, flips);
             let next_moves = child.get_moves();
-            let next_empties = empties.without(sq);
-            *nodes += 1;
-            if n_empties == 7 {
-                -shallow_fast::<6>(
-                    child,
-                    -beta,
-                    next_moves,
-                    next_empties,
-                    &mut cache.shallow,
-                    nodes,
-                )
-            } else {
-                -ordered_fast_stop(child, -beta, next_moves, next_empties, cache, nodes, stop)
-            }
+            search_ordered_child_low(
+                child,
+                next_moves,
+                sq,
+                n_empties,
+                beta,
+                pack_alpha_empties(-beta, n_empties - 1),
+                presorted,
+                cache,
+            )
         };
-        if n_empties >= 12 && stop.stopped() {
-            return 0;
-        }
         cache.deep.store(slot, board, n_empties, alpha, score);
         return score;
     }
 
-    let mut list = SmallMoveList::new();
+    let mut list = SmallMoveList::<10>::new();
     if !list.generate(board, moves) {
         return 64;
     }
 
-    // 空き 11〜15 マスでは子局面（10〜14 マス）を専用の上位 Deep キャッシュで事前照会（ETC）します。
-    // fail-high なら即座に親へも格納して返し、fail-low が確定した子手は候補リストから除外して
-    // 合法手生成・オーダリング・再帰の無駄を省きます。
-    let mut skipped_upper = -65;
-    if n_empties >= 11 {
-        let mut write = 0usize;
-        let len = list.len;
-        for i in 0..len {
-            // SAFETY: `0..len` は `generate` により初期化済みです。
-            let mv = unsafe { list.items.get_unchecked(i).assume_init() };
-            let child_slot = cache.deep.slot(board_hash(mv.child), n_empties - 1);
-            if let Some(child_score) = cache.deep.probe(child_slot, mv.child, -beta) {
-                let score = -child_score;
-                if score >= beta {
-                    cache.deep.store(slot, board, n_empties, alpha, score);
-                    return score;
-                }
-                skipped_upper = skipped_upper.max(score);
-                continue;
-            }
-            if write != i {
-                // SAFETY: `write < i < len` は有効範囲内です。
-                unsafe {
-                    list.items.get_unchecked_mut(write).write(mv);
-                }
-            }
-            write += 1;
-        }
-        list.len = write;
-        if write == 0 {
-            cache
-                .deep
-                .store(slot, board, n_empties, alpha, skipped_upper);
-            return skipped_upper;
-        }
-    }
+    list.evaluate_moves(&mut cache.shallow.nodes);
 
-    if list.len == 1 {
-        // SAFETY: `list.len == 1` のため先頭は初期化済みです。
-        let mut action = unsafe { list.items.get_unchecked(0).assume_init() };
-        action.next_moves = action.child.get_moves();
-        let score = search_ordered_child_stop(action, n_empties, beta, empties, cache, nodes, stop);
-        if n_empties >= 12 && stop.stopped() {
-            return 0;
-        }
-        let final_score = score.max(skipped_upper);
-        cache.deep.store(slot, board, n_empties, alpha, final_score);
-        return final_score;
-    }
-
-    for mv in list.as_mut_slice() {
-        let next_moves = mv.child.get_moves();
-        mv.next_moves = next_moves;
-        mv.ordering = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
-    }
-
-    let mut best = skipped_upper;
+    let mut best = -65;
+    let next_alpha_n = pack_alpha_empties(-beta, n_empties - 1);
     if list.len == 2 {
         let s = list.as_slice();
         let (first, second) = if s[0].ordering >= s[1].ordering {
@@ -331,11 +379,16 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
             (s[1], s[0])
         };
         for action in [first, second] {
-            if n_empties >= 12 && stop.stopped() {
-                return 0;
-            }
-            let score =
-                search_ordered_child_stop(action, n_empties, beta, empties, cache, nodes, stop);
+            let score = search_ordered_child_low(
+                action.child,
+                action.next_moves,
+                usize::from(action.square),
+                n_empties,
+                beta,
+                next_alpha_n,
+                presorted,
+                cache,
+            );
             if score >= beta {
                 best = score;
                 break;
@@ -344,17 +397,22 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
         }
     } else {
         for from in 0..list.len {
-            if n_empties >= 12 && stop.stopped() {
-                return 0;
-            }
             let action = if from + 1 < list.len {
                 list.take_best(from)
             } else {
                 // SAFETY: `from == list.len - 1` は初期化済みです。
                 unsafe { list.items.get_unchecked(from).assume_init() }
             };
-            let score =
-                search_ordered_child_stop(action, n_empties, beta, empties, cache, nodes, stop);
+            let score = search_ordered_child_low(
+                action.child,
+                action.next_moves,
+                usize::from(action.square),
+                n_empties,
+                beta,
+                next_alpha_n,
+                presorted,
+                cache,
+            );
             if score >= beta {
                 best = score;
                 break;
@@ -363,10 +421,189 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
         }
     }
 
-    if n_empties >= 12 && stop.stopped() {
+    cache.deep.store(slot, board, n_empties, alpha, best);
+    best
+}
+
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn search_ordered_child_low(
+    child: Board,
+    next_moves: u64,
+    sq: usize,
+    n_empties: u8,
+    beta: i32,
+    next_alpha_n: u64,
+    presorted: u64,
+    cache: &mut EndgameCache,
+) -> i32 {
+    let next_presorted = without_presorted(presorted, sq);
+    cache.shallow.nodes += 1;
+    if n_empties == 7 {
+        -shallow_fast::<6>(child, -beta, next_moves, next_presorted, &mut cache.shallow)
+    } else {
+        -ordered_fast_low(child, next_alpha_n, next_moves, next_presorted, cache)
+    }
+}
+
+/// 空き 11〜15 マス専用の 6 整数レジスタ ABI カーネルです（ETC・停止検査付き）。
+/// 空き 10 マスへ降りた瞬間に非ジェネリックの [`ordered_fast_low`] へ切り替えます。
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[inline(never)]
+fn ordered_fast_high<S: FastStop>(
+    board: Board,
+    alpha_n: u64,
+    moves: u64,
+    presorted: u64,
+    env: &mut LeafEnv<'_, S>,
+) -> i32 {
+    let alpha = unpack_alpha(alpha_n);
+    let n_empties = unpack_empties(alpha_n);
+    debug_assert!((11..=MAX_LOCAL_END).contains(&n_empties));
+    debug_assert_eq!(board.empty_count(), n_empties);
+    let beta = alpha + 1;
+
+    if moves == 0 {
+        let passed = board.board_after_pass();
+        let next_moves = passed.get_moves();
+        if next_moves == 0 {
+            return board.final_score();
+        }
+        env.cache.shallow.nodes += 1;
+        return -ordered_fast_high(
+            passed,
+            pack_alpha_empties(-beta, n_empties),
+            next_moves,
+            presorted,
+            env,
+        );
+    }
+
+    let slot = env.cache.deep.slot_hi(board_hash(board));
+    if let Some(score) = env.cache.deep.probe(slot, board, alpha) {
+        return score;
+    }
+
+    if let Some(score) =
+        crate::board::stability::null_window_upper_with_empties(board, n_empties, alpha)
+    {
+        return score;
+    }
+
+    if moves.is_power_of_two() {
+        let sq = moves.trailing_zeros() as usize;
+        let flips = flip_square(sq, board.player_bits(), board.opponent_bits());
+        let score = if flips == board.opponent_bits() {
+            64
+        } else {
+            let child = board.after_known_move(moves, flips);
+            let next_moves = child.get_moves();
+            let next_presorted = without_presorted(presorted, sq);
+            env.cache.shallow.nodes += 1;
+            if n_empties == 11 {
+                -ordered_fast_low(
+                    child,
+                    pack_alpha_empties(-beta, 10),
+                    next_moves,
+                    next_presorted,
+                    env.cache,
+                )
+            } else {
+                -ordered_fast_high(
+                    child,
+                    pack_alpha_empties(-beta, n_empties - 1),
+                    next_moves,
+                    next_presorted,
+                    env,
+                )
+            }
+        };
+        if n_empties >= 12 && env.stop.stopped() {
+            return 0;
+        }
+        env.cache.deep.store(slot, board, n_empties, alpha, score);
+        return score;
+    }
+
+    let mut list = SmallMoveList::<{ MAX_LOCAL_END as usize }>::new();
+    if !list.generate(board, moves) {
+        return 64;
+    }
+
+    // 空き 11〜15 マスでは子局面（10〜14 マス）を専用の上位 Deep キャッシュで事前照会（ETC）します。
+    let mut skipped_upper = -65;
+    let mut write = 0usize;
+    let len = list.len;
+    for i in 0..len {
+        // SAFETY: `0..len` は `generate` により初期化済みです。
+        let mv = unsafe { list.items.get_unchecked(i).assume_init() };
+        let child_slot = env.cache.deep.slot_hi(board_hash(mv.child));
+        if let Some(child_score) = env.cache.deep.probe(child_slot, mv.child, -beta) {
+            let score = -child_score;
+            if score >= beta {
+                env.cache.deep.store(slot, board, n_empties, alpha, score);
+                return score;
+            }
+            skipped_upper = skipped_upper.max(score);
+            continue;
+        }
+        if write != i {
+            // SAFETY: `write < i < len` は有効範囲内です。
+            unsafe {
+                list.items.get_unchecked_mut(write).write(mv);
+            }
+        }
+        write += 1;
+    }
+    list.len = write;
+    if write == 0 {
+        env.cache
+            .deep
+            .store(slot, board, n_empties, alpha, skipped_upper);
+        return skipped_upper;
+    }
+
+    if list.len == 1 {
+        // SAFETY: `list.len == 1` のため先頭は初期化済みです。
+        let mut action = unsafe { list.items.get_unchecked(0).assume_init() };
+        action.next_moves = action.child.get_moves();
+        let score = search_ordered_child_high(action, n_empties, beta, presorted, env);
+        if n_empties >= 12 && env.stop.stopped() {
+            return 0;
+        }
+        let final_score = score.max(skipped_upper);
+        env.cache
+            .deep
+            .store(slot, board, n_empties, alpha, final_score);
+        return final_score;
+    }
+
+    list.evaluate_moves(&mut env.cache.shallow.nodes);
+
+    let mut best = skipped_upper;
+    for from in 0..list.len {
+        if n_empties >= 12 && env.stop.stopped() {
+            return 0;
+        }
+        let action = if from + 1 < list.len {
+            list.take_best(from)
+        } else {
+            // SAFETY: `from == list.len - 1` は初期化済みです。
+            unsafe { list.items.get_unchecked(from).assume_init() }
+        };
+        let score = search_ordered_child_high(action, n_empties, beta, presorted, env);
+        if score >= beta {
+            best = score;
+            break;
+        }
+        best = best.max(score);
+    }
+
+    if n_empties >= 12 && env.stop.stopped() {
         return 0;
     }
-    cache.deep.store(slot, board, n_empties, alpha, best);
+    env.cache.deep.store(slot, board, n_empties, alpha, best);
     best
 }
 
@@ -374,7 +611,6 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
 /// 共有 TT の最善手 `tt_move` があれば候補リスト生成前に最優先で試し、
 /// ベータカットを起こした手（なければ `64`）を `(score, best_sq)` で返します。
 #[cfg(not(feature = "endgame-pattern-ordering"))]
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
     board: Board,
@@ -386,7 +622,25 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
     nodes: &mut u64,
     stop: &S,
 ) -> (i32, u8) {
+    cache.shallow.nodes = 0;
+    let mut env = LeafEnv { cache, stop };
+    let res = ordered_fast_boundary_inner(board, alpha, moves, empties, tt_move, &mut env);
+    *nodes += env.cache.shallow.nodes;
+    res
+}
+
+#[cfg(not(feature = "endgame-pattern-ordering"))]
+#[inline(never)]
+fn ordered_fast_boundary_inner<S: FastStop>(
+    board: Board,
+    alpha: i32,
+    moves: u64,
+    empties: Empties,
+    tt_move: u8,
+    env: &mut LeafEnv<'_, S>,
+) -> (i32, u8) {
     let n_empties = empties.count();
+    let presorted = empties.presorted();
     debug_assert!((7..=MAX_LOCAL_END).contains(&n_empties));
     debug_assert_eq!(board.empty_count(), n_empties);
     let beta = alpha + 1;
@@ -397,14 +651,28 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         if next_moves == 0 {
             return (board.final_score(), 64);
         }
-        *nodes += 1;
-        return (
-            -ordered_fast_stop(passed, -beta, next_moves, empties, cache, nodes, stop),
-            64,
-        );
+        env.cache.shallow.nodes += 1;
+        let score = if n_empties <= 10 {
+            -ordered_fast_low(
+                passed,
+                pack_alpha_empties(-beta, n_empties),
+                next_moves,
+                presorted,
+                env.cache,
+            )
+        } else {
+            -ordered_fast_high(
+                passed,
+                pack_alpha_empties(-beta, n_empties),
+                next_moves,
+                presorted,
+                env,
+            )
+        };
+        return (score, 64);
     }
 
-    let slot = cache.deep.slot(board_hash(board), n_empties);
+    let slot = env.cache.deep.slot(board_hash(board), n_empties);
     if let Some(score) =
         crate::board::stability::null_window_upper_with_empties(board, n_empties, alpha)
     {
@@ -419,24 +687,14 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         }
         let child = board.after_known_move(moves, flips);
         let next_moves = child.get_moves();
-        let next_empties = empties.without(sq);
-        *nodes += 1;
-        let score = if n_empties == 7 {
-            -shallow_fast::<6>(
-                child,
-                -beta,
-                next_moves,
-                next_empties,
-                &mut cache.shallow,
-                nodes,
-            )
-        } else {
-            -ordered_fast_stop(child, -beta, next_moves, next_empties, cache, nodes, stop)
-        };
-        if stop.stopped() {
+        let next_presorted = without_presorted(presorted, sq);
+        env.cache.shallow.nodes += 1;
+        let score =
+            search_child_dispatch(child, n_empties, beta, next_moves, next_presorted, env);
+        if env.stop.stopped() {
             return (0, 64);
         }
-        cache.deep.store(slot, board, n_empties, alpha, score);
+        env.cache.deep.store(slot, board, n_empties, alpha, score);
         return (score, if score >= beta { sq as u8 } else { 64 });
     }
 
@@ -452,25 +710,15 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
             }
             let child = board.after_known_move(bit, flips);
             let next_moves = child.get_moves();
-            let next_empties = empties.without(usize::from(tt_move));
-            *nodes += 1;
-            let score = if n_empties == 7 {
-                -shallow_fast::<6>(
-                    child,
-                    -beta,
-                    next_moves,
-                    next_empties,
-                    &mut cache.shallow,
-                    nodes,
-                )
-            } else {
-                -ordered_fast_stop(child, -beta, next_moves, next_empties, cache, nodes, stop)
-            };
-            if stop.stopped() {
+            let next_presorted = without_presorted(presorted, usize::from(tt_move));
+            env.cache.shallow.nodes += 1;
+            let score =
+                search_child_dispatch(child, n_empties, beta, next_moves, next_presorted, env);
+            if env.stop.stopped() {
                 return (0, 64);
             }
             if score >= beta {
-                cache.deep.store(slot, board, n_empties, alpha, score);
+                env.cache.deep.store(slot, board, n_empties, alpha, score);
                 return (score, tt_move);
             }
             best = score;
@@ -478,7 +726,7 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         }
     }
 
-    let mut list = SmallMoveList::new();
+    let mut list = SmallMoveList::<{ MAX_LOCAL_END as usize }>::new();
     if !list.generate(board, rem_moves) {
         return (64, 64);
     }
@@ -489,11 +737,11 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         for i in 0..len {
             // SAFETY: `0..len` は `generate` により初期化済みです。
             let mv = unsafe { list.items.get_unchecked(i).assume_init() };
-            let child_slot = cache.deep.slot(board_hash(mv.child), n_empties - 1);
-            if let Some(child_score) = cache.deep.probe(child_slot, mv.child, -beta) {
+            let child_slot = env.cache.deep.slot_hi(board_hash(mv.child));
+            if let Some(child_score) = env.cache.deep.probe(child_slot, mv.child, -beta) {
                 let score = -child_score;
                 if score >= beta {
-                    cache.deep.store(slot, board, n_empties, alpha, score);
+                    env.cache.deep.store(slot, board, n_empties, alpha, score);
                     return (score, mv.square);
                 }
                 best = best.max(score);
@@ -509,7 +757,7 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         }
         list.len = write;
         if write == 0 {
-            cache.deep.store(slot, board, n_empties, alpha, best);
+            env.cache.deep.store(slot, board, n_empties, alpha, best);
             return (best, 64);
         }
     }
@@ -519,8 +767,17 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         // SAFETY: `list.len == 1` のため先頭は初期化済みです。
         let mut action = unsafe { list.items.get_unchecked(0).assume_init() };
         action.next_moves = action.child.get_moves();
-        let score = search_ordered_child_stop(action, n_empties, beta, empties, cache, nodes, stop);
-        if stop.stopped() {
+        let next_presorted = without_presorted(presorted, usize::from(action.square));
+        env.cache.shallow.nodes += 1;
+        let score = search_child_dispatch(
+            action.child,
+            n_empties,
+            beta,
+            action.next_moves,
+            next_presorted,
+            env,
+        );
+        if env.stop.stopped() {
             return (0, 64);
         }
         if score >= beta {
@@ -529,18 +786,14 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         } else {
             best = best.max(score);
         }
-        cache.deep.store(slot, board, n_empties, alpha, best);
+        env.cache.deep.store(slot, board, n_empties, alpha, best);
         return (best, best_sq);
     }
 
-    for mv in list.as_mut_slice() {
-        let next_moves = mv.child.get_moves();
-        mv.next_moves = next_moves;
-        mv.ordering = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
-    }
+    list.evaluate_moves(&mut env.cache.shallow.nodes);
 
     for from in 0..list.len {
-        if stop.stopped() {
+        if env.stop.stopped() {
             return (0, 64);
         }
         let action = if from + 1 < list.len {
@@ -549,8 +802,17 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
             // SAFETY: `from == list.len - 1` は初期化済みです。
             unsafe { list.items.get_unchecked(from).assume_init() }
         };
-        let score = search_ordered_child_stop(action, n_empties, beta, empties, cache, nodes, stop);
-        if stop.stopped() {
+        let next_presorted = without_presorted(presorted, usize::from(action.square));
+        env.cache.shallow.nodes += 1;
+        let score = search_child_dispatch(
+            action.child,
+            n_empties,
+            beta,
+            action.next_moves,
+            next_presorted,
+            env,
+        );
+        if env.stop.stopped() {
             return (0, 64);
         }
         if score >= beta {
@@ -561,54 +823,73 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
         best = best.max(score);
     }
 
-    cache.deep.store(slot, board, n_empties, alpha, best);
+    env.cache.deep.store(slot, board, n_empties, alpha, best);
     (best, best_sq)
 }
 
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(always)]
-fn search_ordered_child(
+fn search_ordered_child_high<S: FastStop>(
     action: EndMove,
     n_empties: u8,
     beta: i32,
-    empties: Empties,
-    cache: &mut EndgameCache,
-    nodes: &mut u64,
+    presorted: u64,
+    env: &mut LeafEnv<'_, S>,
 ) -> i32 {
-    search_ordered_child_stop(action, n_empties, beta, empties, cache, nodes, &NeverStop)
+    let next_presorted = without_presorted(presorted, usize::from(action.square));
+    env.cache.shallow.nodes += 1;
+    if n_empties == 11 {
+        -ordered_fast_low(
+            action.child,
+            pack_alpha_empties(-beta, 10),
+            action.next_moves,
+            next_presorted,
+            env.cache,
+        )
+    } else {
+        -ordered_fast_high(
+            action.child,
+            pack_alpha_empties(-beta, n_empties - 1),
+            action.next_moves,
+            next_presorted,
+            env,
+        )
+    }
 }
 
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(always)]
-fn search_ordered_child_stop<S: FastStop>(
-    action: EndMove,
+fn search_child_dispatch<S: FastStop>(
+    child: Board,
     n_empties: u8,
     beta: i32,
-    empties: Empties,
-    cache: &mut EndgameCache,
-    nodes: &mut u64,
-    stop: &S,
+    next_moves: u64,
+    next_presorted: u64,
+    env: &mut LeafEnv<'_, S>,
 ) -> i32 {
-    let next_empties = empties.without(usize::from(action.square));
-    *nodes += 1;
     if n_empties == 7 {
         -shallow_fast::<6>(
-            action.child,
+            child,
             -beta,
-            action.next_moves,
-            next_empties,
-            &mut cache.shallow,
-            nodes,
+            next_moves,
+            next_presorted,
+            &mut env.cache.shallow,
+        )
+    } else if n_empties <= 11 {
+        -ordered_fast_low(
+            child,
+            pack_alpha_empties(-beta, n_empties - 1),
+            next_moves,
+            next_presorted,
+            env.cache,
         )
     } else {
-        -ordered_fast_stop(
-            action.child,
-            -beta,
-            action.next_moves,
-            next_empties,
-            cache,
-            nodes,
-            stop,
+        -ordered_fast_high(
+            child,
+            pack_alpha_empties(-beta, n_empties - 1),
+            next_moves,
+            next_presorted,
+            env,
         )
     }
 }
@@ -680,7 +961,7 @@ impl Context {
             return Ok(score);
         }
 
-        let mut list = SmallMoveList::new();
+        let mut list = SmallMoveList::<{ MAX_LOCAL_END as usize }>::new();
         if !list.generate(board, moves) {
             self.stats.leaves += 1;
             self.end_cache.deep.store(slot, board, n_empties, alpha, 64);
@@ -714,6 +995,7 @@ impl Context {
             None
         };
 
+        self.count_work(list.len as u64)?;
         for mv in list.as_mut_slice() {
             let next_moves = mv.child.get_moves();
             mv.next_moves = next_moves;
@@ -794,8 +1076,9 @@ pub(in crate::search) fn endgame_ordering(child: Board, legal: u64, bit: u64, _o
 
 #[inline(always)]
 pub(in crate::search) fn endgame_ordering_sq(child: Board, legal: u64, sq: usize) -> i32 {
+    // 値域は 0..=18 のため `u8`（64 バイト＝1 キャッシュライン）に収め、L1 データキャッシュ専有を抑えます。
     #[rustfmt::skip]
-    const SQUARE_VALUE: [i32; 64] = [
+    const SQUARE_VALUE: [u8; 64] = [
         18,  4, 16, 12, 12, 16,  4, 18,
          4,  2,  6,  8,  8,  6,  2,  4,
         16,  6, 14, 10, 10, 14,  6, 16,
@@ -814,7 +1097,7 @@ pub(in crate::search) fn endgame_ordering_sq(child: Board, legal: u64, sq: usize
             | ((mover & 0x8100000000000000) >> 8)
             | CORNERS);
     // SAFETY: `sq < 64` が常に成り立ちます。
-    let sq_value = unsafe { *SQUARE_VALUE.get_unchecked(sq) };
+    let sq_value = i32::from(unsafe { *SQUARE_VALUE.get_unchecked(sq) });
     (36 - mobility) * 16384 + corner.count_ones() as i32 * 2048 + sq_value * 128
 }
 
@@ -827,17 +1110,17 @@ pub(super) struct EndMove {
     square: u8,
 }
 
-/// ゼロ初期化コストを省いた空き `MAX_LOCAL_END` マス以下専用の固定長候補手リストです。
-struct SmallMoveList {
-    items: [MaybeUninit<EndMove>; MAX_LOCAL_END as usize],
+/// ゼロ初期化コストを省いた空き `CAP` マス以下専用の固定長候補手リストです。
+struct SmallMoveList<const CAP: usize = { MAX_LOCAL_END as usize }> {
+    items: [MaybeUninit<EndMove>; CAP],
     len: usize,
 }
 
-impl SmallMoveList {
+impl<const CAP: usize> SmallMoveList<CAP> {
     #[inline(always)]
     fn new() -> Self {
         Self {
-            items: [const { MaybeUninit::uninit() }; MAX_LOCAL_END as usize],
+            items: [const { MaybeUninit::uninit() }; CAP],
             len: 0,
         }
     }
@@ -856,8 +1139,8 @@ impl SmallMoveList {
             if flips == opponent {
                 return false;
             }
-            debug_assert!(self.len < MAX_LOCAL_END as usize);
-            // SAFETY: 空きマスは最大 `MAX_LOCAL_END` 個のため、合法手数も必ず収まります。
+            debug_assert!(self.len < CAP);
+            // SAFETY: 空きマスは最大 `CAP` 個のため、合法手数も必ず収まります。
             unsafe {
                 self.items.get_unchecked_mut(self.len).write(EndMove {
                     child: board.after_known_move(bit, flips),
@@ -881,6 +1164,17 @@ impl SmallMoveList {
     fn as_mut_slice(&mut self) -> &mut [EndMove] {
         // SAFETY: `0..self.len` は初期化済みです。
         unsafe { std::slice::from_raw_parts_mut(self.items.as_mut_ptr().cast(), self.len) }
+    }
+
+    /// 全候補手の合法手マスクと高速終盤オーダリングスコアを計算し、評価した候補手数をノード数へ計上します。
+    #[inline(always)]
+    fn evaluate_moves(&mut self, nodes: &mut u64) {
+        *nodes += self.len as u64;
+        for mv in self.as_mut_slice() {
+            let next_moves = mv.child.get_moves();
+            mv.next_moves = next_moves;
+            mv.ordering = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
+        }
     }
 
     /// `from..self.len` の中で最もオーダリングスコアが高い候補手を取り出し、`from` 位置の要素で埋めます。

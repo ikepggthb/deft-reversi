@@ -75,6 +75,11 @@ impl Empties {
         self.count
     }
 
+    #[inline(always)]
+    pub(super) fn presorted(self) -> u64 {
+        self.presorted
+    }
+
     /// マス `sq`（0..63）を空きマス集合から取り除いた新しい [`Empties`] を返します。
     #[inline(always)]
     pub(in crate::search) fn without(self, sq: usize) -> Self {
@@ -88,30 +93,35 @@ impl Empties {
             count: self.count - 1,
         }
     }
-
-    /// 事前ソート順で先頭 4 マスを取り出します（空き 4 マス用）。
-    #[inline(always)]
-    pub(super) fn first4(self) -> (usize, usize, usize, usize) {
-        debug_assert!(self.count >= 4);
-        let mut p = self.presorted;
-        // SAFETY: `p` の立っているビット位置は 0..64 の範囲内です。
-        unsafe {
-            let sq1 = *PRESORTED.get_unchecked(p.trailing_zeros() as usize) as usize;
-            p &= p - 1;
-            let sq2 = *PRESORTED.get_unchecked(p.trailing_zeros() as usize) as usize;
-            p &= p - 1;
-            let sq3 = *PRESORTED.get_unchecked(p.trailing_zeros() as usize) as usize;
-            p &= p - 1;
-            let sq4 = *PRESORTED.get_unchecked(p.trailing_zeros() as usize) as usize;
-            (sq1, sq2, sq3, sq4)
-        }
-    }
 }
 
-/// 残り 4 空きマスを、奇数空き象限のマスが先頭に来るように（かつ象限内では事前ソート順を保って）並べ替えます。
+/// 事前ソート済み空きマスビット集合からマス `sq`（0..63）を取り除きます。
 #[inline(always)]
-pub(super) fn sort_last4(empties: Empties, odd: u64) -> (usize, usize, usize, usize) {
-    let (sq1, sq2, sq3, sq4) = empties.first4();
+pub(super) fn without_presorted(presorted: u64, sq: usize) -> u64 {
+    debug_assert!(sq < 64);
+    // SAFETY: `sq < 64` です。
+    let idx = unsafe { *PRESORTED_INDEX.get_unchecked(sq) };
+    let bit = 1u64 << idx;
+    debug_assert!(presorted & bit != 0);
+    presorted ^ bit
+}
+
+/// 事前ソート済み空きマスビット集合から先頭 4 マスをパリティ整列して取り出します（空き 4 マス用）。
+#[inline(always)]
+pub(super) fn sort_last4_presorted(presorted: u64, odd: u64) -> (usize, usize, usize, usize) {
+    debug_assert!(presorted.count_ones() >= 4);
+    let mut p = presorted;
+    // SAFETY: `p` の立っているビット位置は 0..64 の範囲内です。
+    let (sq1, sq2, sq3, sq4) = unsafe {
+        let sq1 = *PRESORTED.get_unchecked(p.trailing_zeros() as usize) as usize;
+        p &= p - 1;
+        let sq2 = *PRESORTED.get_unchecked(p.trailing_zeros() as usize) as usize;
+        p &= p - 1;
+        let sq3 = *PRESORTED.get_unchecked(p.trailing_zeros() as usize) as usize;
+        p &= p - 1;
+        let sq4 = *PRESORTED.get_unchecked(p.trailing_zeros() as usize) as usize;
+        (sq1, sq2, sq3, sq4)
+    };
     if odd == 0 {
         return (sq1, sq2, sq3, sq4);
     }
@@ -137,6 +147,13 @@ pub(super) fn sort_last4(empties: Empties, odd: u64) -> (usize, usize, usize, us
     } else {
         (sq1, sq2, sq3, sq4)
     }
+}
+
+/// 残り 4 空きマスを、奇数空き象限のマスが先頭に来るように（かつ象限内では事前ソート順を保って）並べ替えます。
+#[inline(always)]
+pub(super) fn sort_last4(empties: Empties, odd: u64) -> (usize, usize, usize, usize) {
+    debug_assert!(empties.count >= 4);
+    sort_last4_presorted(empties.presorted, odd)
 }
 
 /// 空きマスビットマスク `empty` から、奇数個の空きマスを含む象限すべてのビットを立てたマスクを高速に計算します。

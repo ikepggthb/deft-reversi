@@ -16,13 +16,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// スレッド全体で分け合う Deep キャッシュ（空き 7〜15 マス）の基準容量（バイト）です。
 const TOTAL_DEEP_BYTES: usize = 2 * 1024 * 1024;
-/// スレッド全体で分け合う Shallow キャッシュ（空き 5〜6 マス）の基準容量（バイト）です。
-const TOTAL_SHALLOW_BYTES: usize = 128 * 1024;
+/// スレッド全体で分け合う Shallow キャッシュ（空き 4〜6 マス）の基準容量（バイト）です。
+const TOTAL_SHALLOW_BYTES: usize = 256 * 1024;
 /// 1 スレッドあたりの Deep キャッシュ最小容量（バイト）です。
 const MIN_DEEP_BYTES: usize = 512 * 1024;
 /// 1 スレッドあたりの Shallow キャッシュ最小・最大容量（バイト）です。
-const MIN_SHALLOW_BYTES: usize = 32 * 1024;
-const MAX_SHALLOW_BYTES: usize = 64 * 1024;
+const MIN_SHALLOW_BYTES: usize = 64 * 1024;
+const MAX_SHALLOW_BYTES: usize = 128 * 1024;
 
 /// 盤面 `(player, opponent)` から高速に 64 ビットハッシュを計算します（単一 128 ビット乗算混合）。
 #[inline(always)]
@@ -56,6 +56,69 @@ impl RawEntry {
         lower: LOWER_UNSET,
         upper: UPPER_UNSET,
     };
+
+    /// `ptr` が指すスロットを照会し、`alpha` で枝刈り可能なら確定スコアを返します。
+    ///
+    /// ミス率が高い（75〜85%）ため `player` を単独ロードして不一致なら即座に返すことで、
+    /// 18 バイト構造体が 64 バイトキャッシュラインを跨ぐ場合（28.1%）の不要な 2 回目ロードを避けます。
+    ///
+    /// # Safety
+    /// `ptr` は有効な初期化済み `RawEntry` を指している必要があります。
+    #[inline(always)]
+    unsafe fn probe_ptr(ptr: *const Self, board: Board, alpha: i32) -> Option<i32> {
+        unsafe {
+            if std::ptr::addr_of!((*ptr).player).read_unaligned() != board.player_bits()
+                || std::ptr::addr_of!((*ptr).opponent).read_unaligned() != board.opponent_bits()
+            {
+                return None;
+            }
+            let lower = i32::from(std::ptr::addr_of!((*ptr).lower).read_unaligned());
+            if lower > alpha {
+                return Some(lower);
+            }
+            let upper = i32::from(std::ptr::addr_of!((*ptr).upper).read_unaligned());
+            if upper <= alpha {
+                return Some(upper);
+            }
+            None
+        }
+    }
+
+    /// `ptr` が指すスロットへ Null-Window 探索の結果を格納します。
+    ///
+    /// 同一盤面への追記時は対応する 1 バイト（`lower` または `upper`）だけを更新し、
+    /// 不要な 18 バイト全体の上書きを避けます。
+    ///
+    /// # Safety
+    /// `ptr` は有効な書き込み可能 `RawEntry` を指している必要があります。
+    #[inline(always)]
+    unsafe fn store_ptr(ptr: *mut Self, board: Board, alpha: i32, score: i32) {
+        unsafe {
+            if std::ptr::addr_of!((*ptr).player).read_unaligned() == board.player_bits()
+                && std::ptr::addr_of!((*ptr).opponent).read_unaligned() == board.opponent_bits()
+            {
+                if score > alpha {
+                    let lp = std::ptr::addr_of_mut!((*ptr).lower);
+                    lp.write_unaligned(lp.read_unaligned().max(score as i8));
+                } else {
+                    let up = std::ptr::addr_of_mut!((*ptr).upper);
+                    up.write_unaligned(up.read_unaligned().min(score as i8));
+                }
+            } else {
+                let (lower, upper) = if score > alpha {
+                    (score as i8, UPPER_UNSET)
+                } else {
+                    (LOWER_UNSET, score as i8)
+                };
+                ptr.write(Self {
+                    player: board.player_bits(),
+                    opponent: board.opponent_bits(),
+                    lower,
+                    upper,
+                });
+            }
+        }
+    }
 }
 
 /// 2 MiB 境界アラインメント＋Linux `MADV_HUGEPAGE` で確保した `RawEntry` バッファです。
@@ -216,19 +279,7 @@ impl DeepCache {
     pub(super) fn probe(&self, slot: usize, board: Board, alpha: i32) -> Option<i32> {
         debug_assert!(slot < self.buf.len);
         // SAFETY: `slot` は `self.slot(...)` により常に `0..self.buf.len` の範囲内に収まります。
-        let e = unsafe { *self.buf.as_ptr().add(slot) };
-        if ((e.player ^ board.player_bits()) | (e.opponent ^ board.opponent_bits())) != 0 {
-            return None;
-        }
-        let lower = i32::from(e.lower);
-        if lower > alpha {
-            return Some(lower);
-        }
-        let upper = i32::from(e.upper);
-        if upper <= alpha {
-            return Some(upper);
-        }
-        None
+        unsafe { RawEntry::probe_ptr(self.buf.as_ptr().add(slot), board, alpha) }
     }
 
     #[inline(always)]
@@ -242,30 +293,17 @@ impl DeepCache {
     ) {
         debug_assert!(slot < self.buf.len);
         // SAFETY: `slot` は `self.slot(...)` により常に `0..self.buf.len` の範囲内に収まります。
-        let ptr = unsafe { self.buf.as_mut_ptr().add(slot) };
-        let mut e = unsafe { *ptr };
-        if ((e.player ^ board.player_bits()) | (e.opponent ^ board.opponent_bits())) != 0 {
-            e = RawEntry {
-                player: board.player_bits(),
-                opponent: board.opponent_bits(),
-                lower: LOWER_UNSET,
-                upper: UPPER_UNSET,
-            };
-        }
-        if score > alpha {
-            e.lower = e.lower.max(score as i8);
-        } else {
-            e.upper = e.upper.min(score as i8);
-        }
-        unsafe { *ptr = e };
+        unsafe { RawEntry::store_ptr(self.buf.as_mut_ptr().add(slot), board, alpha, score) }
     }
 }
 
-/// Shallow（空き 5〜6 マス）向けの L2 常駐 1-way ハッシュキャッシュです。
+/// Shallow（空き 4〜6 マス）向けの L2 常駐 1-way ハッシュキャッシュです。
+/// `nodes` カウンタを同居させることで `shallow_fast` / `ordered_fast` の引数を 6 整数レジスタ以内に収めます。
 #[derive(Default)]
 pub(super) struct ShallowCache {
     table: Box<[RawEntry]>,
     mask: usize,
+    pub(super) nodes: u64,
 }
 
 impl ShallowCache {
@@ -287,41 +325,14 @@ impl ShallowCache {
     pub(super) fn probe(&self, slot: usize, board: Board, alpha: i32) -> Option<i32> {
         debug_assert!(slot <= self.mask);
         // SAFETY: `slot` は `self.slot(...)` により常に `0..self.table.len()` の範囲内に収まります。
-        let e = unsafe { *self.table.get_unchecked(slot) };
-        if ((e.player ^ board.player_bits()) | (e.opponent ^ board.opponent_bits())) != 0 {
-            return None;
-        }
-        let lower = i32::from(e.lower);
-        if lower > alpha {
-            return Some(lower);
-        }
-        let upper = i32::from(e.upper);
-        if upper <= alpha {
-            return Some(upper);
-        }
-        None
+        unsafe { RawEntry::probe_ptr(self.table.as_ptr().add(slot), board, alpha) }
     }
 
     #[inline(always)]
     pub(super) fn store(&mut self, slot: usize, board: Board, alpha: i32, score: i32) {
         debug_assert!(slot <= self.mask);
         // SAFETY: `slot` は `self.slot(...)` により常に `0..self.table.len()` の範囲内に収まります。
-        let ptr = unsafe { self.table.as_mut_ptr().add(slot) };
-        let mut e = unsafe { *ptr };
-        if ((e.player ^ board.player_bits()) | (e.opponent ^ board.opponent_bits())) != 0 {
-            e = RawEntry {
-                player: board.player_bits(),
-                opponent: board.opponent_bits(),
-                lower: LOWER_UNSET,
-                upper: UPPER_UNSET,
-            };
-        }
-        if score > alpha {
-            e.lower = e.lower.max(score as i8);
-        } else {
-            e.upper = e.upper.min(score as i8);
-        }
-        unsafe { *ptr = e };
+        unsafe { RawEntry::store_ptr(self.table.as_mut_ptr().add(slot), board, alpha, score) }
     }
 }
 
@@ -745,7 +756,7 @@ impl EndgameCache {
         if !self.deep.is_ready() {
             return None;
         }
-        let slot = self.deep.slot_hi(board_hash(board));
+        let slot = self.deep.slot(board_hash(board), board.empty_count());
         self.deep.probe(slot, board, alpha)
     }
 

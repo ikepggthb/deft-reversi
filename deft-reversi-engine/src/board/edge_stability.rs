@@ -12,7 +12,9 @@ struct Align64<T>(T);
 
 const FILE_A: u64 = 0x0101_0101_0101_0101;
 const FILE_H: u64 = 0x8080_8080_8080_8080;
+#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
 const FILE_A_INNER: u64 = 0x0001_0101_0101_0100;
+#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
 const FILE_H_INNER: u64 = 0x0080_8080_8080_8000;
 
 /// 探索実行時の初期化コストをなくすため、コンパイル時に事前計算しておく 65,536 エントリの辺確定石テーブルです。
@@ -99,13 +101,14 @@ const fn edge_stability_table() -> [u8; 256 * 256] {
     table
 }
 
-/// A2..A7 の 6 ビット（`x` の bit1..bit6）を A 列のビットボード位置へ展開します。
+/// A 列の確定石（`x` の 8 ビット）を A 列のビットボード位置へ展開します。
+/// BMI2 有効時は `pack_a1a8` と同じ `FILE_A` を再利用してシフトとマスクを省きます（隅のビットは上下辺と一致）。
 #[inline(always)]
-fn unpack_a2a7(x: u8) -> u64 {
+fn unpack_a(x: u8) -> u64 {
     #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
     {
         // SAFETY: BMI2 有効時のみコンパイルされます。
-        unsafe { std::arch::x86_64::_pdep_u64(u64::from((x & 0x7e) >> 1), FILE_A_INNER) }
+        unsafe { std::arch::x86_64::_pdep_u64(u64::from(x), FILE_A) }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
     {
@@ -113,13 +116,13 @@ fn unpack_a2a7(x: u8) -> u64 {
     }
 }
 
-/// H2..H7 の 6 ビット（`x` の bit1..bit6）を H 列のビットボード位置へ展開します。
+/// H 列の確定石（`x` の 8 ビット）を H 列のビットボード位置へ展開します。
 #[inline(always)]
-fn unpack_h2h7(x: u8) -> u64 {
+fn unpack_h(x: u8) -> u64 {
     #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
     {
         // SAFETY: BMI2 有効時のみコンパイルされます。
-        unsafe { std::arch::x86_64::_pdep_u64(u64::from((x & 0x7e) >> 1), FILE_H_INNER) }
+        unsafe { std::arch::x86_64::_pdep_u64(u64::from(x), FILE_H) }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
     {
@@ -168,8 +171,8 @@ fn lookup_edge(player_edge: u8, occ_edge: u8) -> u8 {
 pub(crate) fn get_stable_edge(player: u64, occ: u64) -> u64 {
     u64::from(lookup_edge(player as u8, occ as u8))
         | (u64::from(lookup_edge((player >> 56) as u8, (occ >> 56) as u8)) << 56)
-        | unpack_a2a7(lookup_edge(pack_a1a8(player), pack_a1a8(occ)))
-        | unpack_h2h7(lookup_edge(pack_h1h8(player), pack_h1h8(occ)))
+        | unpack_a(lookup_edge(pack_a1a8(player), pack_a1a8(occ)))
+        | unpack_h(lookup_edge(pack_h1h8(player), pack_h1h8(occ)))
 }
 
 #[cfg(test)]

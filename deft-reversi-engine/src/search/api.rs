@@ -399,6 +399,8 @@ impl SearchRequest {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct SearchStats {
+    /// 探索で検査した総ノード数です（Edax `COUNT_NODES = 7` / Neural Reversi と同基準で、
+    /// 木ノード訪問・ムーブオーダリングの子局面評価・共有 TT の ETC 子照会を含みます）。
     pub nodes: u64,
     pub leaves: u64,
     pub evaluations: u64,

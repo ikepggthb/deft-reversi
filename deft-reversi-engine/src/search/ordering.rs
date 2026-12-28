@@ -59,10 +59,7 @@ impl Context {
             0
         };
         let (value, moves) = if depth <= 1 {
-            if depth == 1 {
-                // depth == 0 の `ordering_search` と同様のノード訪問カウントとノード上限チェックを保ちます。
-                self.enter()?;
-            }
+            self.count_work(1)?;
             self.stats.evaluations += 1;
             let (raw, moves) = self
                 .runtime
@@ -99,6 +96,7 @@ impl Context {
         let selective = self.is_selective();
         let d1_min = 20u8;
         let (value, moves) = if empties < d1_min {
+            self.count_work(1)?;
             let ord_thr: u8 = if self.runtime.model.has_ord16() { 17 } else { 15 };
             let use_pen = selective || empties >= ord_thr;
             self.stats.evaluations += 1;
@@ -181,6 +179,7 @@ impl Context {
             0
         };
         let (value, moves) = if empties < d1_min {
+            self.count_work(1)?;
             let ord_thr: u8 = if self.runtime.model.has_ord16() { 17 } else { 15 };
             let use_pen = selective || empties >= ord_thr;
             self.stats.evaluations += 1;
@@ -353,9 +352,7 @@ impl Context {
             _ => 5,
         };
         let (raw_value, legal) = if ordering_depth <= 1 {
-            if ordering_depth == 1 {
-                self.enter()?;
-            }
+            self.count_work(1)?;
             self.stats.evaluations += 1;
             let (slot, cached) = self.end_cache.eval.probe(child, true);
             if let Some(raw) = cached {
@@ -771,12 +768,12 @@ mod tests {
         let flips = board.flip_mask(bit);
         let child = board.after_known_move(bit, flips);
         let state = EvalState::from_board(board);
-        for (depth, visits) in [(4, 0), (7, 1)] {
+        for depth in [4u8, 7u8] {
             let mut context = test_context();
             context
                 .midgame_ordering(&state, child, bit, flips, 0, depth)
                 .unwrap();
-            assert_eq!(context.stats.nodes, visits);
+            assert_eq!(context.stats.nodes, 1);
             assert_eq!(context.stats.evaluations, 1);
 
             let mut limited = test_context();
@@ -786,9 +783,9 @@ mod tests {
                 .node_limit = Some(0);
             limited.node_limited = true;
             let result = limited.midgame_ordering(&state, child, bit, flips, 0, depth);
-            assert_eq!(result.is_err(), visits != 0);
+            assert!(result.is_err());
             assert_eq!(limited.stats.nodes, 0);
-            assert_eq!(limited.stats.evaluations, u64::from(visits == 0));
+            assert_eq!(limited.stats.evaluations, 0);
         }
     }
 }

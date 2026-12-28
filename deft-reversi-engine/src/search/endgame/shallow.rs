@@ -11,10 +11,19 @@
 //!   [Neural Reversi](https://github.com/natsutteatsuiyone/neural-reversi)（GPL-3.0-or-later）の `search/endgame/nws.rs` に基づきます。
 use super::last_four::solve_four_fast;
 use super::local_tt::{ShallowCache, board_hash};
-use super::parity::{Empties, odd_quadrants, quadrant_mask, sort_last4};
+use super::parity::{
+    Empties, odd_quadrants, quadrant_mask, sort_last4, sort_last4_presorted, without_presorted,
+};
 use super::{Aborted, Board, Context};
 use crate::board::CORNERS;
 use crate::board::flip::flip_square;
+
+#[derive(Clone, Copy)]
+struct ShallowFastNode {
+    presorted: u64,
+    odd: u64,
+    beta: i32,
+}
 
 #[derive(Clone, Copy)]
 struct ShallowNode {
@@ -24,19 +33,19 @@ struct ShallowNode {
 }
 
 /// ノード上限・分割カットなしの空き 5〜6 マス高速 Null-Window カーネルです。
-/// `Result`・`Context` 参照・統計カウンタ更新を省き、直接 `i32` を返します。
+/// System V ABI の 6 整数レジスタに収まるよう `presorted: u64` のみを受け取り、
+/// ノード数は `sc.nodes` へ直接加算します（スタック引数ゼロ）。
 #[cfg_attr(feature = "endgame-pattern-ordering", allow(dead_code))]
 pub(super) fn shallow_fast<const EMPTIES: u8>(
     board: Board,
     alpha: i32,
     moves: u64,
-    empties: Empties,
+    presorted: u64,
     sc: &mut ShallowCache,
-    nodes: &mut u64,
 ) -> i32 {
     const { assert!(EMPTIES == 5 || EMPTIES == 6) };
     debug_assert_eq!(board.empty_count(), EMPTIES);
-    debug_assert_eq!(empties.count(), EMPTIES);
+    debug_assert_eq!(presorted.count_ones() as u8, EMPTIES);
     let beta = alpha + 1;
 
     if moves == 0 {
@@ -45,8 +54,8 @@ pub(super) fn shallow_fast<const EMPTIES: u8>(
         if next_moves == 0 {
             return board.final_score();
         }
-        *nodes += 1;
-        return -shallow_fast::<EMPTIES>(passed, -beta, next_moves, empties, sc, nodes);
+        sc.nodes += 1;
+        return -shallow_fast::<EMPTIES>(passed, -beta, next_moves, presorted, sc);
     }
 
     let slot = sc.slot(board_hash(board));
@@ -61,15 +70,15 @@ pub(super) fn shallow_fast<const EMPTIES: u8>(
     }
 
     let empty = !(board.player_bits() | board.opponent_bits());
-    let node = ShallowNode {
-        empties,
+    let node = ShallowFastNode {
+        presorted,
         odd: odd_quadrants(empty),
         beta,
     };
 
     if moves.is_power_of_two() {
         let sq = moves.trailing_zeros() as usize;
-        let score = shallow_move_fast::<EMPTIES>(board, sq, &node, sc, nodes);
+        let score = shallow_move_fast::<EMPTIES>(board, sq, &node, sc);
         sc.store(slot, board, alpha, score);
         return score;
     }
@@ -80,20 +89,14 @@ pub(super) fn shallow_fast<const EMPTIES: u8>(
     let rest = moves & !isolated;
 
     if let Some(score) =
-        shallow_move_group_fast::<EMPTIES>(board, isolated, slot, &node, &mut best, sc, nodes)
+        shallow_move_group_fast::<EMPTIES>(board, isolated, slot, &node, &mut best, sc)
     {
         return score;
     }
 
-    if let Some(score) = shallow_move_group_fast::<EMPTIES>(
-        board,
-        rest & CORNERS,
-        slot,
-        &node,
-        &mut best,
-        sc,
-        nodes,
-    ) {
+    if let Some(score) =
+        shallow_move_group_fast::<EMPTIES>(board, rest & CORNERS, slot, &node, &mut best, sc)
+    {
         return score;
     }
 
@@ -105,7 +108,6 @@ pub(super) fn shallow_fast<const EMPTIES: u8>(
         &node,
         &mut best,
         sc,
-        nodes,
     ) {
         return score;
     }
@@ -116,7 +118,6 @@ pub(super) fn shallow_fast<const EMPTIES: u8>(
         &node,
         &mut best,
         sc,
-        nodes,
     ) {
         return score;
     }
@@ -127,20 +128,18 @@ pub(super) fn shallow_fast<const EMPTIES: u8>(
 
 #[cfg_attr(feature = "endgame-pattern-ordering", allow(dead_code))]
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn shallow_move_group_fast<const EMPTIES: u8>(
     board: Board,
     mut moves: u64,
     slot: usize,
-    node: &ShallowNode,
+    node: &ShallowFastNode,
     best: &mut i32,
     sc: &mut ShallowCache,
-    nodes: &mut u64,
 ) -> Option<i32> {
     while moves != 0 {
         let sq = moves.trailing_zeros() as usize;
         moves &= moves - 1;
-        let score = shallow_move_fast::<EMPTIES>(board, sq, node, sc, nodes);
+        let score = shallow_move_fast::<EMPTIES>(board, sq, node, sc);
         if score >= node.beta {
             sc.store(slot, board, node.beta - 1, score);
             return Some(score);
@@ -155,27 +154,34 @@ fn shallow_move_group_fast<const EMPTIES: u8>(
 fn shallow_move_fast<const EMPTIES: u8>(
     board: Board,
     sq: usize,
-    node: &ShallowNode,
+    node: &ShallowFastNode,
     sc: &mut ShallowCache,
-    nodes: &mut u64,
 ) -> i32 {
     let flips = flip_square(sq, board.player_bits(), board.opponent_bits());
     let child = board.after_known_move(1u64 << sq, flips);
     let next_alpha = -node.beta;
-    let next_empties = node.empties.without(sq);
-    *nodes += 1;
+    let next_presorted = without_presorted(node.presorted, sq);
+    sc.nodes += 1;
     if EMPTIES == 5 {
+        // 空き 4 マスでも合流局面（同一盤面への別手順到達）が多いため、
+        // 4 マス専用探索へ入る前に浅いキャッシュを照会・保存して再探索を抑えます。
+        let child_slot = sc.slot(board_hash(child));
+        if let Some(score) = sc.probe(child_slot, child, next_alpha) {
+            return -score;
+        }
         if let Some(score) =
             crate::board::stability::null_window_upper_with_empties(child, 4, next_alpha)
         {
             return -score;
         }
-        let (sq1, sq2, sq3, sq4) = sort_last4(next_empties, node.odd ^ quadrant_mask(sq));
-        let score = solve_four_fast(child, next_alpha, sq1, sq2, sq3, sq4, nodes);
+        let (sq1, sq2, sq3, sq4) =
+            sort_last4_presorted(next_presorted, node.odd ^ quadrant_mask(sq));
+        let score = solve_four_fast(child, next_alpha, sq1, sq2, sq3, sq4, &mut sc.nodes);
+        sc.store(child_slot, child, next_alpha, score);
         -score
     } else {
         let next_moves = child.get_moves();
-        -shallow_fast::<5>(child, next_alpha, next_moves, next_empties, sc, nodes)
+        -shallow_fast::<5>(child, next_alpha, next_moves, next_presorted, sc)
     }
 }
 

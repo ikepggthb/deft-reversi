@@ -202,14 +202,34 @@ impl Context {
             self.stats.nodes += 1;
             return Ok(());
         }
-        self.enter_limited()
+        self.enter_limited(1)
     }
+
+    /// ムーブオーダリングの子局面評価や共有 TT の ETC 子照会をノード数へ計上します
+    /// （Edax `COUNT_NODES = 7` / Neural Reversi 互換）。
+    ///
+    /// `node_limit` 未設定時は加算のみで終え、設定時のみ厳密な予算予約を行います。
+    #[inline(always)]
+    pub(super) fn count_work(&mut self, count: u64) -> Result<(), Aborted> {
+        if !self.node_limited {
+            self.stats.nodes += count;
+            return Ok(());
+        }
+        self.enter_limited(count)
+    }
+
     #[cold]
     #[inline(never)]
-    fn enter_limited(&mut self) -> Result<(), Aborted> {
-        // 停止要求・時間制限のポーリングは負荷軽減のため 256 ノードごとに間引きますが、
-        // ハードなノード上限（`node_limit`）は訪問ノードごとに厳密に 1 ずつ予約します。
-        if self.stats.nodes & 255 == 0 && self.aborted() {
+    fn enter_limited(&mut self, count: u64) -> Result<(), Aborted> {
+        // 停止要求・時間制限のポーリングは負荷軽減のため 256 ノードバケット単位に間引きますが、
+        // ハードなノード上限（`node_limit`）は検査・訪問ノードごとに厳密に予約します。
+        if count == 0 {
+            return Ok(());
+        }
+        let prev_bucket = self.stats.nodes >> 8;
+        if (self.stats.nodes & 255 == 0 || (self.stats.nodes.wrapping_add(count) >> 8) != prev_bucket)
+            && self.aborted()
+        {
             return Err(Aborted);
         }
         if let Some(limit) = self.runtime.control.node_limit
@@ -218,14 +238,14 @@ impl Context {
                 .control
                 .issued
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    if n < limit { Some(n + 1) } else { None }
+                    n.checked_add(count).filter(|&next| next <= limit)
                 })
                 .is_err()
         {
             self.runtime.control.set(StopReason::NodeLimit);
             return Err(Aborted);
         }
-        self.stats.nodes += 1;
+        self.stats.nodes += count;
         Ok(())
     }
     /// 差分評価状態を用いて静的評価値を計算します（スレッドローカル評価キャッシュを使用）。
@@ -558,6 +578,7 @@ impl Context {
                 let cand = candidates_slice[i];
                 // SAFETY: `use_main_etc` 時は `0..raw_count` の `child_tt_slots` が初期化済みです。
                 let (c_idx, c_sig) = unsafe { child_tt_slots.get_unchecked(i).assume_init() };
+                self.count_work(1)?;
                 if let Some(entry) = self.runtime.table.get_slot(c_idx, c_sig)
                     && entry.exact_mode == exact
                     && entry.depth == depth - 1
@@ -1064,13 +1085,7 @@ impl Context {
             let hist_side = usize::from(empties & 1);
             if !exact {
                 if !cut_node && depth <= 5 {
-                    score_fast_ordering(
-                        board,
-                        rem,
-                        second,
-                        tt_priority,
-                        &self.end_cache.history[hist_side],
-                    );
+                    self.score_fast_ordering(board, rem, second, tt_priority, hist_side)?;
                 } else {
                     let st: &EvalState = ensure_state!();
                     for cand in rem.iter_mut() {
@@ -1089,13 +1104,7 @@ impl Context {
                 && (!selective || (self.runtime.exact_preparation && !cut_node))
             {
                 // 空き 13 マス以下の狭域完全読み（および完全読み準備の All-node）は高速なモビリティ＋隅確定石オーダリングのみ用います。
-                score_fast_ordering(
-                    board,
-                    rem,
-                    second,
-                    tt_priority,
-                    &self.end_cache.history[hist_side],
-                );
+                self.score_fast_ordering(board, rem, second, tt_priority, hist_side)?;
             } else {
                 // All-node（`!cut_node`）では全手を探索する可能性が高いため、
                 // 完全読み（および完全読み準備ステージ）では TT 手 fail-low 済み・低評価時に評価関数オーダリングを省きます。
@@ -1125,15 +1134,7 @@ impl Context {
                         eval + 10 < alpha
                     });
                 if skip_eval_ordering {
-                    for cand in rem.iter_mut() {
-                        let child = board.after_known_move(cand.square.bit(), cand.flips);
-                        let m = child.get_moves();
-                        let mut ord = -((m.count_ones() + (m & CORNERS).count_ones()) as i32);
-                        if cand.square.index() == second {
-                            ord += 4;
-                        }
-                        cand.ordering = ord;
-                    }
+                    self.score_mobility_only(board, rem, second)?;
                 } else {
                     let st: &EvalState = ensure_state!();
                     for cand in rem.iter_mut() {
@@ -1740,45 +1741,47 @@ impl Context {
                 skipped_upper = skipped_upper.max(score);
                 continue;
             }
-            if use_child_boundary
-                && let Some(entry) = self.runtime.table.get_slot(mv.tt_slot.0, mv.tt_slot.1)
-                && entry.exact_mode
-                && entry.depth >= child_spec.depth
-            {
-                let lower = -i32::from(entry.upper);
-                let upper = -i32::from(entry.lower);
-                if entry.quality == 0 {
-                    if lower >= beta {
-                        self.stats.tt_cuts += 1;
-                        let final_score = lower.max(known_lower);
-                        self.store_nws_at(
-                            tt_idx,
-                            tt_sig,
-                            final_score,
-                            alpha,
-                            beta,
-                            mv.square,
-                            spec,
-                            0,
-                        );
-                        return Ok(final_score);
-                    }
-                    if upper <= alpha {
-                        self.stats.tt_cuts += 1;
-                        skipped_upper = skipped_upper.max(upper);
-                        continue;
-                    }
-                    known_lower = known_lower.max(lower);
-                } else if lower >= beta {
-                    let better = match prior_cut {
-                        None => true,
-                        Some((_, best_q, best_score)) => {
-                            entry.quality > best_q
-                                || (entry.quality == best_q && lower > best_score)
+            if use_child_boundary {
+                self.count_work(1)?;
+                if let Some(entry) = self.runtime.table.get_slot(mv.tt_slot.0, mv.tt_slot.1)
+                    && entry.exact_mode
+                    && entry.depth >= child_spec.depth
+                {
+                    let lower = -i32::from(entry.upper);
+                    let upper = -i32::from(entry.lower);
+                    if entry.quality == 0 {
+                        if lower >= beta {
+                            self.stats.tt_cuts += 1;
+                            let final_score = lower.max(known_lower);
+                            self.store_nws_at(
+                                tt_idx,
+                                tt_sig,
+                                final_score,
+                                alpha,
+                                beta,
+                                mv.square,
+                                spec,
+                                0,
+                            );
+                            return Ok(final_score);
                         }
-                    };
-                    if better {
-                        prior_cut = Some((mv.square, entry.quality, lower));
+                        if upper <= alpha {
+                            self.stats.tt_cuts += 1;
+                            skipped_upper = skipped_upper.max(upper);
+                            continue;
+                        }
+                        known_lower = known_lower.max(lower);
+                    } else if lower >= beta {
+                        let better = match prior_cut {
+                            None => true,
+                            Some((_, best_q, best_score)) => {
+                                entry.quality > best_q
+                                    || (entry.quality == best_q && lower > best_score)
+                            }
+                        };
+                        if better {
+                            prior_cut = Some((mv.square, entry.quality, lower));
+                        }
                     }
                 }
             }
@@ -1903,6 +1906,7 @@ impl Context {
                 }
             }
         } else if rem_count > 1 {
+            self.count_work(rem_count as u64)?;
             let second = cached.map_or(64, |e| e.second);
             for mv in rem.iter_mut() {
                 let next_moves = mv.child.get_moves();
@@ -2140,7 +2144,7 @@ impl Context {
             known_lower,
         };
         let (mut count, skipped_upper, bounds) =
-            match self.child_tt_pass(board, moves, spec, quality, bounds, &mut candidates) {
+            match self.child_tt_pass(board, moves, spec, quality, bounds, &mut candidates)? {
                 ControlFlow::Continue(pass) => pass,
                 ControlFlow::Break(score) => {
                     self.stats.tt_cuts += 1;
@@ -2308,7 +2312,7 @@ impl Context {
         quality: u8,
         mut bounds: ChildBounds,
         candidates: &mut [Candidate; 64],
-    ) -> ControlFlow<i32, (usize, i32, ChildBounds)> {
+    ) -> Result<ControlFlow<i32, (usize, i32, ChildBounds)>, Aborted> {
         let SearchSpec { depth, exact, .. } = spec;
         let mut count = 0;
         let mut skipped_upper = -65;
@@ -2324,35 +2328,37 @@ impl Context {
             } else {
                 depth >= 4
             };
-            if probe
-                && let Some(entry) = self.runtime.table.get(board.after_known_move(bit, flips))
-                && entry.exact_mode == exact
-                && entry.depth == depth - 1
-                && (entry.quality == quality
-                    || entry.quality == 0
-                    || (quality != 0 && entry.quality > quality))
-            {
-                let lower = -i32::from(entry.upper);
-                let upper = -i32::from(entry.lower);
-                if lower >= bounds.beta {
-                    if entry.quality != 0 {
+            if probe {
+                self.count_work(1)?;
+                if let Some(entry) = self.runtime.table.get(board.after_known_move(bit, flips))
+                    && entry.exact_mode == exact
+                    && entry.depth == depth - 1
+                    && (entry.quality == quality
+                        || entry.quality == 0
+                        || (quality != 0 && entry.quality > quality))
+                {
+                    let lower = -i32::from(entry.upper);
+                    let upper = -i32::from(entry.lower);
+                    if lower >= bounds.beta {
+                        if entry.quality != 0 {
+                            self.selective_events += 1;
+                        }
+                        return Ok(ControlFlow::Break(lower));
+                    }
+                    if upper <= bounds.original_alpha {
+                        if entry.quality != 0 {
+                            self.selective_events += 1;
+                        }
+                        skipped_upper = skipped_upper.max(upper);
+                        continue;
+                    }
+                    if entry.quality != 0 && lower > bounds.alpha {
                         self.selective_events += 1;
                     }
-                    return ControlFlow::Break(lower);
-                }
-                if upper <= bounds.original_alpha {
-                    if entry.quality != 0 {
-                        self.selective_events += 1;
+                    bounds.alpha = bounds.alpha.max(lower);
+                    if entry.quality == 0 || lower > bounds.original_alpha {
+                        bounds.known_lower = bounds.known_lower.max(lower);
                     }
-                    skipped_upper = skipped_upper.max(upper);
-                    continue;
-                }
-                if entry.quality != 0 && lower > bounds.alpha {
-                    self.selective_events += 1;
-                }
-                bounds.alpha = bounds.alpha.max(lower);
-                if entry.quality == 0 || lower > bounds.original_alpha {
-                    bounds.known_lower = bounds.known_lower.max(lower);
                 }
             }
             candidates[count] = Candidate {
@@ -2363,9 +2369,9 @@ impl Context {
             count += 1;
         }
         if count == 0 {
-            return ControlFlow::Break(skipped_upper);
+            return Ok(ControlFlow::Break(skipped_upper));
         }
-        ControlFlow::Continue((count, skipped_upper, bounds))
+        Ok(ControlFlow::Continue((count, skipped_upper, bounds)))
     }
 
     /// 各候補手にオーダリングキーを付与します（広域窓ノード向け）。
@@ -2399,6 +2405,7 @@ impl Context {
             } else if board.empty_count() >= super::endgame::LOCAL_END_MAX {
                 self.endgame_ordering(position, child, bit, flips, alpha, beta)?
             } else {
+                self.count_work(1)?;
                 let mut value = -(child.get_moves().count_ones() as i32) * ORDERING.mobility;
                 if bit & odd_regions != 0 {
                     value += ORDERING.parity;
@@ -2747,12 +2754,12 @@ impl Context {
             return Ok(None);
         };
         self.stats.probcut_tries += 1;
-        // 深い完全読み（29 空き以上）の準備段階 99% では保守的な Level4 橋渡しを掛け、
+        // 深い完全読み（25 空き以上）の準備段階 99% では保守的な Level4 橋渡しを掛け、
         // ProbCut 無しの厳密部分木を quality=0 で TT へ先行昇格させて本探索（Full）の再探索を抑えます。
         let l4_bridge = exact
             && self.runtime.exact_preparation
             && quality == Selectivity::Percent99.quality()
-            && self.runtime.exact_leaf_max >= super::endgame::LOCAL_END_MAX + 2;
+            && self.runtime.exact_leaf_max > super::endgame::LOCAL_END_MAX;
         let l4_mult = if l4_bridge {
             let delta = f64::from(empties) - 20.0;
             let slope = if delta > 0.0 { 0.095 } else { 0.045 };
@@ -3240,24 +3247,53 @@ struct ChildBounds {
     known_lower: i32,
 }
 
-/// `candidates` に高速なモビリティ＋隅確定石ベースのオーダリングスコアを付与します。
-#[inline(always)]
-pub(super) fn score_fast_ordering(
-    board: Board,
-    candidates: &mut [Candidate],
-    second: u8,
-    tt_priority: i32,
-    history: &[i32; 64],
-) {
-    for cand in candidates.iter_mut() {
-        let bit = cand.square.bit();
-        let child = board.after_known_move(bit, cand.flips);
-        let mut ord = fast_endgame_ordering(child, child.get_moves(), bit, 0)
-            + history[usize::from(cand.square.index())];
-        if cand.square.index() == second {
-            ord += tt_priority / 2;
+impl Context {
+    /// `candidates` に高速なモビリティ＋隅確定石ベースのオーダリングスコアを付与し、
+    /// 評価した候補手数をノード数へ計上します。
+    #[inline(always)]
+    pub(super) fn score_fast_ordering(
+        &mut self,
+        board: Board,
+        candidates: &mut [Candidate],
+        second: u8,
+        tt_priority: i32,
+        hist_side: usize,
+    ) -> Result<(), Aborted> {
+        self.count_work(candidates.len() as u64)?;
+        let history = &self.end_cache.history[hist_side];
+        for cand in candidates.iter_mut() {
+            let bit = cand.square.bit();
+            let child = board.after_known_move(bit, cand.flips);
+            let mut ord = fast_endgame_ordering(child, child.get_moves(), bit, 0)
+                + history[usize::from(cand.square.index())];
+            if cand.square.index() == second {
+                ord += tt_priority / 2;
+            }
+            cand.ordering = ord;
         }
-        cand.ordering = ord;
+        Ok(())
+    }
+
+    /// All-node で評価関数オーダリングを省く場合の軽量モビリティ並び替えを行い、
+    /// 評価した候補手数をノード数へ計上します。
+    #[inline(always)]
+    pub(super) fn score_mobility_only(
+        &mut self,
+        board: Board,
+        candidates: &mut [Candidate],
+        second: u8,
+    ) -> Result<(), Aborted> {
+        self.count_work(candidates.len() as u64)?;
+        for cand in candidates.iter_mut() {
+            let child = board.after_known_move(cand.square.bit(), cand.flips);
+            let m = child.get_moves();
+            let mut ord = -((m.count_ones() + (m & CORNERS).count_ones()) as i32);
+            if cand.square.index() == second {
+                ord += 4;
+            }
+            cand.ordering = ord;
+        }
+        Ok(())
     }
 }
 
@@ -3472,7 +3508,8 @@ mod tt_tests {
             state: EvalState::from_board(board),
         };
         assert_eq!(context.node(position, -1, 0, spec).unwrap().score, 7);
-        assert_eq!(context.stats.nodes, 1);
+        // 親ノード訪問 1 ＋ ETC で照会した子局面数（最大 4、最上位ビットの合法手ヒットで即座に終了）。
+        assert_eq!(context.stats.nodes, 5);
         assert_eq!(context.stats.evaluations, 0);
     }
     fn search(context: &mut Context, alpha: i32, beta: i32) -> i32 {
@@ -3570,7 +3607,8 @@ mod tt_tests {
             first = false;
         }
         assert_eq!(search(&mut context, 0, 10), 0);
-        assert_eq!(context.stats.nodes, 1);
+        // 親ノード訪問 1 ＋ 初期局面の 4 合法手を ETC で全照会。
+        assert_eq!(context.stats.nodes, 5);
         assert_eq!(context.stats.evaluations, 0);
     }
     #[test]

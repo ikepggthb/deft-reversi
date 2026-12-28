@@ -18,14 +18,26 @@ const SCORE_MAX: i32 = 64;
 
 /// 空き 1〜4 マスカーネル内のノード計上を単相化するためのトレイトです。
 pub(super) trait NodeCounter {
+    const FAST: bool = false;
     fn visit(&mut self);
+    #[inline(always)]
+    fn add(&mut self, delta: u64) {
+        for _ in 0..delta {
+            self.visit();
+        }
+    }
 }
 
 /// ノード上限なし時の高速カウンタ（分岐ゼロでレジスタまたはローカル変数に直接加算します）。
 impl NodeCounter for u64 {
+    const FAST: bool = true;
     #[inline(always)]
     fn visit(&mut self) {
         *self += 1;
+    }
+    #[inline(always)]
+    fn add(&mut self, delta: u64) {
+        *self += delta;
     }
 }
 
@@ -211,7 +223,21 @@ fn solve2<C: NodeCounter>(
         }
     }
 
-    // パス後も残り 2 マスだけを直接調べます。
+    solve2_pass(player, opponent, alpha, x1, x2, counter)
+}
+
+/// 空き 2 マスで手番側に合法手がなかった場合のパス経路です。
+/// `solve2` は `solve3` 内へ 3 回インライン展開されるため、パス経路を分離して `solve3` のコードサイズを半減させます。
+#[cold]
+#[inline(never)]
+fn solve2_pass<C: NodeCounter>(
+    player: u64,
+    opponent: u64,
+    alpha: i32,
+    x1: usize,
+    x2: usize,
+    counter: &mut C,
+) -> i32 {
     counter.visit();
 
     if has_neighbour(player, x1) {
@@ -244,6 +270,25 @@ fn solve2<C: NodeCounter>(
 
 /// 空き 3 マスの盤面を解きます（AVX2 では `flip3` で一括評価します）。
 fn solve3<C: NodeCounter>(
+    player: u64,
+    opponent: u64,
+    alpha: i32,
+    sqs: u32,
+    counter: &mut C,
+) -> i32 {
+    if C::FAST {
+        // インライン展開された `solve2` / `solve1` のノード加算をローカルレジスタに集約し、
+        // `solve3` 終了時に 1 回だけ書き戻すことでメモリ RMW（`incq (%reg)`）を大幅に削減します。
+        let mut local_nodes = 0u64;
+        let score = solve3_body(player, opponent, alpha, sqs, &mut local_nodes);
+        counter.add(local_nodes);
+        return score;
+    }
+    solve3_body(player, opponent, alpha, sqs, counter)
+}
+
+#[inline(always)]
+fn solve3_body<C: NodeCounter>(
     player: u64,
     opponent: u64,
     alpha: i32,

@@ -245,24 +245,28 @@ impl Context {
                 )
             } else if count == 6 {
                 let moves = board.get_moves();
-                shallow::shallow_fast::<6>(
+                self.end_cache.shallow.nodes = 0;
+                let s = shallow::shallow_fast::<6>(
                     board,
                     alpha,
                     moves,
-                    empties,
+                    empties.presorted(),
                     &mut self.end_cache.shallow,
-                    &mut nodes,
-                )
+                );
+                nodes = self.end_cache.shallow.nodes;
+                s
             } else if count == 5 {
                 let moves = board.get_moves();
-                shallow::shallow_fast::<5>(
+                self.end_cache.shallow.nodes = 0;
+                let s = shallow::shallow_fast::<5>(
                     board,
                     alpha,
                     moves,
-                    empties,
+                    empties.presorted(),
                     &mut self.end_cache.shallow,
-                    &mut nodes,
-                )
+                );
+                nodes = self.end_cache.shallow.nodes;
+                s
             } else {
                 debug_assert_eq!(count, 4);
                 let sc = &mut self.end_cache.shallow;

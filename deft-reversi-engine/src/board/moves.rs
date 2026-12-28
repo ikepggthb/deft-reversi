@@ -51,23 +51,15 @@ mod avx2 {
 
             let shift2 = _mm256_add_epi64(shift1897, shift1897);
 
-            flip_l = _mm256_or_si256(
-                flip_l,
-                _mm256_and_si256(pre_l, _mm256_sllv_epi64(flip_l, shift2)),
-            );
-            flip_r = _mm256_or_si256(
-                flip_r,
-                _mm256_and_si256(pre_r, _mm256_srlv_epi64(flip_r, shift2)),
-            );
+            // `flip` を逐次更新せず 2 段目・4 段目を独立に求めてから OR で合流させることで、
+            // 直列のデータ依存鎖を短くし CPU の命令レベル並列性を高めます。
+            let t2_l = _mm256_and_si256(pre_l, _mm256_sllv_epi64(flip_l, shift2));
+            let t2_r = _mm256_and_si256(pre_r, _mm256_srlv_epi64(flip_r, shift2));
+            let t4_l = _mm256_and_si256(pre_l, _mm256_sllv_epi64(t2_l, shift2));
+            let t4_r = _mm256_and_si256(pre_r, _mm256_srlv_epi64(t2_r, shift2));
 
-            flip_l = _mm256_or_si256(
-                flip_l,
-                _mm256_and_si256(pre_l, _mm256_sllv_epi64(flip_l, shift2)),
-            );
-            flip_r = _mm256_or_si256(
-                flip_r,
-                _mm256_and_si256(pre_r, _mm256_srlv_epi64(flip_r, shift2)),
-            );
+            flip_l = _mm256_or_si256(_mm256_or_si256(flip_l, t2_l), t4_l);
+            flip_r = _mm256_or_si256(_mm256_or_si256(flip_r, t2_r), t4_r);
 
             let mut mm = _mm256_sllv_epi64(flip_l, shift1897);
             mm = _mm256_or_si256(mm, _mm256_srlv_epi64(flip_r, shift1897));
