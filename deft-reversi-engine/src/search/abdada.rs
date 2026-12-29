@@ -31,9 +31,11 @@ pub(super) const MIN_MIDGAME_ROOT_DEPTH: u8 = 7;
 /// `mid150` Level 21（20T）の計測で `5` が `6 / 7 / 8` より単調に高速・省ノードだったため固定しています。
 pub(super) const MIN_MIDGAME_DEFER_DEPTH: u8 = tree::SIMPLE_SEARCH_DEPTH + 1;
 /// 中盤 ABDADA で祖先 TT 巻き戻しとオーダリング後親 TT カットを有効にする最小残り深さです。
-const MIDGAME_ANCESTOR_MIN_DEPTH: u8 = 7;
+/// `mid150` Level 21（20T）計測で `5` が `7` より高速・省ノード（`-14M`）だったため `5` を採用しています。
+const MIDGAME_ANCESTOR_MIN_DEPTH: u8 = MIN_MIDGAME_DEFER_DEPTH;
 /// 中盤 ABDADA で遅延しない長男でも探索中テーブルへ登録する最小残り深さです。
-pub(super) const MIDGAME_DEEP_ELDEST_CLAIM_DEPTH: u8 = 6;
+/// `depth == 5`（子 `depth == 4` がシリアル TT 葉）も登録＋葉待機することで重複探索を抑えます。
+pub(super) const MIDGAME_DEEP_ELDEST_CLAIM_DEPTH: u8 = MIN_MIDGAME_DEFER_DEPTH;
 /// ルートから何手下まで探索中テーブルの登録を行うかのウィンドウ幅です。
 const DEFER_WINDOW_PLIES: u8 = 13;
 /// ルート深さにかかわらず探索中テーブルへ登録する下限空きマス数です。
@@ -49,20 +51,26 @@ pub(super) const POST_ORDER_PARENT_CUTOFF_DEPTH: u8 = 20;
 
 /// PV 長男に 1 スレッドだけ入れる最大空きマス数です。
 const PV_SINGLE_ELDEST_MAX_DEPTH: u8 = 26;
-/// PV 長男にプールの半数を入れる最大空きマス数です（それ以上は 3/4）。
-const PV_HALF_ELDEST_MAX_DEPTH: u8 = 30;
+/// PV 長男にプールの 1/4 を入れる最大空きマス数です（それ以上は 3/4）。
+/// 20T FFO 40–59 の計測で 1/4（5 スレッド）が 1/2（10 スレッド）より #55〜#57 のノード数を -180M 削減し 3/3 勝したため採用。
+const PV_QUARTER_ELDEST_MAX_DEPTH: u8 = 30;
 
 /// 葉待機ループのポーリング間隔（スピン回数）と最大待機時間です。
+/// 中盤の `depth == 4` 葉は終盤 12 空き葉（数 µs）より重く 15〜25 µs 程度かかるため、中盤のみ 30 µs とします。
 const LEAF_WAIT_CHECK_INTERVAL: u32 = 64;
 const LEAF_WAIT_LIMIT: Duration = Duration::from_micros(10);
+const MIDGAME_LEAF_WAIT_LIMIT: Duration = Duration::from_micros(30);
 
 /// ヘルパーのエポック待機スピン回数です（超過後は `yield_now` します）。
 const WAIT_SPINS: u32 = 64;
 
 /// 祖先 TT 巻き戻しスタックの最大段数・最小深さ・定期チェック間隔です。
+/// 終盤は 2048 ノード（約 18 µs）、中盤は 1 ノードあたり約 8 倍重いため 256 ノード（約 18 µs）とし、
+/// どちらも実時間約 18 µs 間隔で解決済み部分木の無駄な探索を早期に打ち切ります。
 const MAX_ANCESTORS: usize = 32;
 pub(super) const ANCESTOR_MIN_DEPTH: u8 = 16;
-const ANCESTOR_CHECK_INTERVAL: u64 = 1024;
+const ANCESTOR_CHECK_INTERVAL: u64 = 2048;
+const MIDGAME_ANCESTOR_CHECK_INTERVAL: u64 = 256;
 const DEEP_STACK_THRESHOLD: usize = 8;
 
 #[inline(always)]
@@ -265,8 +273,8 @@ pub(super) fn leaf_depth_for(
     if !selective {
         match root_empties {
             31.. => MAX_LOCAL_END,
-            29..=30 => LOCAL_END_MAX + 2,
-            25..=28 => LOCAL_END_MAX + 1,
+            // 空き 25〜30 マスの 20T 完全読みでは `leaf_depth = 14` が 13 より高 NPS かつ 3/3 ラウンド高速だったため統一。
+            25..=30 => LOCAL_END_MAX + 2,
             _ => {
                 let reduction = match (threads, root_empties) {
                     (24.., ..=21) => 2,
@@ -313,8 +321,8 @@ pub(super) fn pv_eldest_cap(spec: SearchSpec, empties: u8, threads: usize) -> u8
     }
     if empties <= PV_SINGLE_ELDEST_MAX_DEPTH {
         1
-    } else if empties <= PV_HALF_ELDEST_MAX_DEPTH {
-        (threads / 2).clamp(2, u8::MAX as usize) as u8
+    } else if empties <= PV_QUARTER_ELDEST_MAX_DEPTH {
+        (threads / 4).clamp(2, u8::MAX as usize) as u8
     } else {
         (threads * 3 / 4).clamp(2, u8::MAX as usize) as u8
     }
@@ -450,10 +458,15 @@ impl AncestorStack {
     }
 
     #[inline(always)]
-    pub(super) fn clear(&mut self, n_nodes: u64) {
+    pub(super) fn clear(&mut self, n_nodes: u64, exact: bool) {
         self.len = 0;
         self.unwind = None;
-        self.next_check_nodes = n_nodes + ANCESTOR_CHECK_INTERVAL;
+        let base_iv = if exact {
+            ANCESTOR_CHECK_INTERVAL
+        } else {
+            MIDGAME_ANCESTOR_CHECK_INTERVAL
+        };
+        self.next_check_nodes = n_nodes + base_iv;
     }
 
     #[inline(always)]
@@ -477,11 +490,22 @@ impl AncestorStack {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn check_tt_due(&mut self, n_nodes: u64, table: &Table, quality: u8) -> bool {
-        let interval = if self.len >= DEEP_STACK_THRESHOLD {
-            ANCESTOR_CHECK_INTERVAL * 2
-        } else {
+    pub(super) fn check_tt_due(
+        &mut self,
+        n_nodes: u64,
+        table: &Table,
+        quality: u8,
+        exact: bool,
+    ) -> bool {
+        let base_iv = if exact {
             ANCESTOR_CHECK_INTERVAL
+        } else {
+            MIDGAME_ANCESTOR_CHECK_INTERVAL
+        };
+        let interval = if self.len >= DEEP_STACK_THRESHOLD {
+            base_iv * 2
+        } else {
+            base_iv
         };
         self.next_check_nodes = n_nodes + interval;
 
@@ -545,7 +569,7 @@ fn ancestor_cutoff_respects_quality_filter() {
         let mut stack = AncestorStack::default();
         let mark = stack.push(idx, sig, 18, true, 0, 1);
         assert_eq!(
-            stack.check_tt_due(ANCESTOR_CHECK_INTERVAL, &table, req_q),
+            stack.check_tt_due(ANCESTOR_CHECK_INTERVAL, &table, req_q, true),
             expected.is_some()
         );
         assert_eq!(stack.pop(mark), expected);
@@ -653,7 +677,7 @@ impl AbdadaState {
         self.defer_depth = defer_depth;
         self.defer_first_once = false;
         self.speculation = None;
-        self.ancestors.clear(n_nodes);
+        self.ancestors.clear(n_nodes, leaf_depth != 0);
     }
 
     pub(super) fn unbind(&mut self) {
@@ -666,7 +690,7 @@ impl AbdadaState {
         self.epoch_atomic = None;
         self.defer_first_once = false;
         self.speculation = None;
-        self.ancestors.clear(0);
+        self.ancestors.clear(0, true);
     }
 }
 
@@ -767,8 +791,8 @@ impl LeafWaiter {
     }
 
     #[inline(always)]
-    pub(super) fn is_expired(&mut self) -> bool {
-        self.start.get_or_insert_with(Instant::now).elapsed() > LEAF_WAIT_LIMIT
+    pub(super) fn is_expired_limit(&mut self, limit: Duration) -> bool {
+        self.start.get_or_insert_with(Instant::now).elapsed() > limit
     }
 }
 
@@ -1022,7 +1046,7 @@ impl AbdadaSession {
                 self.runtime.exact_preparation,
             )
         } else {
-            LOCAL_END_MAX
+            0
         };
         let defer_depth = if spec.exact {
             defer_depth_for(root_empties, leaf_depth)
@@ -1198,6 +1222,11 @@ impl Context {
         store_quality: u8,
     ) -> Result<Option<i32>, Aborted> {
         let mut waiter = LeafWaiter::new();
+        let wait_limit = if parent_spec.exact {
+            LEAF_WAIT_LIMIT
+        } else {
+            MIDGAME_LEAF_WAIT_LIMIT
+        };
         while in_flight.active_count(child_hash) != 0 {
             if waiter.should_poll() {
                 if self.aborted() {
@@ -1213,7 +1242,7 @@ impl Context {
                 ) {
                     return Ok(Some(score));
                 }
-                if waiter.is_expired() {
+                if waiter.is_expired_limit(wait_limit) {
                     break;
                 }
             }
@@ -1311,7 +1340,8 @@ impl Context {
             };
         }
 
-        let mut remaining_count = candidates.len();
+        let total_moves = candidates.len();
+        let mut remaining_count = total_moves;
         let mut best_score = -65;
         let mut best_sq = 64u8;
         let mut tt_move_tried = tt_move_etc_failed_low;
@@ -1334,7 +1364,9 @@ impl Context {
                     FreshClaim::Acquired(c) => claimed = Some((c, false)),
                     FreshClaim::Busy => tt_move_deferred = true,
                 }
-            } else if exact && empties <= self.abdada.leaf_depth + 1 {
+            } else if (exact && empties <= self.abdada.leaf_depth + 1)
+                || (!exact && spec.depth == self.abdada.defer_depth)
+            {
                 if in_flight.active_count(child_hash) != 0
                     && let Some(cut_score) = self.wait_busy_leaf_nws(
                         in_flight,
@@ -1521,6 +1553,12 @@ impl Context {
             return Ok(score);
         }
 
+        let can_lmr = !exact
+            && spec.probcut
+            && !spec.strict_probcut
+            && selective
+            && self.quality_override == 0
+            && !self.abdada.in_shallow;
         // 3. 第 1 パス：未使用の候補手を優先探索し、他スレッド探索中は `deferred` へ退避
         let cut_speculation =
             cut_node && selective && exact && empties <= SELECTIVE_CUT_DEFER_MAX_DEPTH;
@@ -1554,7 +1592,9 @@ impl Context {
                         continue;
                     }
                 }
-            } else if exact && empties <= self.abdada.leaf_depth + 1 {
+            } else if (exact && empties <= self.abdada.leaf_depth + 1)
+                || (!exact && spec.depth == self.abdada.defer_depth)
+            {
                 if in_flight.active_count(child_hash) != 0
                     && let Some(cut_score) = self.wait_busy_leaf_nws(
                         in_flight,
@@ -1593,19 +1633,51 @@ impl Context {
             } else {
                 None
             };
+            let move_index = (total_moves - remaining_count) + idx;
+            let lmr_r = if can_lmr {
+                tree::midgame_lmr_reduction(spec.depth, move_index, total_moves)
+            } else {
+                0
+            };
             // 中盤は `defer_depth = 5` で共有 TT 帯の下端まで既に ABDADA が届くため、
             // 競合時に `defer_depth` を上書きする逆順分割は終盤のみに限定する（中盤では部分木全体の ABDADA 停止を招くため）。
             let do_split = exact && cut_node && contended;
-            let score = with_contended_split(self, do_split, depth_key - 1, |ctx| {
-                ctx.nws_node(
+            let mut score = if lmr_r > 0 {
+                let reduced_spec = SearchSpec {
+                    depth: child_spec.depth.saturating_sub(lmr_r),
+                    ..child_spec
+                };
+                self.nws_node(
                     child_board,
                     child_state.as_ref(),
                     -beta,
-                    child_spec,
+                    reduced_spec,
                     !cut_node,
-                )
-            })?
-            .wrapping_neg();
+                )?
+                .wrapping_neg()
+            } else {
+                with_contended_split(self, do_split, depth_key - 1, |ctx| {
+                    ctx.nws_node(
+                        child_board,
+                        child_state.as_ref(),
+                        -beta,
+                        child_spec,
+                        !cut_node,
+                    )
+                })?
+                .wrapping_neg()
+            };
+            if lmr_r > 0 && score >= beta && !self.abdada.ancestors.is_unwinding() {
+                score = self
+                    .nws_node(
+                        child_board,
+                        child_state.as_ref(),
+                        -beta,
+                        child_spec,
+                        !cut_node,
+                    )?
+                    .wrapping_neg();
+            }
             drop(_claim);
             check_unwind!();
             if score > best_score {
@@ -1641,6 +1713,11 @@ impl Context {
                 return Ok(score);
             }
             let child_key = depth_key - 1;
+            let wait_limit = if exact {
+                LEAF_WAIT_LIMIT
+            } else {
+                MIDGAME_LEAF_WAIT_LIMIT
+            };
             while !deferred.is_empty() {
                 let (idx, child_hash) = {
                     let mut waiter = LeafWaiter::new();
@@ -1675,7 +1752,7 @@ impl Context {
                                 self.abdada.ancestors.pop(saved_anc);
                                 return Ok(score);
                             }
-                            if waiter.is_expired() {
+                            if waiter.is_expired_limit(wait_limit) {
                                 break deferred.take(slot);
                             }
                         }
@@ -1719,19 +1796,51 @@ impl Context {
                 } else {
                     None
                 };
+                let move_index = (total_moves - remaining_count) + idx;
+                let lmr_r = if can_lmr {
+                    tree::midgame_lmr_reduction(spec.depth, move_index, total_moves)
+                } else {
+                    0
+                };
                 // 中盤は `defer_depth = 5` で共有 TT 帯の下端まで既に ABDADA が届くため、
                 // 競合時に `defer_depth` を上書きする逆順分割は終盤のみに限定する（中盤では部分木全体の ABDADA 停止を招くため）。
                 let do_split = exact && cut_node && contended;
-                let score = with_contended_split(self, do_split, child_key, |ctx| {
-                    ctx.nws_node(
+                let mut score = if lmr_r > 0 {
+                    let reduced_spec = SearchSpec {
+                        depth: child_spec.depth.saturating_sub(lmr_r),
+                        ..child_spec
+                    };
+                    self.nws_node(
                         child_board,
                         child_state.as_ref(),
                         -beta,
-                        child_spec,
+                        reduced_spec,
                         !cut_node,
-                    )
-                })?
-                .wrapping_neg();
+                    )?
+                    .wrapping_neg()
+                } else {
+                    with_contended_split(self, do_split, child_key, |ctx| {
+                        ctx.nws_node(
+                            child_board,
+                            child_state.as_ref(),
+                            -beta,
+                            child_spec,
+                            !cut_node,
+                        )
+                    })?
+                    .wrapping_neg()
+                };
+                if lmr_r > 0 && score >= beta && !self.abdada.ancestors.is_unwinding() {
+                    score = self
+                        .nws_node(
+                            child_board,
+                            child_state.as_ref(),
+                            -beta,
+                            child_spec,
+                            !cut_node,
+                        )?
+                        .wrapping_neg();
+                }
                 drop(_claim);
                 check_unwind!();
                 if score > best_score {
