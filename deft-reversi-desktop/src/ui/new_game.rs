@@ -550,11 +550,11 @@ mod tests {
             assert_eq!(phases.last().map(|p| p.to), Some(1));
             assert!(phases.windows(2).all(|w| w[0].to == w[1].from + 1));
         }
-        // Level 24: the midgame, four selective stages (85, 95, 98 and
-        // 99%), then the exact solve from 23 empties.
+        // Level 24: the midgame (60–36), four selective stages (85, 95, 98 and
+        // 99% over 35–24), then the exact solve from 23 empties.
         let p = phases(24);
         assert_eq!(p.len(), 6);
-        assert_eq!((p[0].from, p[0].to), (60, 31));
+        assert_eq!((p[0].from, p[0].to), (60, 36));
         assert_eq!((p[5].from, p[5].to), (23, 1));
     }
 }

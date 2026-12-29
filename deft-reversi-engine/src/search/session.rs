@@ -76,12 +76,18 @@ pub(super) struct Runtime {
     pub(super) sigmas: ProbCutSigmas,
     /// 任意: Ymatioun 式の局面依存 MPC 倍率モデルです。
     pub(super) sigma_mult: Option<Arc<crate::SigmaMultModel>>,
-    /// ローカル終盤ソルバが ProbCut を試みる最小空きマス数です。
+    /// ローカル終盤ソルバが ProbCut を試みる最小空きマス数です（99% 準備や単独選択探索の基準値）。
     pub(super) endgame_probcut_min: u8,
+    /// 完全読み準備の初期ステージ（83%・95%）で ProbCut を試みる最小空きマス数です。
+    /// 較正ルールが空き 12 マスにあれば `12`（なければ `endgame_probcut_min`）とし、初期準備を高速化します。
+    pub(super) endgame_early_probcut_min: u8,
     /// 較正データに中盤 ProbCut ルールが存在する最小深さです（存在しない場合は `u8::MAX`）。
     pub(super) midgame_probcut_min: u8,
     /// 完全読み（`Selectivity::Full`）直前の準備ステージとして選択探索を実行しているかを表します。
     pub(super) exact_preparation: bool,
+    /// 空き 20 マス以上の完全読み（83%→95%→99%→100% の多段準備）かどうかを表します。
+    /// `true` のとき初期準備（83%・95%）で fail-low ProbCut と `endgame_early_probcut_min` を有効にします。
+    pub(super) exact_early_prep: bool,
     /// スレッドローカル終盤キャッシュを再利用できるエポック番号です。
     pub(super) cache_epoch: u64,
     /// このルート探索の History 減衰エポック番号です（各スレッド初回利用時に 1 回だけ `/= 8` 減衰します）。
@@ -242,8 +248,10 @@ pub(super) fn test_context() -> Context {
         sigmas: ProbCutSigmas::NORMAL,
         sigma_mult: None,
         endgame_probcut_min: super::endgame::PROBCUT_MIN_EMPTIES,
+        endgame_early_probcut_min: super::endgame::PROBCUT_MIN_EMPTIES,
         midgame_probcut_min: u8::MAX,
         exact_preparation: false,
+        exact_early_prep: false,
         cache_epoch: 0,
         history_epoch: 0,
     });

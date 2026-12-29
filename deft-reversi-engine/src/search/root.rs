@@ -303,17 +303,10 @@ impl RootSearch {
             return context.node(self.position, alpha, beta, spec);
         }
         if let Some(session) = abdada_session
-            && spec.exact
             && self.candidates.len() >= 2
         {
-            let line = session.run_window(
-                context,
-                self.position,
-                &self.candidates,
-                spec,
-                alpha,
-                beta,
-            )?;
+            let line =
+                session.run_window(context, self.position, &self.candidates, spec, alpha, beta)?;
             if let Some(action) = line.actions[0]
                 && let Some(index) = self.candidates.iter().position(|c| c.action() == action)
             {
@@ -451,15 +444,20 @@ pub(super) fn search_root_window_abdada(
     } else {
         0
     };
-    let cap = abdada::pv_eldest_cap(empties, context.runtime.threads);
-    let pv_guess = abdada::unique_even_score(alpha, beta);
+    let cap = abdada::pv_eldest_cap(spec, empties, context.runtime.threads);
+    // 中盤 Aspiration 窓では長男上限超過スレッドが `[beta - 1, beta]` で兄弟を投機探索する。
+    let pv_guess = if spec.exact {
+        abdada::unique_even_score(alpha, beta)
+    } else {
+        (alpha > -64 && beta < 64).then_some(beta - 1)
+    };
     let is_null_window = beta - alpha == 1;
 
     let eldest_cand = candidates[0];
     let eldest_board = position
         .board
         .after_known_move(eldest_cand.square.bit(), eldest_cand.flips);
-    let eldest_hash = endgame::board_hash(eldest_board);
+    let eldest_hash = abdada::in_flight_hash(eldest_board, child_spec);
     let (eldest_idx, eldest_sig) = context.runtime.table.slot(eldest_board);
 
     let mut best = Line::leaf(-65);
@@ -477,19 +475,18 @@ pub(super) fn search_root_window_abdada(
         let child = if is_null_window {
             let score = -context.nws_node(
                 eldest_board,
-                Some(&position.state.played(eldest_cand.square.bit(), eldest_cand.flips)),
+                Some(
+                    &position
+                        .state
+                        .played(eldest_cand.square.bit(), eldest_cand.flips),
+                ),
                 -beta,
                 child_spec,
                 true,
             )?;
             root_line(eldest_cand.action(), score)
         } else {
-            let child = context.node(
-                eldest_cand.child(position),
-                -beta,
-                -alpha,
-                child_spec,
-            )?;
+            let child = context.node(eldest_cand.child(position), -beta, -alpha, child_spec)?;
             Line::prepend(eldest_cand.action(), &child)
         };
         if context.abdada_aborted() {
@@ -507,6 +504,7 @@ pub(super) fn search_root_window_abdada(
         eldest_sig,
         eldest_hash,
         eldest_depth: child_spec.depth,
+        eldest_exact: child_spec.exact,
         eldest_alpha: -beta,
         eldest_beta: -alpha,
     };
@@ -518,7 +516,7 @@ pub(super) fn search_root_window_abdada(
         let child_board = position
             .board
             .after_known_move(cand.square.bit(), cand.flips);
-        let child_hash = endgame::board_hash(child_board);
+        let child_hash = abdada::in_flight_hash(child_board, child_spec);
 
         if eldest_deferred {
             deferred.push(idx, child_hash);
@@ -556,7 +554,14 @@ pub(super) fn search_root_window_abdada(
             }
             abdada::FreshClaim::Acquired(claim) => {
                 let line = search_root_sibling_abdada(
-                    context, position, cand, child_board, claim, alpha, beta, child_spec,
+                    context,
+                    position,
+                    cand,
+                    child_board,
+                    claim,
+                    alpha,
+                    beta,
+                    child_spec,
                 )?;
                 if line.score > best.score {
                     best = line;
@@ -591,12 +596,7 @@ pub(super) fn search_root_window_abdada(
             root_line(eldest_cand.action(), score)
         } else {
             let _claim = in_flight.enter(eldest_hash);
-            let child = context.node(
-                eldest_cand.child(position),
-                -beta,
-                -alpha,
-                child_spec,
-            )?;
+            let child = context.node(eldest_cand.child(position), -beta, -alpha, child_spec)?;
             Line::prepend(eldest_cand.action(), &child)
         };
         if context.abdada_aborted() {
@@ -649,7 +649,14 @@ pub(super) fn search_root_window_abdada(
 
         let claim = in_flight.enter(child_hash);
         let line = search_root_sibling_abdada(
-            context, position, cand, child_board, claim, alpha, beta, child_spec,
+            context,
+            position,
+            cand,
+            child_board,
+            claim,
+            alpha,
+            beta,
+            child_spec,
         )?;
         if line.score > best.score {
             best = line;
@@ -676,7 +683,13 @@ fn search_root_sibling_abdada(
 ) -> Result<Line, Aborted> {
     let bit = cand.square.bit();
     let child_state = position.state.played(bit, cand.flips);
-    let score = -context.nws_node(child_board, Some(&child_state), -alpha - 1, child_spec, true)?;
+    let score = -context.nws_node(
+        child_board,
+        Some(&child_state),
+        -alpha - 1,
+        child_spec,
+        true,
+    )?;
     if context.aborted() {
         return Err(Aborted);
     }

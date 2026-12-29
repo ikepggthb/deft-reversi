@@ -62,7 +62,7 @@ const ORDERING: OrderingWeights = OrderingWeights {
     parity: 17,
 };
 /// 中盤オーダリング（1/128 石単位）で置換表の候補手（`second` 等）へ与える優先度です。
-const MIDGAME_TT_PRIORITY: i32 = 1 << 15;
+pub(super) const MIDGAME_TT_PRIORITY: i32 = 1 << 15;
 
 impl Context {
     /// スレッドローカルな探索コンテキストを生成します。
@@ -112,12 +112,23 @@ impl Context {
         }
     }
     /// 現在のステージでスレッドローカル終盤ソルバが担当する最大空きマス数を返します。
+    ///
+    /// 完全読み準備の 99% ステージ（ルート空き 25 マス以上）では、`probcut_min = 14` で
+    /// 空き 13 マスに ProbCut が発生しないため、空き 13 マスを直接ローカル終盤ソルバ（`DeepCache`）へ
+    /// 委譲し、共有 TT の圧迫を抑えつつ最終 100% ステージへ `DeepCache` を引き継ぎます。
     #[inline(always)]
     pub(super) fn exact_leaf_max(&self) -> u8 {
         if self.abdada.active {
             self.abdada.leaf_depth
         } else if self.is_selective() {
-            super::endgame::LOCAL_END_MAX
+            if self.runtime.exact_preparation
+                && self.runtime.exact_leaf_max > super::endgame::LOCAL_END_MAX
+                && self.active_quality(false) >= Selectivity::Percent99.quality()
+            {
+                super::endgame::LOCAL_END_MAX + 1
+            } else {
+                super::endgame::LOCAL_END_MAX
+            }
         } else {
             self.runtime.exact_leaf_max
         }
@@ -150,6 +161,22 @@ impl Context {
     #[inline(always)]
     pub(super) fn abdada_aborted(&self) -> bool {
         self.runtime.control.reason.load(Ordering::Relaxed) != 0 || self.abdada.epoch_ended()
+    }
+    /// 現在のステージで終盤 ProbCut を適用する最小空きマス数を返します。
+    ///
+    /// 完全読み準備の初期ステージ（83%・95%）は概算スコアと TT 最善手の高速取得が目的のため
+    /// 空き 12 マスまで ProbCut を許可し、直前の 99% ステージのみ空き 14 マス以上に絞って
+    /// 空き 13 マス以下を完全読み境界（`quality = 0` / `DeepCache`）として 100% ステージへ引き継ぎます。
+    #[inline(always)]
+    pub(super) fn active_endgame_probcut_min(&self) -> u8 {
+        if self.runtime.exact_early_prep
+            && self.is_selective()
+            && self.active_quality(false) < Selectivity::Percent99.quality()
+        {
+            self.runtime.endgame_early_probcut_min
+        } else {
+            self.runtime.endgame_probcut_min
+        }
     }
     /// 現在のノードで適用する ProbCut 選択率品質を返します（`quality_override` はスレッド専有）。
     #[inline(always)]
@@ -226,7 +253,8 @@ impl Context {
             return Ok(());
         }
         let prev_bucket = self.stats.nodes >> 8;
-        if (self.stats.nodes & 255 == 0 || (self.stats.nodes.wrapping_add(count) >> 8) != prev_bucket)
+        if (self.stats.nodes & 255 == 0
+            || (self.stats.nodes.wrapping_add(count) >> 8) != prev_bucket)
             && self.aborted()
         {
             return Err(Aborted);
@@ -322,11 +350,10 @@ impl Context {
         }
         // `leaf_max == LOCAL_END_MAX`（12）では `empties == 13` が `nws_pre_leaf_exact` へ直行し、
         // `leaf_max >= 13` では `empties >= 14` が常に `nws_node` の `narrow_endgame_ordering` を通ります。
-        if empties == super::endgame::LOCAL_END_MAX + 2
-            && leaf_max == super::endgame::LOCAL_END_MAX
+        if empties == super::endgame::LOCAL_END_MAX + 2 && leaf_max == super::endgame::LOCAL_END_MAX
         {
             let selective = self.is_selective();
-            let direct_pre = !selective || leaf_max + 1 < self.runtime.endgame_probcut_min;
+            let direct_pre = !selective || leaf_max + 1 < self.active_endgame_probcut_min();
             return !direct_pre || cfg!(feature = "endgame-pattern-ordering");
         }
         true
@@ -365,10 +392,8 @@ impl Context {
         self.enter()?;
         let empties = board.empty_count();
         let leaf_max = self.exact_leaf_max();
-        if exact
-            && empties <= leaf_max
-            && (!self.is_selective() || empties < self.runtime.endgame_probcut_min)
-        {
+        let pc_min = self.active_endgame_probcut_min();
+        if exact && empties <= leaf_max && (!self.is_selective() || empties < pc_min) {
             #[cfg(not(feature = "endgame-pattern-ordering"))]
             if empties == leaf_max
                 && (leaf_max > super::endgame::LOCAL_END_MAX || self.abdada.active)
@@ -393,7 +418,13 @@ impl Context {
             return Ok(score);
         }
 
-        if exact && self.abdada.active && self.abdada.ancestors.is_check_due(self.stats.nodes) {
+        if self.abdada.active
+            && !self.abdada.in_shallow
+            && self.quality_override == 0
+            && (exact || (allow_probcut && !strict_probcut))
+            && (!self.abdada.ancestors.is_empty() || self.abdada.speculation.is_some())
+            && self.abdada.ancestors.is_check_due(self.stats.nodes)
+        {
             let q = if allow_probcut {
                 self.active_quality(strict_probcut)
             } else {
@@ -412,10 +443,12 @@ impl Context {
         if exact
             && leaf_max == super::endgame::LOCAL_END_MAX
             && empties == super::endgame::LOCAL_END_MAX + 1
-            && (!self.is_selective() || empties < self.runtime.endgame_probcut_min)
+            && (!self.is_selective() || empties < pc_min)
             && !self.node_limited
             && (!self.abdada.active || empties < self.abdada.defer_depth)
-            && (!self.runtime.parallel || self.abdada.active || self.exact_split_empties() > leaf_max + 1)
+            && (!self.runtime.parallel
+                || self.abdada.active
+                || self.exact_split_empties() > leaf_max + 1)
         {
             return self.nws_pre_leaf_exact(board, alpha, spec, empties, leaf_max);
         }
@@ -460,26 +493,22 @@ impl Context {
         let selective = self.is_selective();
         let use_main_etc = if exact {
             empties >= super::endgame::LOCAL_END_MAX + 2
-                || (empties == leaf_max + 1
-                    && selective
-                    && leaf_max >= self.runtime.endgame_probcut_min)
+                || (empties == leaf_max + 1 && selective && leaf_max >= pc_min)
         } else {
             depth >= MIDGAME_ETC_DEPTH
         };
-        let use_local_etc = exact
-            && empties == leaf_max + 1
-            && !use_main_etc
-            && (!selective || leaf_max < self.runtime.endgame_probcut_min);
+        let use_local_etc =
+            exact && empties == leaf_max + 1 && !use_main_etc && (!selective || leaf_max < pc_min);
 
         let quality = if allow_probcut {
             self.active_quality(strict_probcut)
         } else {
             0
         };
-        // ProbCut が構造上発生し得ない浅い帯（`empties <= endgame_probcut_min`）のみ静的に
+        // ProbCut が構造上発生し得ない浅い帯（`empties <= pc_min`）のみ静的に
         // `quality = 0`（完全読み）として TT へ保存する。それより深い帯での動的昇格は
         // 速度寄与がなく、1 箇所の追跡漏れで完全読み誤答を招くため行わない。
-        let exact_children = exact && empties <= self.runtime.endgame_probcut_min;
+        let exact_children = exact && empties <= pc_min;
         let store_quality = if exact_children { 0 } else { quality };
         let use_mid_cache = !exact && !allow_probcut;
         let mut mid_slot: Option<usize> = None;
@@ -797,13 +826,12 @@ impl Context {
 
         let probcut_selective = self.quality_override != 0 || selective;
         let skip_fh_by_tt = exact
-            && cached.is_some_and(|e| {
-                e.exact_mode && e.depth == empties && i32::from(e.upper) < beta
-            });
-        if allow_probcut
-            && probcut_selective
-            && (!exact || empties >= self.runtime.endgame_probcut_min)
-            && !(skip_fh_by_tt && self.runtime.exact_preparation)
+            && cached
+                .is_some_and(|e| e.exact_mode && e.depth == empties && i32::from(e.upper) < beta);
+        let skip_fh_for_node = skip_fh_by_tt
+            && self.runtime.exact_preparation
+            && (!self.runtime.exact_early_prep || quality >= Selectivity::Percent99.quality());
+        if allow_probcut && probcut_selective && (!exact || empties >= pc_min) && !skip_fh_for_node
         {
             let st = ensure_state!();
             if let Some(score) = self.probcut_ex(
@@ -842,15 +870,24 @@ impl Context {
         };
         let update_child_eval = self.child_needs_eval_nws(board, exact);
 
+        let use_abdada_here = self.abdada.active
+            && !self.abdada.in_shallow
+            && self.quality_override == 0
+            && if exact {
+                empties >= self.abdada.defer_depth
+            } else {
+                allow_probcut && !strict_probcut && depth >= self.abdada.defer_depth
+            };
+
         // 1 手確定時の即座探索（オーダリング不要；ABDADA 実行中は葉待機・探索中通知に参加）
         if count == 1 {
             let cand = candidates[0];
             let child_board = board.after_known_move(cand.square.bit(), cand.flips);
-            let _claim = if exact && self.abdada.active && empties >= self.abdada.defer_depth {
+            let _claim = if use_abdada_here {
                 // SAFETY: `self.abdada.active` の間は `self.runtime.in_flight` が不変に生存する。
                 let in_flight: &abdada::InFlightTable = unsafe { &*self.abdada.in_flight_raw() };
-                let child_hash = endgame::board_hash(child_board);
-                if empties <= self.abdada.leaf_depth + 1 {
+                let child_hash = abdada::in_flight_hash(child_board, child_spec);
+                if exact && empties <= self.abdada.leaf_depth + 1 {
                     if in_flight.active_count(child_hash) != 0
                         && let Some(cut_score) = self.wait_busy_leaf_nws(
                             in_flight,
@@ -871,7 +908,9 @@ impl Context {
                         abdada::FreshClaim::Acquired(c) => c,
                         abdada::FreshClaim::Busy => in_flight.enter(child_hash),
                     }
-                } else if empties >= abdada::DEEP_ELDEST_CLAIM_DEPTH {
+                } else if (exact && empties >= abdada::DEEP_ELDEST_CLAIM_DEPTH)
+                    || (!exact && depth >= abdada::MIDGAME_DEEP_ELDEST_CLAIM_DEPTH)
+                {
                     in_flight.enter(child_hash)
                 } else {
                     abdada::Claim::untracked()
@@ -945,7 +984,7 @@ impl Context {
             (main_tt_move, main_second)
         };
 
-        if exact && self.abdada.active && empties >= self.abdada.defer_depth {
+        if use_abdada_here {
             return self.nws_search_moves_abdada(
                 board,
                 state,
@@ -1543,11 +1582,9 @@ impl Context {
             }
             let passed = board.board_after_pass();
             self.enter()?;
-            if let Some(score) = crate::board::stability::null_window_upper_with_empties(
-                passed,
-                n_empties,
-                -beta,
-            ) {
+            if let Some(score) =
+                crate::board::stability::null_window_upper_with_empties(passed, n_empties, -beta)
+            {
                 self.stats.stability_cuts += 1;
                 return Ok(-score);
             }
@@ -2069,9 +2106,17 @@ impl Context {
         }
         if self.quality_override != 0
             && allow_probcut
-            && (!exact || board.empty_count() >= self.runtime.endgame_probcut_min)
-            && let Some(score) =
-                self.probcut(board, &state, depth, alpha, beta, exact, moves, strict_probcut)?
+            && (!exact || board.empty_count() >= self.active_endgame_probcut_min())
+            && let Some(score) = self.probcut(
+                board,
+                &state,
+                depth,
+                alpha,
+                beta,
+                exact,
+                moves,
+                strict_probcut,
+            )?
         {
             return Ok(Line::leaf(score));
         }
@@ -2107,7 +2152,15 @@ impl Context {
         };
         let tt_move = cached.map_or(64, |e| e.best);
         let second = cached.map_or(64, |e| e.second);
-        if exact && self.abdada.active && board.empty_count() >= self.abdada.defer_depth {
+        let use_abdada_pv = self.abdada.active
+            && !self.abdada.in_shallow
+            && self.quality_override == 0
+            && if exact {
+                board.empty_count() >= self.abdada.defer_depth
+            } else {
+                allow_probcut && !strict_probcut && depth >= self.abdada.defer_depth
+            };
+        if use_abdada_pv {
             let candidates = &mut candidates[..count];
             return self.node_search_moves_abdada(
                 position,
@@ -2130,12 +2183,7 @@ impl Context {
                 let candidate = candidates[index];
                 candidates.copy_within(index + 1..count, index);
                 count -= 1;
-                let child = self.node(
-                    candidate.child(position),
-                    -beta,
-                    -alpha,
-                    child_spec,
-                )?;
+                let child = self.node(candidate.child(position), -beta, -alpha, child_spec)?;
                 let mut line = Line::prepend(candidate.action(), &child);
                 alpha = alpha.max(line.score);
                 if alpha >= beta {
@@ -2158,12 +2206,7 @@ impl Context {
         } else {
             pick_best(candidates, 0);
             let first = candidates[0];
-            let child = self.node(
-                first.child(position),
-                -beta,
-                -alpha,
-                child_spec,
-            )?;
+            let child = self.node(first.child(position), -beta, -alpha, child_spec)?;
             (1, Line::prepend(first.action(), &child))
         };
         let mut best = self.search_siblings(
@@ -2507,11 +2550,7 @@ impl Context {
                     }
                 }
             }
-            if spec.exact
-                && self.is_selective()
-                && beta - alpha == 2
-                && (alpha & 1) != 0
-            {
+            if spec.exact && self.is_selective() && beta - alpha == 2 && (alpha & 1) != 0 {
                 let score2 = -self.nws_node(
                     child_board,
                     child_state.as_ref(),
@@ -2693,8 +2732,11 @@ impl Context {
                 sm.apply_midgame
             }
         });
-        // 完全読み準備の終盤 ProbCut は fail-high 専用のため、最小倍率（0.15; L4 時は 0.35）で既に `high >= 64` なら NNUE 呼び出しを省きます。
-        let fh_only = exact && self.runtime.exact_preparation;
+        // 完全読み準備の 99% ステージでは最終完全読み向けの上界・最善手品質を保つため fail-high 専用とし、
+        // 初期準備ステージ（83%・95%）では fail-low ProbCut も許可して準備コストを削減します。
+        let fh_only = exact
+            && self.runtime.exact_preparation
+            && (!self.runtime.exact_early_prep || quality >= Selectivity::Percent99.quality());
         if fh_only {
             let base_sigma = if use_sm {
                 let sm = self.runtime.sigma_mult.as_ref().unwrap();
@@ -2712,10 +2754,10 @@ impl Context {
             } else {
                 1.0
             };
-            let min_high =
-                ((f64::from(beta) - rule.intercept + base_sigma * rule.deviation * min_mult)
-                    / rule.slope)
-                    .ceil();
+            let min_high = ((f64::from(beta) - rule.intercept
+                + base_sigma * rule.deviation * min_mult)
+                / rule.slope)
+                .ceil();
             if min_high >= 64.0 {
                 return Ok(None);
             }
@@ -2927,7 +2969,11 @@ impl Context {
             probcut,
             strict_probcut,
         };
-        self.nws_node(board, Some(state), alpha, spec, true)
+        let prev_shallow = self.abdada.in_shallow;
+        self.abdada.in_shallow = true;
+        let res = self.nws_node(board, Some(state), alpha, spec, true);
+        self.abdada.in_shallow = prev_shallow;
+        res
     }
 
     /// 葉近傍の Null-Window 中盤探索です（置換表を使わず、評価値とモビリティでオーダリングします）。
@@ -3688,7 +3734,10 @@ mod tt_tests {
             strict_probcut: false,
         };
         let score = context.nws_node(board, None, 16, spec, true).unwrap();
-        assert_eq!(score, 16, "skipped_upper (+16) must not be overwritten by -64");
+        assert_eq!(
+            score, 16,
+            "skipped_upper (+16) must not be overwritten by -64"
+        );
     }
 
     #[test]
@@ -3753,8 +3802,10 @@ mod tt_tests {
             sigmas: ProbCutSigmas::NORMAL,
             sigma_mult: None,
             endgame_probcut_min: super::endgame::EXACT_PREPARATION_PROBCUT_MIN,
+            endgame_early_probcut_min: super::endgame::EXACT_PREPARATION_PROBCUT_MIN,
             midgame_probcut_min: u8::MAX,
             exact_preparation: true,
+            exact_early_prep: false,
             cache_epoch: 0,
             history_epoch: 0,
         });

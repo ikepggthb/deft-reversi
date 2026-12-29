@@ -491,23 +491,31 @@ impl Engine {
         } else {
             (0, self.model.evaluate(&board))
         };
-        // `RootSearch::window` が ABDADA を使う条件（候補 2 手以上）と一致させ、
+        // `RootSearch::window` が ABDADA を使う条件（候補 2 手以上・ノード上限なし）と一致させ、
         // ルート 1 手の局面でワーカーが待機ループに占有されるのを防ぎます。
-        let use_abdada_endgame = self.options.threads > 1
-            && job.node_limit.is_none()
-            && mask.count_ones() >= 2
-            && board.empty_count() > abdada::MIN_DEFER_DEPTH;
+        // 中盤（深さ `MIN_MIDGAME_ROOT_DEPTH` 以上）と終盤（空き `MIN_DEFER_DEPTH` 超）で
+        // 同じ `AbdadaSession` を継続利用し、YBWC の分割点ロック競合を排除します。
+        let can_use_abdada =
+            self.options.threads > 1 && job.node_limit.is_none() && mask.count_ones() >= 2;
         let mut abdada_session: Option<(Arc<abdada::AbdadaSession>, abdada::AbdadaSessionGuard)> =
             None;
         for (index, &iteration) in plan.iter().enumerate().skip(skip) {
             runtime.drain();
             runtime.set_stage(iteration.selectivity);
-            if iteration.exact && use_abdada_endgame && abdada_session.is_none() {
+            let iter_uses_abdada = can_use_abdada
+                && if iteration.exact {
+                    board.empty_count() > abdada::MIN_DEFER_DEPTH
+                } else {
+                    iteration.depth >= abdada::MIN_MIDGAME_ROOT_DEPTH
+                };
+            if iter_uses_abdada && abdada_session.is_none() {
                 let s = abdada::AbdadaSession::start(runtime.clone());
                 let g = abdada::AbdadaSessionGuard::new(s.clone());
                 abdada_session = Some((s, g));
+            } else if !iter_uses_abdada && abdada_session.is_some() {
+                abdada_session = None;
             }
-            let session_ref = if iteration.exact {
+            let session_ref = if iter_uses_abdada {
                 abdada_session.as_ref().map(|(s, _)| s.as_ref())
             } else {
                 None
@@ -718,6 +726,9 @@ impl Engine {
             cache_epoch: self.cache_epoch,
             history_epoch: new_history_epoch(),
             exact_preparation: job.mode == SearchMode::Exact && !job.timed_levels,
+            exact_early_prep: job.mode == SearchMode::Exact
+                && !job.timed_levels
+                && job.board.empty_count() >= 20,
             endgame_probcut_min: if (job.mode == SearchMode::Exact && !job.timed_levels)
                 || self
                     .calibration
@@ -733,6 +744,21 @@ impl Engine {
                 endgame::EXACT_PREPARATION_PROBCUT_MIN
             } else {
                 endgame::PROBCUT_MIN_EMPTIES
+            },
+            endgame_early_probcut_min: if self
+                .calibration
+                .get(rule_index(
+                    true,
+                    endgame::PROBCUT_MIN_EMPTIES,
+                    endgame::PROBCUT_MIN_EMPTIES,
+                ))
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                endgame::PROBCUT_MIN_EMPTIES
+            } else {
+                endgame::EXACT_PREPARATION_PROBCUT_MIN
             },
             midgame_probcut_min: midgame_probcut_min(&self.calibration),
         })
@@ -1455,7 +1481,11 @@ mod warm_start_tests {
             .resolve(e48, &SearchRequest::new(Goal::Plan(plan85)))
             .unwrap();
         let steps85 = engine.plan(&job85);
-        let mid85: Vec<u8> = steps85.iter().filter(|s| !s.exact).map(|s| s.depth).collect();
+        let mid85: Vec<u8> = steps85
+            .iter()
+            .filter(|s| !s.exact)
+            .map(|s| s.depth)
+            .collect();
         assert_eq!(mid85.last().copied(), Some(30));
         let end85: Vec<Selectivity> = steps85
             .iter()

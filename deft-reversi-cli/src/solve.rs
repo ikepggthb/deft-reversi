@@ -26,6 +26,9 @@ pub struct SolveArgs {
     /// ベンチマーク集計向けにタブ区切り（TSV）で詳細結果を出力する。
     #[arg(long)]
     tsv: bool,
+    /// 各イテレーション（準備探索・各選択率ステージ・最終探索）ごとのノード数と所要時間を標準エラーへ出力する。
+    #[arg(long)]
+    stages: bool,
 }
 
 /// 問題集 1 問分のデータ。
@@ -113,10 +116,12 @@ pub fn run(args: SolveArgs) -> Result<()> {
         }
         let result = search(
             &mut engine,
+            i + 1,
             problem.position,
             &args.goal,
             goal,
             args.full_pv,
+            args.stages,
         )?;
         if result.stop_reason == deft_reversi_engine::StopReason::WorkerFailed {
             return Err("engine search worker failed".into());
@@ -251,17 +256,36 @@ fn print_tsv(index: usize, position: Position, result: &SearchResult) {
 /// Ctrl-C 停止を有効にしたうえで 1 局面を探索する。
 fn search(
     engine: &mut Engine,
+    index: usize,
     position: Position,
     args: &GoalArgs,
     goal: Goal,
     full_pv: bool,
+    stages: bool,
 ) -> Result<SearchResult> {
     let mut request = args.request(goal);
     if full_pv {
         request = request.recover_endgame_pv();
     }
     let _armed = stop::arm(request.stop_handle());
-    Ok(engine.search(position, &request)?)
+    if !stages {
+        return Ok(engine.search(position, &request)?);
+    }
+    let mut prev_nodes = 0u64;
+    let mut prev_elapsed = Duration::ZERO;
+    Ok(engine.search_with(position, &request, |progress| {
+        let dn = progress.nodes.saturating_sub(prev_nodes);
+        let dt = progress.elapsed.saturating_sub(prev_elapsed);
+        prev_nodes = progress.nodes;
+        prev_elapsed = progress.elapsed;
+        eprintln!(
+            "stage\t{index}\t{}\t{}\t{:+}\t{dn}\t{:.6}",
+            position.empty_count(),
+            display::kind(Some(progress.kind)),
+            progress.score,
+            dt.as_secs_f64(),
+        );
+    })?)
 }
 
 #[cfg(test)]

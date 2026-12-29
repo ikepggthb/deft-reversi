@@ -1,4 +1,4 @@
-//! 終盤探索向けの Simplified ABDADA 並列探索モジュールです。
+//! 中盤および終盤探索向けの LazySMP + Simplified ABDADA 並列探索モジュールです。
 //!
 //! 全スレッドが同一ルート・同一探索窓で同時に探索を開始し、共有置換表（TT）と
 //! 探索中テーブル（[`InFlightTable`]）を通じて重複探索を避けながら合流バリアなしで並列化します。
@@ -24,6 +24,16 @@ const IN_FLIGHT_TAG_MASK: u64 = !IN_FLIGHT_COUNT_MASK;
 
 /// 終盤 ABDADA で子が探索中テーブルへ登録・遅延される最小空きマス数です。
 pub(super) const MIN_DEFER_DEPTH: u8 = LOCAL_END_MAX + 1;
+/// 中盤 ABDADA を起動する最小ルート探索深さです（これ未満の浅い反復は単一スレッドで即完了させる）。
+pub(super) const MIN_MIDGAME_ROOT_DEPTH: u8 = 7;
+/// 中盤 ABDADA で子が探索中テーブルへ登録・遅延される最小残り深さです。
+/// `SIMPLE_SEARCH_DEPTH`（4）未満は共有 TT を持たないため、子が TT へ書く深さ 5 以上を対象にします。
+/// `mid150` Level 21（20T）の計測で `5` が `6 / 7 / 8` より単調に高速・省ノードだったため固定しています。
+pub(super) const MIN_MIDGAME_DEFER_DEPTH: u8 = tree::SIMPLE_SEARCH_DEPTH + 1;
+/// 中盤 ABDADA で祖先 TT 巻き戻しとオーダリング後親 TT カットを有効にする最小残り深さです。
+const MIDGAME_ANCESTOR_MIN_DEPTH: u8 = 7;
+/// 中盤 ABDADA で遅延しない長男でも探索中テーブルへ登録する最小残り深さです。
+pub(super) const MIDGAME_DEEP_ELDEST_CLAIM_DEPTH: u8 = 6;
 /// ルートから何手下まで探索中テーブルの登録を行うかのウィンドウ幅です。
 const DEFER_WINDOW_PLIES: u8 = 13;
 /// ルート深さにかかわらず探索中テーブルへ登録する下限空きマス数です。
@@ -61,6 +71,21 @@ fn tag_of(hash: u64) -> u64 {
     if t == 0 { 1 << 8 } else { t }
 }
 
+/// 探索中テーブル（[`InFlightTable`]）用のハッシュ値を計算します。
+///
+/// 終盤完全読みでは盤面から残り空きマス数が一意に決まるため `board_hash` をそのまま使い、
+/// 中盤探索では同じ盤面でも残り深さや ProbCut 条件が異なる探索同士が衝突しないよう混合します。
+#[inline(always)]
+pub(super) fn in_flight_hash(board: Board, spec: SearchSpec) -> u64 {
+    let h = endgame::board_hash(board);
+    if spec.exact {
+        h
+    } else {
+        h ^ (u64::from(spec.depth).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ (u64::from(spec.probcut) << 63)
+    }
+}
+
 #[inline]
 fn decrement_slot(slot: &AtomicU64, tag: u64) {
     loop {
@@ -69,11 +94,7 @@ fn decrement_slot(slot: &AtomicU64, tag: u64) {
         if (val & IN_FLIGHT_TAG_MASK) != tag || count == 0 {
             break;
         }
-        let next = if count == 1 {
-            IN_FLIGHT_EMPTY
-        } else {
-            val - 1
-        };
+        let next = if count == 1 { IN_FLIGHT_EMPTY } else { val - 1 };
         if slot
             .compare_exchange_weak(val, next, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
@@ -234,7 +255,13 @@ pub(super) enum FreshClaim<'a> {
 }
 
 #[inline(always)]
-pub(super) fn leaf_depth_for(root_empties: u8, threads: usize, selective: bool) -> u8 {
+pub(super) fn leaf_depth_for(
+    root_empties: u8,
+    threads: usize,
+    selective: bool,
+    quality: u8,
+    exact_preparation: bool,
+) -> u8 {
     if !selective {
         match root_empties {
             31.. => MAX_LOCAL_END,
@@ -249,6 +276,11 @@ pub(super) fn leaf_depth_for(root_empties: u8, threads: usize, selective: bool) 
                 LOCAL_END_MAX - reduction
             }
         }
+    } else if exact_preparation && quality >= Selectivity::Percent99.quality() && root_empties >= 25
+    {
+        // 完全読み準備の 99% ステージでは `probcut_min = 14` で空き 13 マスに ProbCut が発生しないため、
+        // 空き 13 マスを直接ローカル終盤ソルバ（`DeepCache`）へ委譲し、100% ステージへキャッシュを引き継ぎます。
+        LOCAL_END_MAX + 1
     } else {
         LOCAL_END_MAX
     }
@@ -262,8 +294,23 @@ pub(super) fn defer_depth_for(root_empties: u8, leaf_depth: u8) -> u8 {
     base.max(leaf_depth + 1)
 }
 
+/// 中盤 ABDADA の遅延下限深さを返します（子が共有 TT へ書く最小深さ 5）。
 #[inline(always)]
-pub(super) fn pv_eldest_cap(empties: u8, threads: usize) -> u8 {
+pub(super) const fn midgame_defer_depth() -> u8 {
+    MIN_MIDGAME_DEFER_DEPTH
+}
+
+#[inline(always)]
+pub(super) fn pv_eldest_cap(spec: SearchSpec, empties: u8, threads: usize) -> u8 {
+    if !spec.exact {
+        return if spec.depth <= 10 {
+            1
+        } else if spec.depth <= 16 {
+            (threads / 2).clamp(2, u8::MAX as usize) as u8
+        } else {
+            (threads * 3 / 4).clamp(2, u8::MAX as usize) as u8
+        };
+    }
     if empties <= PV_SINGLE_ELDEST_MAX_DEPTH {
         1
     } else if empties <= PV_HALF_ELDEST_MAX_DEPTH {
@@ -304,6 +351,7 @@ struct AncestorEntry {
     tt_idx: usize,
     tt_sig: u64,
     depth: u8,
+    exact_mode: bool,
     alpha: i32,
     beta: i32,
 }
@@ -314,6 +362,7 @@ impl Default for AncestorEntry {
             tt_idx: 0,
             tt_sig: 0,
             depth: 0,
+            exact_mode: true,
             alpha: -64,
             beta: 64,
         }
@@ -352,11 +401,17 @@ impl AncestorStack {
     }
 
     #[inline(always)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
     pub(super) fn push(
         &mut self,
         tt_idx: usize,
         tt_sig: u64,
         depth: u8,
+        exact_mode: bool,
         alpha: i32,
         beta: i32,
     ) -> Option<AncestorMark> {
@@ -366,6 +421,7 @@ impl AncestorStack {
                 tt_idx,
                 tt_sig,
                 depth,
+                exact_mode,
                 alpha,
                 beta,
             };
@@ -434,9 +490,11 @@ impl AncestorStack {
         }
         for (i, entry) in self.entries[..self.len].iter().enumerate() {
             if let Some(tt) = table.get_slot(entry.tt_idx, entry.tt_sig)
-                && tt.exact_mode
+                && tt.exact_mode == entry.exact_mode
                 && tt.depth == entry.depth
-                && (tt.quality == quality || tt.quality == 0 || (quality != 0 && tt.quality > quality))
+                && (tt.quality == quality
+                    || tt.quality == 0
+                    || (quality != 0 && tt.quality > quality))
             {
                 let lower = i32::from(tt.lower);
                 let upper = i32::from(tt.upper);
@@ -485,7 +543,7 @@ fn ancestor_cutoff_respects_quality_filter() {
             },
         );
         let mut stack = AncestorStack::default();
-        let mark = stack.push(idx, sig, 18, 0, 1);
+        let mark = stack.push(idx, sig, 18, true, 0, 1);
         assert_eq!(
             stack.check_tt_due(ANCESTOR_CHECK_INTERVAL, &table, req_q),
             expected.is_some()
@@ -501,6 +559,7 @@ pub(super) struct SpeculationTarget {
     pub(super) eldest_sig: u64,
     pub(super) eldest_hash: u64,
     pub(super) eldest_depth: u8,
+    pub(super) eldest_exact: bool,
     pub(super) eldest_alpha: i32,
     pub(super) eldest_beta: i32,
 }
@@ -508,6 +567,7 @@ pub(super) struct SpeculationTarget {
 /// 各スレッドの `Context` 内に保持する終盤 ABDADA 状態です。
 pub(super) struct AbdadaState {
     pub(super) active: bool,
+    pub(super) in_shallow: bool,
     pub(super) thread_id: u8,
     pub(super) epoch_quality: u8,
     pub(super) leaf_depth: u8,
@@ -525,6 +585,7 @@ impl Default for AbdadaState {
     fn default() -> Self {
         Self {
             active: false,
+            in_shallow: false,
             thread_id: 0,
             epoch_quality: 0,
             leaf_depth: LOCAL_END_MAX,
@@ -584,6 +645,7 @@ impl AbdadaState {
         self.in_flight_ptr = in_flight as *const InFlightTable;
         self.epoch_atomic = Some(epoch_atomic);
         self.active = true;
+        self.in_shallow = false;
         self.thread_id = thread_id;
         self.epoch_quality = epoch_quality;
         self.bound_epoch = bound_epoch;
@@ -596,6 +658,7 @@ impl AbdadaState {
 
     pub(super) fn unbind(&mut self) {
         self.active = false;
+        self.in_shallow = false;
         self.epoch_quality = 0;
         self.bound_epoch = 0;
         self.epoch_ptr = std::ptr::null();
@@ -710,15 +773,11 @@ impl LeafWaiter {
 }
 
 #[inline(always)]
-pub(super) fn eldest_tt_resolved(
-    table: &Table,
-    target: &SpeculationTarget,
-    quality: u8,
-) -> bool {
+pub(super) fn eldest_tt_resolved(table: &Table, target: &SpeculationTarget, quality: u8) -> bool {
     let Some(tt) = table.get_slot(target.eldest_idx, target.eldest_sig) else {
         return false;
     };
-    if !tt.exact_mode
+    if tt.exact_mode != target.eldest_exact
         || tt.depth < target.eldest_depth
         || !(tt.quality == quality || tt.quality == 0 || (quality != 0 && tt.quality > quality))
     {
@@ -794,7 +853,10 @@ impl AbdadaSession {
         });
         let helper_count = runtime.threads.saturating_sub(1);
         if helper_count > 0 {
-            session.live_helpers.0.store(helper_count, Ordering::Release);
+            session
+                .live_helpers
+                .0
+                .store(helper_count, Ordering::Release);
             let mut jobs = Vec::with_capacity(helper_count);
             for helper_idx in 0..helper_count {
                 let s = session.clone();
@@ -907,8 +969,7 @@ impl AbdadaSession {
                 context.abdada.unbind();
                 match outcome {
                     Ok(Ok(line))
-                        if !context.aborted()
-                            && self.epoch.0.load(Ordering::Acquire) == epoch =>
+                        if !context.aborted() && self.epoch.0.load(Ordering::Acquire) == epoch =>
                     {
                         let mut job = parallel::lock(&self.job);
                         if matches!(*job, EpochJob::Running { epoch: running, .. } if running == epoch)
@@ -952,8 +1013,22 @@ impl AbdadaSession {
         let root_empties = position.board.empty_count();
         let quality = self.runtime.quality.load(Ordering::Relaxed);
         let selective = quality != 0;
-        let leaf_depth = leaf_depth_for(root_empties, self.runtime.threads, selective);
-        let defer_depth = defer_depth_for(root_empties, leaf_depth);
+        let leaf_depth = if spec.exact {
+            leaf_depth_for(
+                root_empties,
+                self.runtime.threads,
+                selective,
+                quality,
+                self.runtime.exact_preparation,
+            )
+        } else {
+            LOCAL_END_MAX
+        };
+        let defer_depth = if spec.exact {
+            defer_depth_for(root_empties, leaf_depth)
+        } else {
+            midgame_defer_depth()
+        };
         let in_flight = self
             .runtime
             .in_flight
@@ -1204,16 +1279,25 @@ impl Context {
         // SAFETY: `self.abdada.active` の間は `self.runtime.in_flight` が不変に生存し続けるため、
         // `Arc::clone` による共有参照カウントのキャッシュライン競合を完全に回避して直接借用できる。
         let in_flight: &InFlightTable = unsafe { &*self.abdada.in_flight_raw() };
+        let exact = spec.exact;
+        let depth_key = if exact { empties } else { spec.depth };
         let all_node = !cut_node;
         let joined_contended = self.abdada.take_defer_first_once() && all_node;
-        let defer_all_tt_move =
-            all_node && (LOCAL_END_MAX + 2..=SPECULATIVE_DEFER_MAX_DEPTH).contains(&empties);
-        let saved_anc = if empties >= ANCESTOR_MIN_DEPTH.max(self.abdada.defer_depth)
-            && candidates.len() > 1
-        {
+        let defer_all_tt_move = all_node
+            && if exact {
+                (LOCAL_END_MAX + 2..=SPECULATIVE_DEFER_MAX_DEPTH).contains(&empties)
+            } else {
+                spec.depth >= self.abdada.defer_depth
+            };
+        let anc_min = if exact {
+            ANCESTOR_MIN_DEPTH.max(self.abdada.defer_depth)
+        } else {
+            MIDGAME_ANCESTOR_MIN_DEPTH.max(self.abdada.defer_depth)
+        };
+        let saved_anc = if depth_key >= anc_min && candidates.len() > 1 {
             self.abdada
                 .ancestors
-                .push(tt_idx, tt_sig, spec.depth, alpha, beta)
+                .push(tt_idx, tt_sig, spec.depth, exact, alpha, beta)
         } else {
             None
         };
@@ -1242,7 +1326,7 @@ impl Context {
         {
             let cand = candidates[index];
             let child_board = board.after_known_move(cand.square.bit(), cand.flips);
-            let child_hash = endgame::board_hash(child_board);
+            let child_hash = in_flight_hash(child_board, child_spec);
             let mut claimed: Option<(Claim<'_>, bool)> = None;
 
             if remaining_count > 1 && defer_all_tt_move {
@@ -1250,7 +1334,7 @@ impl Context {
                     FreshClaim::Acquired(c) => claimed = Some((c, false)),
                     FreshClaim::Busy => tt_move_deferred = true,
                 }
-            } else if empties <= self.abdada.leaf_depth + 1 {
+            } else if exact && empties <= self.abdada.leaf_depth + 1 {
                 if in_flight.active_count(child_hash) != 0
                     && let Some(cut_score) = self.wait_busy_leaf_nws(
                         in_flight,
@@ -1273,10 +1357,12 @@ impl Context {
                     FreshClaim::Busy => in_flight.enter(child_hash),
                 };
                 claimed = Some((c, false));
-            } else if empties <= self.abdada.defer_depth {
+            } else if (exact && empties <= self.abdada.defer_depth)
+                || (!exact && spec.depth >= MIDGAME_DEEP_ELDEST_CLAIM_DEPTH)
+            {
                 let contended = in_flight.active_count(child_hash) != 0;
                 claimed = Some((in_flight.enter(child_hash), contended));
-            } else if empties >= DEEP_ELDEST_CLAIM_DEPTH {
+            } else if exact && empties >= DEEP_ELDEST_CLAIM_DEPTH {
                 claimed = Some((in_flight.enter(child_hash), false));
             } else {
                 claimed = Some((Claim::untracked(), false));
@@ -1290,8 +1376,10 @@ impl Context {
                 } else {
                     None
                 };
-                let do_split = cut_node && contended;
-                let score = with_contended_split(self, do_split, empties - 1, |ctx| {
+                // 中盤は `defer_depth = 5` で共有 TT 帯の下端まで既に ABDADA が届くため、
+                // 競合時に `defer_depth` を上書きする逆順分割は終盤のみに限定する（中盤では部分木全体の ABDADA 停止を招くため）。
+                let do_split = exact && cut_node && contended;
+                let score = with_contended_split(self, do_split, depth_key - 1, |ctx| {
                     ctx.nws_node(
                         child_board,
                         child_state.as_ref(),
@@ -1333,7 +1421,30 @@ impl Context {
         let rem = &mut candidates[..remaining_count];
         if remaining_count > 1 {
             let hist_side = usize::from(empties & 1);
-            if empties <= LOCAL_END_MAX + 1
+            if !exact {
+                if !cut_node && spec.depth <= 5 {
+                    self.score_fast_ordering(
+                        board,
+                        rem,
+                        second,
+                        tree::MIDGAME_TT_PRIORITY,
+                        hist_side,
+                    )?;
+                } else {
+                    let st: &EvalState = ensure_st!();
+                    for cand in rem.iter_mut() {
+                        let bit = cand.square.bit();
+                        let child = board.after_known_move(bit, cand.flips);
+                        let mut ord = self
+                            .midgame_ordering(st, child, bit, cand.flips, alpha, spec.depth)?
+                            + (self.end_cache.history_score(hist_side, cand.square.index()) >> 4);
+                        if cand.square.index() == second {
+                            ord += tree::MIDGAME_TT_PRIORITY / 2;
+                        }
+                        cand.ordering = ord;
+                    }
+                }
+            } else if empties <= LOCAL_END_MAX + 1
                 && (!selective || (self.runtime.exact_preparation && !cut_node))
             {
                 self.score_fast_ordering(board, rem, second, tree::ORDERING_TT, hist_side)?;
@@ -1397,15 +1508,14 @@ impl Context {
         }
 
         // オーダリング後に親 TT が他スレッドで解決していれば即カット
-        if empties >= POST_ORDER_PARENT_CUTOFF_DEPTH
-            && let Some(score) = self.parent_tt_cutoff_exact(
-                tt_idx,
-                tt_sig,
-                alpha,
-                beta,
-                spec,
-                store_quality,
-            )
+        let post_order_min = if exact {
+            POST_ORDER_PARENT_CUTOFF_DEPTH
+        } else {
+            MIDGAME_ANCESTOR_MIN_DEPTH
+        };
+        if depth_key >= post_order_min
+            && let Some(score) =
+                self.parent_tt_cutoff_exact(tt_idx, tt_sig, alpha, beta, spec, store_quality)
         {
             self.abdada.ancestors.pop(saved_anc);
             return Ok(score);
@@ -1413,7 +1523,7 @@ impl Context {
 
         // 3. 第 1 パス：未使用の候補手を優先探索し、他スレッド探索中は `deferred` へ退避
         let cut_speculation =
-            cut_node && selective && empties <= SELECTIVE_CUT_DEFER_MAX_DEPTH;
+            cut_node && selective && exact && empties <= SELECTIVE_CUT_DEFER_MAX_DEPTH;
         let reverse_contended = joined_contended && remaining_count > 1;
         let mut cut_found = false;
 
@@ -1428,12 +1538,12 @@ impl Context {
             };
             let cand = rem[idx];
             let child_board = board.after_known_move(cand.square.bit(), cand.flips);
-            let child_hash = endgame::board_hash(child_board);
+            let child_hash = in_flight_hash(child_board, child_spec);
 
             let can_defer = tt_move_tried
                 || tt_move_deferred
                 || step > 0
-                || (all_node && empties <= SPECULATIVE_DEFER_MAX_DEPTH)
+                || (all_node && (!exact || empties <= SPECULATIVE_DEFER_MAX_DEPTH))
                 || cut_speculation;
 
             let (_claim, contended) = if can_defer {
@@ -1444,7 +1554,7 @@ impl Context {
                         continue;
                     }
                 }
-            } else if empties <= self.abdada.leaf_depth + 1 {
+            } else if exact && empties <= self.abdada.leaf_depth + 1 {
                 if in_flight.active_count(child_hash) != 0
                     && let Some(cut_score) = self.wait_busy_leaf_nws(
                         in_flight,
@@ -1467,10 +1577,12 @@ impl Context {
                     FreshClaim::Busy => in_flight.enter(child_hash),
                 };
                 (c, false)
-            } else if empties <= self.abdada.defer_depth {
+            } else if (exact && empties <= self.abdada.defer_depth)
+                || (!exact && spec.depth >= MIDGAME_DEEP_ELDEST_CLAIM_DEPTH)
+            {
                 let contended = in_flight.active_count(child_hash) != 0;
                 (in_flight.enter(child_hash), contended)
-            } else if empties >= DEEP_ELDEST_CLAIM_DEPTH {
+            } else if exact && empties >= DEEP_ELDEST_CLAIM_DEPTH {
                 (in_flight.enter(child_hash), false)
             } else {
                 (Claim::untracked(), false)
@@ -1481,8 +1593,10 @@ impl Context {
             } else {
                 None
             };
-            let do_split = cut_node && contended;
-            let score = with_contended_split(self, do_split, empties - 1, |ctx| {
+            // 中盤は `defer_depth = 5` で共有 TT 帯の下端まで既に ABDADA が届くため、
+            // 競合時に `defer_depth` を上書きする逆順分割は終盤のみに限定する（中盤では部分木全体の ABDADA 停止を招くため）。
+            let do_split = exact && cut_node && contended;
+            let score = with_contended_split(self, do_split, depth_key - 1, |ctx| {
                 ctx.nws_node(
                     child_board,
                     child_state.as_ref(),
@@ -1499,7 +1613,7 @@ impl Context {
                 if score >= beta {
                     self.stats.beta_cuts += 1;
                     best_sq = cand.square.index();
-                    if selective {
+                    if !exact || selective {
                         let failed = if reverse_contended {
                             &rem[idx + 1..remaining_count]
                         } else {
@@ -1520,28 +1634,29 @@ impl Context {
 
         // 4. 第 2 パス：後回しにした候補手を探索者数が少ない順に探索（TT 再照会つき）
         if !cut_found && !deferred.is_empty() {
-            if let Some(score) = self.parent_tt_cutoff_exact(
-                tt_idx,
-                tt_sig,
-                alpha,
-                beta,
-                spec,
-                store_quality,
-            ) {
+            if let Some(score) =
+                self.parent_tt_cutoff_exact(tt_idx, tt_sig, alpha, beta, spec, store_quality)
+            {
                 self.abdada.ancestors.pop(saved_anc);
                 return Ok(score);
             }
-            let child_empties = empties - 1;
+            let child_key = depth_key - 1;
             while !deferred.is_empty() {
                 let (idx, child_hash) = {
                     let mut waiter = LeafWaiter::new();
                     loop {
                         let (slot, active) =
                             deferred.select_least_loaded(in_flight, self.abdada.thread_id);
-                        if active == 0
-                            || child_empties >= self.abdada.defer_depth
-                            || (cut_node && child_empties > self.abdada.leaf_depth)
-                        {
+                        let no_wait = if exact {
+                            active == 0
+                                || child_key >= self.abdada.defer_depth
+                                || (cut_node && child_key > self.abdada.leaf_depth)
+                        } else {
+                            // 中盤の `child_depth == 4`（`defer_depth - 1`）はシリアル実行の TT 書き込み葉のため、
+                            // 最大 10 µs 待機して他スレッドの TT 結果を回収し重複探索を抑える。
+                            active == 0 || child_key >= self.abdada.defer_depth
+                        };
+                        if no_wait {
                             break deferred.take(slot);
                         }
                         if waiter.should_poll() {
@@ -1591,17 +1706,23 @@ impl Context {
                     }
                 }
 
-                let contended = child_empties < self.abdada.defer_depth
-                    && child_empties > self.abdada.leaf_depth
-                    && in_flight.active_count(child_hash) != 0;
+                let contended = if exact {
+                    child_key < self.abdada.defer_depth
+                        && child_key > self.abdada.leaf_depth
+                        && in_flight.active_count(child_hash) != 0
+                } else {
+                    child_key >= self.abdada.defer_depth && in_flight.active_count(child_hash) != 0
+                };
                 let _claim = in_flight.enter(child_hash);
                 let child_state = if update_child_eval {
                     Some(ensure_st!().played(cand.square.bit(), cand.flips))
                 } else {
                     None
                 };
-                let do_split = cut_node && contended;
-                let score = with_contended_split(self, do_split, child_empties, |ctx| {
+                // 中盤は `defer_depth = 5` で共有 TT 帯の下端まで既に ABDADA が届くため、
+                // 競合時に `defer_depth` を上書きする逆順分割は終盤のみに限定する（中盤では部分木全体の ABDADA 停止を招くため）。
+                let do_split = exact && cut_node && contended;
+                let score = with_contended_split(self, do_split, child_key, |ctx| {
                     ctx.nws_node(
                         child_board,
                         child_state.as_ref(),
@@ -1618,7 +1739,7 @@ impl Context {
                     if score >= beta {
                         self.stats.beta_cuts += 1;
                         best_sq = cand.square.index();
-                        if selective {
+                        if !exact || selective {
                             self.end_cache.record_cutoff(
                                 usize::from(empties & 1),
                                 best_sq,
@@ -1705,12 +1826,19 @@ impl Context {
             }
         }
 
-        let cap = pv_eldest_cap(empties, self.runtime.threads);
-        let pv_guess = unique_even_score(alpha, beta);
+        let cap = pv_eldest_cap(spec, empties, self.runtime.threads);
+        // 中盤の Aspiration 窓（`alpha > -64 && beta < 64`）では、長男上限を超えたスレッドが
+        // `beta - 1`（窓 `[beta - 1, beta]`）で兄弟を投機探索し、真の fail-high を即カットしつつ
+        // 長男完了時に巻き戻すことで 20T の並列効率を高める。
+        let pv_guess = if spec.exact {
+            unique_even_score(alpha, beta)
+        } else {
+            (alpha > -64 && beta < 64).then_some(beta - 1)
+        };
 
         let eldest_cand = candidates[0];
         let eldest_board = board.after_known_move(eldest_cand.square.bit(), eldest_cand.flips);
-        let eldest_hash = endgame::board_hash(eldest_board);
+        let eldest_hash = in_flight_hash(eldest_board, child_spec);
         let (eldest_idx, eldest_sig) = self.runtime.table.slot(eldest_board);
 
         let mut best = Line::leaf(-65);
@@ -1725,12 +1853,7 @@ impl Context {
             } else {
                 Claim::untracked()
             };
-            let child = self.node(
-                eldest_cand.child(position),
-                -beta,
-                -alpha,
-                child_spec,
-            )?;
+            let child = self.node(eldest_cand.child(position), -beta, -alpha, child_spec)?;
             drop(_claim);
             if self.abdada_aborted() {
                 return Err(Aborted);
@@ -1750,6 +1873,7 @@ impl Context {
             eldest_sig,
             eldest_hash,
             eldest_depth: child_spec.depth,
+            eldest_exact: child_spec.exact,
             eldest_alpha: -beta,
             eldest_beta: -alpha,
         };
@@ -1759,7 +1883,7 @@ impl Context {
                 return Err(Aborted);
             }
             let child_board = board.after_known_move(cand.square.bit(), cand.flips);
-            let child_hash = endgame::board_hash(child_board);
+            let child_hash = in_flight_hash(child_board, child_spec);
 
             if eldest_deferred {
                 deferred.push(idx, child_hash);
@@ -1769,7 +1893,7 @@ impl Context {
                     && let FreshClaim::Acquired(_claim) = in_flight.claim_fresh(child_hash)
                 {
                     let saved = self.abdada.speculation.replace(eldest_target);
-                    let child_state = if self.child_needs_eval_nws(board, true) {
+                    let child_state = if self.child_needs_eval_nws(board, spec.exact) {
                         Some(position.state.played(cand.square.bit(), cand.flips))
                     } else {
                         None
@@ -1788,7 +1912,7 @@ impl Context {
                     if self.abdada_aborted() {
                         return Err(Aborted);
                     }
-                    // `-guess - 1 == -beta` なので、巻き戻しなしで `-child_score >= beta` が成立したら
+                    // 巻き戻しなしで `-child_score >= beta` が成立したら
                     // 長男の完了を待たずに PV ベータカットを即確定できる。
                     if !unwound && -child_score >= beta {
                         self.stats.beta_cuts += 1;
@@ -1851,12 +1975,7 @@ impl Context {
                 l
             } else {
                 let _claim = in_flight.enter(eldest_hash);
-                let child = self.node(
-                    eldest_cand.child(position),
-                    -beta,
-                    -alpha,
-                    child_spec,
-                )?;
+                let child = self.node(eldest_cand.child(position), -beta, -alpha, child_spec)?;
                 Line::prepend(eldest_cand.action(), &child)
             };
             if self.abdada_aborted() {
@@ -1920,8 +2039,7 @@ impl Context {
             }
 
             let mut claim = in_flight.enter(child_hash);
-            let (line, _) =
-                self.sibling(position, cand, (alpha, beta), child_spec, true, None)?;
+            let (line, _) = self.sibling(position, cand, (alpha, beta), child_spec, true, None)?;
             claim.release();
             if self.abdada_aborted() {
                 return Err(Aborted);
