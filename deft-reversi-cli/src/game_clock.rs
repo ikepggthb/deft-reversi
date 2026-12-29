@@ -6,7 +6,7 @@
 use crate::stop;
 use deft_reversi_engine::{
     Action, Engine, EngineError, Goal, Position, Progress, ResultKind, SearchRequest, SearchResult,
-    Selectivity, StopReason,
+    Selectivity, StopHandle, StopReason,
 };
 use std::time::Duration;
 
@@ -77,6 +77,29 @@ impl Budget {
         reuse_pv: bool,
         keep_generation: bool,
         max_level: u8,
+        report: impl FnMut(&Progress),
+    ) -> Result<SearchResult, EngineError> {
+        self.search_with_stop_hook(
+            engine,
+            pos,
+            reuse_pv,
+            keep_generation,
+            max_level,
+            |_| {},
+            report,
+        )
+    }
+
+    /// 外部キャンセル用の [`StopHandle`] 受け取りフック付きで反復深化探索を実行する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_stop_hook(
+        self,
+        engine: &mut Engine,
+        pos: Position,
+        reuse_pv: bool,
+        keep_generation: bool,
+        max_level: u8,
+        on_stop_handle: impl FnOnce(StopHandle),
         mut report: impl FnMut(&Progress),
     ) -> Result<SearchResult, EngineError> {
         let mut request = SearchRequest::timed_levels(max_level, self.hard).skip_pv_recovery();
@@ -88,6 +111,7 @@ impl Budget {
         }
         let handle = request.stop_handle();
         let _armed = stop::arm(handle.clone());
+        on_stop_handle(handle.clone());
         let mut forecast = Forecast {
             empties: pos.empty_count(),
             ..Forecast::default()
