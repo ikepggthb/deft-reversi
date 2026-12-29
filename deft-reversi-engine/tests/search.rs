@@ -71,8 +71,12 @@ fn exact_matches_exhaustive_and_pv_is_legal() {
 fn skipping_pv_recovery_keeps_the_best_move_and_score() {
     let board = position(9, 14);
     let mut engine = engine(1);
+    // 置換表を温めた状態で比較し、同点最善手間の冷/温タイブレーク差ではなく
+    // `skip_pv_recovery` 自体の有無による一致性を検証します。
+    let warmup = engine.search(board, &exact()).unwrap();
     let expected = engine.search(board, &exact()).unwrap();
     let without_recovery = engine.search(board, &exact().skip_pv_recovery()).unwrap();
+    assert_eq!(expected.score, warmup.score);
     assert_eq!(without_recovery.stop_reason, StopReason::Completed);
     assert!(without_recovery.is_solved());
     assert_eq!(without_recovery.best_move, expected.best_move);

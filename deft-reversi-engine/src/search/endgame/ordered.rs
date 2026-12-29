@@ -186,16 +186,21 @@ fn ordered_fast_with_hints_inner(
         };
         let score = search_ordered_child_high(action, n_empties, beta, presorted, &mut env);
         let final_score = score.max(skipped_upper);
-        env.cache.deep.store(slot, board, n_empties, alpha, final_score);
+        env.cache
+            .deep
+            .store(slot, board, n_empties, alpha, final_score);
         return final_score;
     }
 
     cache.shallow.nodes += list.len as u64;
+    let isolated = super::shallow::isolated_empties(!(board.player_bits() | board.opponent_bits()));
     let use_hints = hints.complete;
     for mv in list.as_mut_slice() {
+        let sq = usize::from(mv.square);
         let next_moves = mv.child.get_moves();
         mv.next_moves = next_moves;
-        let mut ord = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
+        let mut ord =
+            endgame_ordering_sq(mv.child, next_moves, sq) + ((((isolated >> sq) & 1) as i32) << 12);
         if use_hints && let Some(raw) = hints.score_of(mv.square) {
             // raw は 1/128 石単位。* 96 により 1 石 = 12288（モビリティ 0.75 手相当）で合成。
             ord += raw * 96;
@@ -380,7 +385,10 @@ fn ordered_fast_low(
         return 64;
     }
 
-    list.evaluate_moves(&mut cache.shallow.nodes);
+    list.evaluate_moves(
+        !(board.player_bits() | board.opponent_bits()),
+        &mut cache.shallow.nodes,
+    );
 
     let mut best = -65;
     let next_alpha_n = pack_alpha_empties(-beta, n_empties - 1);
@@ -592,7 +600,10 @@ fn ordered_fast_high<S: FastStop>(
         return final_score;
     }
 
-    list.evaluate_moves(&mut env.cache.shallow.nodes);
+    list.evaluate_moves(
+        !(board.player_bits() | board.opponent_bits()),
+        &mut env.cache.shallow.nodes,
+    );
 
     let mut best = skipped_upper;
     for from in 0..list.len {
@@ -702,8 +713,7 @@ fn ordered_fast_boundary_inner<S: FastStop>(
         let next_moves = child.get_moves();
         let next_presorted = without_presorted(presorted, sq);
         env.cache.shallow.nodes += 1;
-        let score =
-            search_child_dispatch(child, n_empties, beta, next_moves, next_presorted, env);
+        let score = search_child_dispatch(child, n_empties, beta, next_moves, next_presorted, env);
         if env.stop.stopped() {
             return (ABORTED_SCORE, 64);
         }
@@ -716,8 +726,11 @@ fn ordered_fast_boundary_inner<S: FastStop>(
     if tt_move < 64 {
         let bit = 1u64 << tt_move;
         if (moves & bit) != 0 {
-            let flips =
-                flip_square(usize::from(tt_move), board.player_bits(), board.opponent_bits());
+            let flips = flip_square(
+                usize::from(tt_move),
+                board.player_bits(),
+                board.opponent_bits(),
+            );
             if flips == board.opponent_bits() {
                 return (64, tt_move);
             }
@@ -728,7 +741,7 @@ fn ordered_fast_boundary_inner<S: FastStop>(
             let score =
                 search_child_dispatch(child, n_empties, beta, next_moves, next_presorted, env);
             if env.stop.stopped() {
-                return (0, 64);
+                return (ABORTED_SCORE, 64);
             }
             if score >= beta {
                 env.cache.deep.store(slot, board, n_empties, alpha, score);
@@ -803,7 +816,10 @@ fn ordered_fast_boundary_inner<S: FastStop>(
         return (best, best_sq);
     }
 
-    list.evaluate_moves(&mut env.cache.shallow.nodes);
+    list.evaluate_moves(
+        !(board.player_bits() | board.opponent_bits()),
+        &mut env.cache.shallow.nodes,
+    );
 
     for from in 0..list.len {
         if env.stop.stopped() {
@@ -1180,13 +1196,18 @@ impl<const CAP: usize> SmallMoveList<CAP> {
     }
 
     /// 全候補手の合法手マスクと高速終盤オーダリングスコアを計算し、評価した候補手数をノード数へ計上します。
+    /// 同じ相手合法手数帯では孤立 1 空きマス（周囲 8 マスに他の空きがない手止まり確定マス）を
+    /// `+4096`（合法手数 1 段階 `16384` 未満・隅確定辺石 2 段分）だけ優先します。
     #[inline(always)]
-    fn evaluate_moves(&mut self, nodes: &mut u64) {
+    fn evaluate_moves(&mut self, empty: u64, nodes: &mut u64) {
+        let isolated = super::shallow::isolated_empties(empty);
         *nodes += self.len as u64;
         for mv in self.as_mut_slice() {
+            let sq = usize::from(mv.square);
             let next_moves = mv.child.get_moves();
             mv.next_moves = next_moves;
-            mv.ordering = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
+            mv.ordering = endgame_ordering_sq(mv.child, next_moves, sq)
+                + ((((isolated >> sq) & 1) as i32) << 12);
         }
     }
 

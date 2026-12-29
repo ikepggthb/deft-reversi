@@ -1948,11 +1948,14 @@ impl Context {
             }
         } else if rem_count > 1 {
             self.count_work(rem_count as u64)?;
+            let isolated = super::endgame::isolated_empties(!(player | opponent));
             let second = cached.map_or(64, |e| e.second);
             for mv in rem.iter_mut() {
+                let sq = usize::from(mv.square);
                 let next_moves = mv.child.get_moves();
                 mv.next_moves = next_moves;
-                let mut ord = endgame_ordering_sq(mv.child, next_moves, usize::from(mv.square));
+                let mut ord = endgame_ordering_sq(mv.child, next_moves, sq)
+                    + ((((isolated >> sq) & 1) as i32) << 12);
                 if mv.square == second {
                     ord += ORDERING.tt / 2;
                 }

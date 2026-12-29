@@ -15,14 +15,14 @@ mod shallow;
 mod small;
 pub(in crate::search) use local_tt::board_hash;
 pub(super) use local_tt::{EndgameCache, new_cache_epoch, new_history_epoch};
+pub(in crate::search) use ordered::E12EvalHints;
 pub(super) use ordered::endgame_ordering;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) use ordered::{
-    FastStop, NeverStop, endgame_ordering_sq, is_aborted_score, ordered_fast,
-    ordered_fast_boundary,
+    FastStop, NeverStop, endgame_ordering_sq, is_aborted_score, ordered_fast, ordered_fast_boundary,
 };
-pub(in crate::search) use ordered::E12EvalHints;
 use parity::{Empties, odd_quadrants, odd_regions, sort_last4};
+pub(in crate::search) use shallow::isolated_empties;
 
 /// 浅い専用カーネル（5〜6 マス）の上限空きマス数です。
 pub(in crate::search) const TAIL_EMPTIES: u8 = 6;

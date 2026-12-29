@@ -343,7 +343,7 @@ impl Context {
 
 /// 周囲 8 マス（キングの移動範囲）に他の空きマスが存在しない「孤立空きマス」のマスクを返します。
 #[inline(always)]
-fn isolated_empties(empty: u64) -> u64 {
+pub(in crate::search) fn isolated_empties(empty: u64) -> u64 {
     let horizontal = ((empty >> 1) & 0x7f7f7f7f7f7f7f7f) | ((empty << 1) & 0xfefefefefefefefe);
     let row = horizontal | empty;
     let around = horizontal | (row >> 8) | (row << 8);
