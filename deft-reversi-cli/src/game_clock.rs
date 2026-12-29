@@ -14,7 +14,7 @@
 use crate::stop;
 use deft_reversi_engine::{
     Action, Engine, EngineError, Goal, Position, Progress, ResultKind, SearchRequest, SearchResult,
-    StopReason,
+    StopHandle, StopReason,
 };
 use std::sync::{Condvar, Mutex};
 use std::thread;
@@ -117,7 +117,9 @@ impl Budget {
     /// 平常時の途中打ち切り上限 `max` も初手向けに余裕を持たせる（`hard` 上限を超えない範囲でクランプする）。
     pub fn with_cold_start(mut self) -> Self {
         self.soft = self.soft.saturating_mul(2).min(self.hard);
-        self.max = (self.soft.saturating_mul(4) / 3).min(self.hard).max(self.soft);
+        self.max = (self.soft.saturating_mul(4) / 3)
+            .min(self.hard)
+            .max(self.soft);
         self
     }
 
@@ -140,6 +142,29 @@ impl Budget {
         reuse_pv: bool,
         keep_generation: bool,
         max_level: u8,
+        report: impl FnMut(&Progress),
+    ) -> Result<SearchResult, EngineError> {
+        self.search_with_stop_hook(
+            engine,
+            pos,
+            reuse_pv,
+            keep_generation,
+            max_level,
+            |_| {},
+            report,
+        )
+    }
+
+    /// 外部キャンセル用の [`StopHandle`] 受け取りフック付きで反復深化探索を実行する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_stop_hook(
+        self,
+        engine: &mut Engine,
+        pos: Position,
+        reuse_pv: bool,
+        keep_generation: bool,
+        max_level: u8,
+        on_stop_handle: impl FnOnce(StopHandle),
         mut report: impl FnMut(&Progress),
     ) -> Result<SearchResult, EngineError> {
         let mut request = SearchRequest::timed_levels(max_level, self.hard).skip_pv_recovery();
@@ -151,6 +176,7 @@ impl Budget {
         }
         let handle = request.stop_handle();
         let _armed = stop::arm(handle.clone());
+        on_stop_handle(handle.clone());
         let mut controller = TimeController::new(self);
         let start = Instant::now();
         let watchdog = (
@@ -306,8 +332,10 @@ impl TimeController {
             ResultKind::Endgame { .. } => true,
         };
         let pv_changed = meaningful && self.best.is_some() && self.best != best;
-        let score_drop =
-            meaningful && self.last_score.is_some_and(|prev| score <= prev - SCORE_DROP_THRESHOLD);
+        let score_drop = meaningful
+            && self
+                .last_score
+                .is_some_and(|prev| score <= prev - SCORE_DROP_THRESHOLD);
 
         let mut extended_for_drop = false;
         if score_drop {
@@ -366,11 +394,9 @@ impl TimeController {
         } else {
             1.0
         };
-        let continue_limit = (self.budget.soft.as_secs_f64()
-            * base_ratio
-            * stability_scale
-            * extension_scale)
-            .min(self.current_max.as_secs_f64());
+        let continue_limit =
+            (self.budget.soft.as_secs_f64() * base_ratio * stability_scale * extension_scale)
+                .min(self.current_max.as_secs_f64());
 
         Decision {
             stop: elapsed.as_secs_f64() >= continue_limit,
@@ -493,7 +519,11 @@ mod tests {
 
         // Stable move stops once elapsed reaches 38% of soft (380 ms).
         let mut stable = TimeController::new(budget);
-        assert!(!stable.on_progress(ms(100), depth(8), Some(depth(10)), first, 0).stop);
+        assert!(
+            !stable
+                .on_progress(ms(100), depth(8), Some(depth(10)), first, 0)
+                .stop
+        );
         let d_stable = stable.on_progress(ms(400), depth(10), Some(depth(12)), first, 0);
         assert!(d_stable.stop);
         assert_eq!(d_stable.deadline, ms(2000));
@@ -501,7 +531,11 @@ mod tests {
         // PV change at 400 ms extends deadline from 2000 ms to 2250 ms and raises
         // continue_limit to 380 * (2250 / 2000) = 427.5 ms, allowing confirmation.
         let mut flipped = TimeController::new(budget);
-        assert!(!flipped.on_progress(ms(100), depth(8), Some(depth(10)), first, 0).stop);
+        assert!(
+            !flipped
+                .on_progress(ms(100), depth(8), Some(depth(10)), first, 0)
+                .stop
+        );
         let d_flip = flipped.on_progress(ms(400), depth(10), Some(depth(12)), second, 0);
         assert!(!d_flip.stop);
         assert_eq!(d_flip.deadline, ms(2250));
@@ -517,7 +551,11 @@ mod tests {
         };
         let mv = Some("d3".parse().unwrap());
         let mut ctrl = TimeController::new(budget);
-        assert!(!ctrl.on_progress(ms(100), depth(8), Some(depth(10)), mv, 2).stop);
+        assert!(
+            !ctrl
+                .on_progress(ms(100), depth(8), Some(depth(10)), mv, 2)
+                .stop
+        );
         // 4-stone drop at 900 ms extends deadline halfway to hard (2500 ms) and continues.
         let d = ctrl.on_progress(ms(900), depth(10), Some(depth(12)), mv, -2);
         assert!(!d.stop);
@@ -541,11 +579,20 @@ mod tests {
         };
         let mv = Some("d3".parse().unwrap());
         let mut mid = TimeController::new(budget);
-        assert!(mid.on_progress(ms(400), depth(16), Some(depth(18)), mv, 0).stop);
+        assert!(
+            mid.on_progress(ms(400), depth(16), Some(depth(18)), mv, 0)
+                .stop
+        );
         let mut end = TimeController::new(budget);
         assert!(
-            !end.on_progress(ms(400), depth(16), Some(stage(Selectivity::Percent85)), mv, 0)
-                .stop
+            !end.on_progress(
+                ms(400),
+                depth(16),
+                Some(stage(Selectivity::Percent85)),
+                mv,
+                0
+            )
+            .stop
         );
         assert!(
             end.on_progress(
@@ -568,7 +615,11 @@ mod tests {
             hard: ms(3),
         };
         let mut ctrl = TimeController::new(budget);
-        assert!(!ctrl.on_progress(ms(50), stage(Selectivity::Full), None, None, 0).stop);
+        assert!(
+            !ctrl
+                .on_progress(ms(50), stage(Selectivity::Full), None, None, 0)
+                .stop
+        );
     }
 
     #[test]
@@ -578,14 +629,26 @@ mod tests {
             .with_cold_start();
         let mv = Some("c4".parse().unwrap());
         let mut ctrl = TimeController::new(budget);
-        for (t, d) in [(20, 18), (39, 20), (74, 22), (127, 24), (175, 26), (855, 28)] {
+        for (t, d) in [
+            (20, 18),
+            (39, 20),
+            (74, 22),
+            (127, 24),
+            (175, 26),
+            (855, 28),
+        ] {
             assert!(
-                !ctrl.on_progress(ms(t), depth(d), Some(depth(d + 2)), mv, 3).stop,
+                !ctrl
+                    .on_progress(ms(t), depth(d), Some(depth(d + 2)), mv, 3)
+                    .stop,
                 "cold start stopped too early at {t} ms (depth {d})"
             );
         }
         // Once past ~30% of cold soft (~1.7s), a stable iteration stops cleanly.
-        assert!(ctrl.on_progress(ms(1900), depth(30), Some(depth(32)), mv, 3).stop);
+        assert!(
+            ctrl.on_progress(ms(1900), depth(30), Some(depth(32)), mv, 3)
+                .stop
+        );
     }
 
     #[test]
@@ -598,13 +661,36 @@ mod tests {
         };
         let mv = Some("d3".parse().unwrap());
         let mut ctrl = TimeController::new(budget);
-        assert!(!ctrl.on_progress(ms(10), depth(8), Some(depth(10)), mv, 0).stop);
-        assert!(!ctrl.on_progress(ms(30), depth(10), Some(depth(12)), mv, 0).stop);
-        assert!(!ctrl.on_progress(ms(60), depth(12), Some(depth(14)), mv, 0).stop);
-        assert!(!ctrl.on_progress(ms(110), depth(14), Some(depth(16)), mv, 0).stop);
+        assert!(
+            !ctrl
+                .on_progress(ms(10), depth(8), Some(depth(10)), mv, 0)
+                .stop
+        );
+        assert!(
+            !ctrl
+                .on_progress(ms(30), depth(10), Some(depth(12)), mv, 0)
+                .stop
+        );
+        assert!(
+            !ctrl
+                .on_progress(ms(60), depth(12), Some(depth(14)), mv, 0)
+                .stop
+        );
+        assert!(
+            !ctrl
+                .on_progress(ms(110), depth(14), Some(depth(16)), mv, 0)
+                .stop
+        );
         // 4 consecutive stable steps -> scale 0.80 -> continue_limit = 304 ms.
-        assert!(!ctrl.on_progress(ms(280), depth(16), Some(depth(18)), mv, 0).stop);
-        assert!(ctrl.on_progress(ms(320), depth(18), Some(depth(20)), mv, 0).stop);
+        assert!(
+            !ctrl
+                .on_progress(ms(280), depth(16), Some(depth(18)), mv, 0)
+                .stop
+        );
+        assert!(
+            ctrl.on_progress(ms(320), depth(18), Some(depth(20)), mv, 0)
+                .stop
+        );
     }
 
     #[test]
