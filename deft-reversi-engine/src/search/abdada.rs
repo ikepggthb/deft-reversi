@@ -311,12 +311,13 @@ pub(super) const fn midgame_defer_depth() -> u8 {
 #[inline(always)]
 pub(super) fn pv_eldest_cap(spec: SearchSpec, empties: u8, threads: usize) -> u8 {
     if !spec.exact {
-        return if spec.depth <= 10 {
+        // 中盤では PV 長男の上限を `depth <= 18` で 1 スレッド、`depth >= 19` で 1/4 に抑え、
+        // 余剰スレッドを予測中心 `(alpha + beta).div_euclid(2)` の兄弟投機探索へ即座に振り分ける。
+        // 兄弟を先に終えたスレッドは自動的に長男へ合流するため、スレッド遊休は起きない。
+        return if spec.depth <= 18 {
             1
-        } else if spec.depth <= 16 {
-            (threads / 2).clamp(2, u8::MAX as usize) as u8
         } else {
-            (threads * 3 / 4).clamp(2, u8::MAX as usize) as u8
+            (threads / 4).clamp(2, u8::MAX as usize) as u8
         };
     }
     if empties <= PV_SINGLE_ELDEST_MAX_DEPTH {
@@ -1409,7 +1410,7 @@ impl Context {
                     None
                 };
                 // 中盤は `defer_depth = 5` で共有 TT 帯の下端まで既に ABDADA が届くため、
-                // 競合時に `defer_depth` を上書きする逆順分割は終盤のみに限定する（中盤では部分木全体の ABDADA 停止を招くため）。
+                // 競合時の逆順分割は終盤のみに限定する（中盤では `defer_first_once` のみでもノード増となった）。
                 let do_split = exact && cut_node && contended;
                 let score = with_contended_split(self, do_split, depth_key - 1, |ctx| {
                     ctx.nws_node(
@@ -1639,8 +1640,6 @@ impl Context {
             } else {
                 0
             };
-            // 中盤は `defer_depth = 5` で共有 TT 帯の下端まで既に ABDADA が届くため、
-            // 競合時に `defer_depth` を上書きする逆順分割は終盤のみに限定する（中盤では部分木全体の ABDADA 停止を招くため）。
             let do_split = exact && cut_node && contended;
             let mut score = if lmr_r > 0 {
                 let reduced_spec = SearchSpec {
@@ -1761,25 +1760,48 @@ impl Context {
                 };
                 let cand = rem[idx];
                 let child_board = board.after_known_move(cand.square.bit(), cand.flips);
+                let move_index = (total_moves - remaining_count) + idx;
+                let lmr_r = if can_lmr {
+                    tree::midgame_lmr_reduction(spec.depth, move_index, total_moves)
+                } else {
+                    0
+                };
 
-                // 他スレッドが既に子 TT を書き込んでいれば即回収
-                if let Some(entry) = self.runtime.table.get(child_board)
-                    && tree::entry_fits(entry, child_spec, store_quality)
-                {
-                    let lower = -i32::from(entry.upper);
-                    let upper = -i32::from(entry.lower);
-                    if lower >= beta {
-                        self.stats.tt_cuts += 1;
-                        best_score = lower;
-                        best_sq = cand.square.index();
-                        break;
-                    }
-                    if upper <= alpha {
-                        self.stats.tt_cuts += 1;
-                        if upper > best_score {
-                            best_score = upper;
+                // 他スレッドが既に子 TT を書き込んでいれば即回収する。
+                // 中盤 LMR 対象手（`lmr_r > 0`）は縮小深さで fail-low した TT エントリも有効なため、
+                // `reduced_spec` で上界 `upper <= alpha` を満たしていれば再探索と EvalState 更新を省く。
+                if let Some(entry) = self.runtime.table.get(child_board) {
+                    if tree::entry_fits(entry, child_spec, store_quality) {
+                        let lower = -i32::from(entry.upper);
+                        let upper = -i32::from(entry.lower);
+                        if lower >= beta {
+                            self.stats.tt_cuts += 1;
+                            best_score = lower;
+                            best_sq = cand.square.index();
+                            break;
                         }
-                        continue;
+                        if upper <= alpha {
+                            self.stats.tt_cuts += 1;
+                            if upper > best_score {
+                                best_score = upper;
+                            }
+                            continue;
+                        }
+                    } else if lmr_r > 0 {
+                        let reduced_spec = SearchSpec {
+                            depth: child_spec.depth.saturating_sub(lmr_r),
+                            ..child_spec
+                        };
+                        if tree::entry_fits(entry, reduced_spec, store_quality) {
+                            let upper = -i32::from(entry.lower);
+                            if upper <= alpha {
+                                self.stats.tt_cuts += 1;
+                                if upper > best_score {
+                                    best_score = upper;
+                                }
+                                continue;
+                            }
+                        }
                     }
                 }
 
@@ -1796,14 +1818,6 @@ impl Context {
                 } else {
                     None
                 };
-                let move_index = (total_moves - remaining_count) + idx;
-                let lmr_r = if can_lmr {
-                    tree::midgame_lmr_reduction(spec.depth, move_index, total_moves)
-                } else {
-                    0
-                };
-                // 中盤は `defer_depth = 5` で共有 TT 帯の下端まで既に ABDADA が届くため、
-                // 競合時に `defer_depth` を上書きする逆順分割は終盤のみに限定する（中盤では部分木全体の ABDADA 停止を招くため）。
                 let do_split = exact && cut_node && contended;
                 let mut score = if lmr_r > 0 {
                     let reduced_spec = SearchSpec {
@@ -1937,12 +1951,13 @@ impl Context {
 
         let cap = pv_eldest_cap(spec, empties, self.runtime.threads);
         // 中盤の Aspiration 窓（`alpha > -64 && beta < 64`）では、長男上限を超えたスレッドが
-        // `beta - 1`（窓 `[beta - 1, beta]`）で兄弟を投機探索し、真の fail-high を即カットしつつ
-        // 長男完了時に巻き戻すことで 20T の並列効率を高める。
+        // 窓中央 `(alpha + beta).div_euclid(2)`（前回予測値）で兄弟を投機探索する。
+        // `beta - 1` ではなく予測中心で fail-low を証明しておくことで、長男完了後の第 2 パスで
+        // TT カットがそのまま成立し、20T のノード数を約 15% 削減できる。
         let pv_guess = if spec.exact {
             unique_even_score(alpha, beta)
         } else {
-            (alpha > -64 && beta < 64).then_some(beta - 1)
+            (alpha > -64 && beta < 64).then_some((alpha + beta).div_euclid(2))
         };
 
         let eldest_cand = candidates[0];

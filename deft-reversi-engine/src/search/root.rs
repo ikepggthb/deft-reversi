@@ -445,11 +445,12 @@ pub(super) fn search_root_window_abdada(
         0
     };
     let cap = abdada::pv_eldest_cap(spec, empties, context.runtime.threads);
-    // 中盤 Aspiration 窓では長男上限超過スレッドが `[beta - 1, beta]` で兄弟を投機探索する。
+    // 中盤 Aspiration 窓では長男上限超過スレッドが予測中心 `(alpha + beta).div_euclid(2)` で兄弟を投機探索し、
+    // 長男完了後の第 2 パスでそのまま TT fail-low カットできるようにする。
     let pv_guess = if spec.exact {
         abdada::unique_even_score(alpha, beta)
     } else {
-        (alpha > -64 && beta < 64).then_some(beta - 1)
+        (alpha > -64 && beta < 64).then_some((alpha + beta).div_euclid(2))
     };
     let is_null_window = beta - alpha == 1;
 
