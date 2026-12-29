@@ -294,8 +294,30 @@ pub(super) fn leaf_depth_for(
     }
 }
 
+/// 単独選択終盤（85%〜99%）の広い Aspiration 窓（`beta - alpha > 2`）で兄弟投機に用いる
+/// 偶数スコア予測中心を返します（完全読み終盤の偶数スコア整合性を保ちつつ並列投機を有効化します）。
 #[inline(always)]
-pub(super) fn defer_depth_for(root_empties: u8, leaf_depth: u8) -> u8 {
+pub(super) fn selective_even_guess(alpha: i32, beta: i32) -> Option<i32> {
+    if alpha <= -64 || beta >= 64 || beta - alpha <= 2 {
+        return None;
+    }
+    let mid = (alpha + beta).div_euclid(2);
+    let even = (mid & !1).clamp(alpha + 1, beta - 1);
+    let even = if (even & 1) != 0 {
+        (even - 1).max(alpha)
+    } else {
+        even
+    };
+    Some(even.clamp(alpha, beta - 1))
+}
+
+#[inline(always)]
+pub(super) fn defer_depth_for(root_empties: u8, leaf_depth: u8, standalone_selective: bool) -> u8 {
+    // 単独選択終盤（85%〜99%、30〜40 空き）は ProbCut で深い部分木が大幅に刈られるため、
+    // `root_empties - 13` で遅延を止めずローカル終盤直上（`LOCAL_END_MAX + 1 = 13`）まで並列化する。
+    if standalone_selective {
+        return (LOCAL_END_MAX + 1).max(leaf_depth + 1);
+    }
     let base = root_empties
         .saturating_sub(DEFER_WINDOW_PLIES)
         .clamp(LOCAL_END_MAX + 1, MAX_DEFER_DEPTH);
@@ -309,7 +331,12 @@ pub(super) const fn midgame_defer_depth() -> u8 {
 }
 
 #[inline(always)]
-pub(super) fn pv_eldest_cap(spec: SearchSpec, empties: u8, threads: usize) -> u8 {
+pub(super) fn pv_eldest_cap(
+    spec: SearchSpec,
+    empties: u8,
+    threads: usize,
+    standalone_selective: bool,
+) -> u8 {
     if !spec.exact {
         // 中盤では PV 長男の上限を `depth <= 18` で 1 スレッド、`depth >= 19` で 1/4 に抑え、
         // 余剰スレッドを予測中心 `(alpha + beta).div_euclid(2)` の兄弟投機探索へ即座に振り分ける。
@@ -319,6 +346,11 @@ pub(super) fn pv_eldest_cap(spec: SearchSpec, empties: u8, threads: usize) -> u8
         } else {
             (threads / 4).clamp(2, u8::MAX as usize) as u8
         };
+    }
+    if standalone_selective {
+        // 単独選択終盤（85%〜99%）では ProbCut により PV 長男が完全読みより大幅に細く、
+        // 長男上限を 1 スレッドに絞って残りを兄弟投機へ回す方が 32〜40 空き全般で大幅に省ノード・高速。
+        return 1;
     }
     if empties <= PV_SINGLE_ELDEST_MAX_DEPTH {
         1
@@ -1050,7 +1082,11 @@ impl AbdadaSession {
             0
         };
         let defer_depth = if spec.exact {
-            defer_depth_for(root_empties, leaf_depth)
+            defer_depth_for(
+                root_empties,
+                leaf_depth,
+                selective && !self.runtime.exact_preparation,
+            )
         } else {
             midgame_defer_depth()
         };
@@ -1313,9 +1349,17 @@ impl Context {
         let depth_key = if exact { empties } else { spec.depth };
         let all_node = !cut_node;
         let joined_contended = self.abdada.take_defer_first_once() && all_node;
+        let standalone_selective = exact && selective && !self.runtime.exact_preparation;
+        // 単独選択終盤では空き 25〜40 マス帯でも All-node 先頭手（TT 手）を投機遅延し、
+        // 32〜40 空きの上位階層での複数スレッド重複衝突を抑える。
+        let spec_defer_max = if standalone_selective {
+            60
+        } else {
+            SPECULATIVE_DEFER_MAX_DEPTH
+        };
         let defer_all_tt_move = all_node
             && if exact {
-                (LOCAL_END_MAX + 2..=SPECULATIVE_DEFER_MAX_DEPTH).contains(&empties)
+                (LOCAL_END_MAX + 2..=spec_defer_max).contains(&empties)
             } else {
                 spec.depth >= self.abdada.defer_depth
             };
@@ -1582,7 +1626,7 @@ impl Context {
             let can_defer = tt_move_tried
                 || tt_move_deferred
                 || step > 0
-                || (all_node && (!exact || empties <= SPECULATIVE_DEFER_MAX_DEPTH))
+                || (all_node && (!exact || empties <= spec_defer_max))
                 || cut_speculation;
 
             let (_claim, contended) = if can_defer {
@@ -1949,13 +1993,17 @@ impl Context {
             }
         }
 
-        let cap = pv_eldest_cap(spec, empties, self.runtime.threads);
+        let standalone_selective = spec.exact && quality != 0 && !self.runtime.exact_preparation;
+        let cap = pv_eldest_cap(spec, empties, self.runtime.threads, standalone_selective);
         // 中盤の Aspiration 窓（`alpha > -64 && beta < 64`）では、長男上限を超えたスレッドが
         // 窓中央 `(alpha + beta).div_euclid(2)`（前回予測値）で兄弟を投機探索する。
-        // `beta - 1` ではなく予測中心で fail-low を証明しておくことで、長男完了後の第 2 パスで
-        // TT カットがそのまま成立し、20T のノード数を約 15% 削減できる。
+        // 単独選択終盤でも同様に、`beta - alpha > 2` の広い窓で偶数予測中心の兄弟投機を有効化する。
         let pv_guess = if spec.exact {
-            unique_even_score(alpha, beta)
+            if standalone_selective {
+                unique_even_score(alpha, beta).or_else(|| selective_even_guess(alpha, beta))
+            } else {
+                unique_even_score(alpha, beta)
+            }
         } else {
             (alpha > -64 && beta < 64).then_some((alpha + beta).div_euclid(2))
         };
