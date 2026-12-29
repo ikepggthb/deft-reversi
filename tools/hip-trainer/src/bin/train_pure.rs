@@ -129,6 +129,7 @@ unsafe extern "C" {
         h_init_mob: *const f32,
         h_init_bias: *const f32,
     ) -> *mut PureNnueState;
+    fn pure_nnue_set_ord16_range(s: *mut PureNnueState, phase_start: i32, num_phases: i32);
     fn pure_nnue_reset_epoch_stats(s: *mut PureNnueState) -> i32;
     fn pure_nnue_train_superblock(
         s: *mut PureNnueState,
@@ -758,7 +759,7 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
     } else {
         assert!(matches!(ord_w2, 0 | 8 | 16), "--ord16-w2 must be 0, 8, or 16");
     }
-    assert!(matches!(ord_bkt, 1 | 2), "--ord16-buckets must be 1 or 2");
+    assert!((1..=16).contains(&ord_bkt), "--ord16-buckets must be in 1..=16");
     let ord_hlen = opn4_ord16_head_len_ext(ord_w2, ord_pw);
 
     let (pat_nsq, pat_coords, pat_offsets, pat_sizes) = build_tables();
@@ -781,6 +782,20 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
     let ord_phase_start = usize::from(s_lo - 4);
     let ord_phase_end = usize::from(s_hi - 4);
     let ord_num_phases = ord_phase_end - ord_phase_start + 1;
+    assert!(
+        ord_bkt <= 2 || ord_bkt <= ord_num_phases,
+        "--ord16-buckets ({ord_bkt}) exceeds phase count ({ord_num_phases})"
+    );
+    let ord_bucket_of = |p: usize| -> usize {
+        if ord_bkt <= 1 {
+            0
+        } else if ord_bkt == 2 {
+            p & 1
+        } else {
+            let rel = p.saturating_sub(ord_phase_start);
+            ((rel * ord_bkt) / ord_num_phases).min(ord_bkt - 1)
+        }
+    };
 
     let max_groups = args.groups.clamp(1, 16);
     let mut files: Vec<(u8, File, u64)> = Vec::new();
@@ -859,6 +874,7 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
         )
     };
     assert!(!st.is_null());
+    unsafe { pure_nnue_set_ord16_range(st, ord_phase_start as i32, ord_num_phases as i32); }
     drop(init_emb);
     drop(init_heads);
 
@@ -959,7 +975,7 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
                 block_done += 1;
                 let emb_lr = args.embedding_lr * lr_scale;
                 let dense_lr = args.dense_lr * lr_scale;
-                let b = if ord_bkt == 2 { p & 1 } else { 0 };
+                let b = ord_bucket_of(p);
                 bucket_emb_lr[b] = emb_lr;
 
                 let count = args.block_records.min((files[index].2 - start) as usize);
@@ -1078,7 +1094,7 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
             };
             if !cal_samples[q].is_empty() {
                 let hh = &ord_heads[q - ord_phase_start];
-                let bkt_off = (if ord_bkt == 2 { q & 1 } else { 0 }) * OPN4_STATES;
+                let bkt_off = ord_bucket_of(q) * OPN4_STATES;
                 let net = attached.pattern().pure_nnue().unwrap();
                 let mut max_diff = 0.0f64;
                 let mut sum_fp = 0.0f64;
@@ -1195,7 +1211,8 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
             let (o_all, f_all, n_all) = eval_ord16_set(&attached, ord_phase_start..=ord_phase_end);
             if n_all > 0 {
                 let bands: &[(&str, usize, usize)] = &[
-                    ("e1-12", 48, 59),
+                    ("e1-6", 54, 59),
+                    ("e7-12", 48, 53),
                     ("e13-14", 46, 47),
                     ("e15-18", 42, 45),
                     ("e19-24", 36, 41),

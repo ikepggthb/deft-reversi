@@ -63,6 +63,8 @@ struct PureNnueState {
     int shared_skip;
     int parity_buckets;
     int ord_pw;
+    int ord_phase_start;
+    int ord_num_phases;
     int head_len;
     int b_wg;
     uint32_t weight_count;
@@ -130,6 +132,17 @@ static inline int calc_head_len(int main_dim, int skip_dim, int use_film, int n_
     int off = n_slots * PN_GLOBALS * main_dim + n_slots * main_dim + (use_film ? n_slots * main_dim : 0);
     off += 4 * slot_pw * w2_dim + w2_dim + w2_dim + skip_w_len + 1;
     return off;
+}
+
+__device__ __forceinline__ uint32_t ord16_bucket_of(
+    uint32_t phase, int n_buckets, int phase_start, int num_phases
+) {
+    if (n_buckets <= 1) return 0u;
+    if (n_buckets == 2) return phase & 1u;
+    uint32_t rel = (phase >= (uint32_t)phase_start) ? (phase - (uint32_t)phase_start) : 0u;
+    uint32_t b = (rel * (uint32_t)n_buckets) / (uint32_t)num_phases;
+    if (b >= (uint32_t)n_buckets) b = (uint32_t)(n_buckets - 1);
+    return b;
 }
 
 __device__ __forceinline__ uint32_t pn_bucket_of(uint32_t phase, int n_buckets, int parity_buckets) {
@@ -732,6 +745,8 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_fwd_bwd_kernel(
     int chunk_start,
     int wgs_per_group,
     int n_buckets,
+    int ord_phase_start,
+    int ord_num_phases,
     uint32_t weight_count,
     float huber_delta,
     const GroupMeta* __restrict__ groups,
@@ -768,7 +783,7 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_fwd_bwd_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const uint32_t phase = gm.phase;
-    const uint32_t bucket = (n_buckets == 2) ? (phase & 1u) : 0u;
+    const uint32_t bucket = ord16_bucket_of(phase, n_buckets, ord_phase_start, ord_num_phases);
     const uint32_t bucket_off = bucket * weight_count;
 
     __shared__ float s_head[HEAD_LEN];
@@ -931,6 +946,8 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_v2_fwd_bwd_kernel(
     int chunk_start,
     int wgs_per_group,
     int n_buckets,
+    int ord_phase_start,
+    int ord_num_phases,
     uint32_t weight_count,
     float huber_delta,
     const GroupMeta* __restrict__ groups,
@@ -970,7 +987,7 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_v2_fwd_bwd_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const uint32_t phase = gm.phase;
-    const uint32_t bucket = (n_buckets == 2) ? (phase & 1u) : 0u;
+    const uint32_t bucket = ord16_bucket_of(phase, n_buckets, ord_phase_start, ord_num_phases);
     const uint32_t bucket_off = bucket * weight_count;
 
     __shared__ float s_head[HEAD_LEN];
@@ -1197,6 +1214,8 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_pw_fwd_bwd_kernel(
     int chunk_start,
     int wgs_per_group,
     int n_buckets,
+    int ord_phase_start,
+    int ord_num_phases,
     uint32_t weight_count,
     float huber_delta,
     const GroupMeta* __restrict__ groups,
@@ -1237,7 +1256,7 @@ __global__ void __launch_bounds__(B_WG * 32, 4) ord16_pw_fwd_bwd_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const uint32_t phase = gm.phase;
-    const uint32_t bucket = (n_buckets == 2) ? (phase & 1u) : 0u;
+    const uint32_t bucket = ord16_bucket_of(phase, n_buckets, ord_phase_start, ord_num_phases);
     const uint32_t bucket_off = bucket * weight_count;
 
     __shared__ float s_head[HEAD_LEN];
@@ -1706,6 +1725,8 @@ PureNnueState* pure_nnue_create(
     s->shared_skip = shared_skip;
     s->parity_buckets = parity_buckets;
     s->ord_pw = ord_pw;
+    s->ord_phase_start = 0;
+    s->ord_num_phases = PHASE_COUNT;
     s->head_len = calc_head_len(main_dim, skip_dim, use_film, n_slots, w2_dim, shared_skip, ord_pw);
     s->b_wg = (main_dim == 16 || (main_dim <= 32 && n_slots == 1 && w2_dim == 16)) ? 8 : 4;
     s->weight_count = weight_count;
@@ -1800,6 +1821,12 @@ PureNnueState* pure_nnue_create(
     return s;
 }
 
+void pure_nnue_set_ord16_range(PureNnueState* s, int phase_start, int num_phases) {
+    if (!s) return;
+    s->ord_phase_start = phase_start;
+    s->ord_num_phases = (num_phases > 0) ? num_phases : PHASE_COUNT;
+}
+
 int pure_nnue_reset_epoch_stats(PureNnueState* s) {
     HIP_CHECK(hipStreamSynchronize(s->stream));
     HIP_CHECK(hipMemsetAsync(s->d_metrics, 0, 4 * sizeof(double), s->stream));
@@ -1844,7 +1871,7 @@ int pure_nnue_train_superblock(
             hipLaunchKernelGGL(
                 (ord16_fwd_bwd_kernel<8>),
                 dim3(total_wgs), dim3(wg_threads), 0, s->stream,
-                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->ord_phase_start, s->ord_num_phases, s->weight_count, s->huber_delta,
                 s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
                 s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
                 s->d_emb_touched, s->d_emb_touched_cnt
@@ -1853,7 +1880,7 @@ int pure_nnue_train_superblock(
             hipLaunchKernelGGL(
                 (ord16_v2_fwd_bwd_kernel<8, 8>),
                 dim3(total_wgs), dim3(wg_threads), 0, s->stream,
-                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->ord_phase_start, s->ord_num_phases, s->weight_count, s->huber_delta,
                 s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
                 s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
                 s->d_emb_touched, s->d_emb_touched_cnt
@@ -1862,7 +1889,7 @@ int pure_nnue_train_superblock(
             hipLaunchKernelGGL(
                 (ord16_v2_fwd_bwd_kernel<16, 8>),
                 dim3(total_wgs), dim3(wg_threads), 0, s->stream,
-                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->ord_phase_start, s->ord_num_phases, s->weight_count, s->huber_delta,
                 s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
                 s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
                 s->d_emb_touched, s->d_emb_touched_cnt
@@ -1871,7 +1898,7 @@ int pure_nnue_train_superblock(
             hipLaunchKernelGGL(
                 (ord16_pw_fwd_bwd_kernel<8, 8>),
                 dim3(total_wgs), dim3(wg_threads), 0, s->stream,
-                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->ord_phase_start, s->ord_num_phases, s->weight_count, s->huber_delta,
                 s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
                 s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
                 s->d_emb_touched, s->d_emb_touched_cnt
@@ -1880,7 +1907,7 @@ int pure_nnue_train_superblock(
             hipLaunchKernelGGL(
                 (ord16_pw_fwd_bwd_kernel<16, 8>),
                 dim3(total_wgs), dim3(wg_threads), 0, s->stream,
-                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->ord_phase_start, s->ord_num_phases, s->weight_count, s->huber_delta,
                 s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
                 s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
                 s->d_emb_touched, s->d_emb_touched_cnt
@@ -1889,7 +1916,7 @@ int pure_nnue_train_superblock(
             hipLaunchKernelGGL(
                 (ord16_pw_fwd_bwd_kernel<32, 8>),
                 dim3(total_wgs), dim3(wg_threads), 0, s->stream,
-                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->weight_count, s->huber_delta,
+                num_groups, (int)chunk, wgs_per_group, s->n_buckets, s->ord_phase_start, s->ord_num_phases, s->weight_count, s->huber_delta,
                 s->d_groups[sl], s->d_records[sl], s->d_emb, s->d_heads, s->d_mob_w, s->d_bias_w,
                 s->d_head_grad, s->d_group_stats, s->d_emb_grad, s->d_emb_hits, s->d_emb_seen,
                 s->d_emb_touched, s->d_emb_touched_cnt

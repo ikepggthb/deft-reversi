@@ -207,7 +207,8 @@ impl PureNnueConfig {
 /// - `w2_dim == 0`: 1 層 SCReLU + 16ch 共有スキップ（`O16A`）
 /// - `!pairwise, w2_dim ∈ {8, 16}`: 方向別 16ch CReLU + C4 回転共有 `W2`（`64 -> w2_dim`）+ SCReLU + 16ch 共有スキップ（`O16B`）
 /// - `pairwise, w2_dim ∈ {8, 16, 32}`: 方向別 Pairwise `16 -> 8` + C4 回転共有 `W2`（`32 -> w2_dim`）+ SCReLU + 16ch 共有スキップ（`軽量PW`）
-/// - `n_buckets ∈ {1, 2}`: `1` = 終盤共通（`8.94 MiB`）、`2` = 手番パリティ偶奇分離（`17.88 MiB`）
+/// - `n_buckets ∈ 1..=16`: `1` = 終盤共通（`8.94 MiB`）、`2` = 手番パリティ偶奇分離（`17.88 MiB`）、
+///   `3..=16` = 対象フェーズ範囲（`phase_start..phase_start + num_phases`）を均等分割（例：`e7..30` で 4 バケット＝各 6 相、`35.75 MiB`）
 #[derive(Clone)]
 #[repr(align(64))]
 struct PackedOrd16Head {
@@ -285,12 +286,15 @@ impl EndgameOrd16 {
         } else {
             matches!(w2_dim, 0 | 8 | 16)
         };
-        if !valid_w2 || !matches!(n_buckets, 1 | 2) {
-            return Err("invalid EndgameOrd16 w2_dim/pairwise/n_buckets");
-        }
         let num_phases = heads_f32.len();
         if num_phases == 0 || phase_start + num_phases > PHASE_COUNT {
             return Err("invalid EndgameOrd16 phase range");
+        }
+        if !valid_w2
+            || !(1..=16).contains(&n_buckets)
+            || (n_buckets > 2 && n_buckets > num_phases)
+        {
+            return Err("invalid EndgameOrd16 w2_dim/pairwise/n_buckets");
         }
         let expected = n_buckets * OPN4_STATES * OPN4_ORD16_DIM;
         let hlen = opn4_ord16_head_len_ext(w2_dim, pairwise);
@@ -347,7 +351,14 @@ impl EndgameOrd16 {
 
     #[inline(always)]
     fn bucket_of(&self, phase: usize) -> usize {
-        if self.n_buckets == 2 { phase & 1 } else { 0 }
+        if self.n_buckets <= 1 {
+            0
+        } else if self.n_buckets == 2 {
+            phase & 1
+        } else {
+            let rel = phase.saturating_sub(self.phase_start);
+            ((rel * self.n_buckets) / self.num_phases).min(self.n_buckets - 1)
+        }
     }
 
     fn pack_head(w2_dim: usize, pairwise: bool, h: &[f32]) -> PackedOrd16Head {
@@ -475,9 +486,10 @@ impl EndgameOrd16 {
             matches!(w2_dim, 0 | 8 | 16)
         };
         if !valid_w2
-            || !matches!(n_buckets, 1 | 2)
+            || !(1..=16).contains(&n_buckets)
             || num_phases == 0
             || phase_start + num_phases > PHASE_COUNT
+            || (n_buckets > 2 && n_buckets > num_phases)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2654,12 +2666,15 @@ mod tests {
         // Verify EndgameOrd16 (L1 + V2 W2=8/16 + Pairwise W2=8/16/32 + parity 1/2 buckets + custom ply 30..49 range) & OPN4 parity buckets round-trip + SIMD bit-exactness
         for &(w2_dim, pairwise, n_bkt, phase_start, num_phases) in &[
             (0usize, false, 1usize, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES),
+            (0, false, 3, 30, 18),
+            (0, false, 4, 30, 24),
             (8, false, 1, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES),
             (8, false, 2, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES),
             (16, false, 2, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES),
             (16, false, 1, 30, 20),
             (8, true, 1, 30, 20),
             (16, true, 1, 30, 20),
+            (16, true, 4, 30, 24),
             (32, true, 1, 30, 20),
         ] {
             let mut rng = 0x16a0_beef_cafe_5678u64

@@ -1073,7 +1073,9 @@ impl Context {
                     && !cut_node
                     && (tt_move_tried || {
                         let st: &EvalState = ensure_state!();
-                        let use_pen = selective || !self.runtime.model.has_ord16() || empties >= 17;
+                        let use_pen = selective
+                            || !self.runtime.model.has_ord16()
+                            || empties >= super::ordering::ORD16_EXACT_EMPTIES_THRESHOLD;
                         let eval = if use_pen {
                             self.evaluate(board, st)
                         } else {

@@ -10,6 +10,13 @@ use super::*;
 use crate::board::CORNERS;
 use std::mem::MaybeUninit;
 
+/// 終盤完全読みで軽量オーダリング評価関数（`EndgameOrd16`）を適用する空きマス数の上限しきい値（未満で適用）。
+///
+/// 4 バケット Pairwise 2 層 `EndgameOrd16`（空き 7〜30 マス学習）を用いた 20 スレッド FFO 40–59 の計測で、
+/// `19`（空き 18 マス以下）まで広げた条件がノード増を +1.0% に抑えつつ最速となり、
+/// `20`（空き 19 マス以下）では FFO #55・#57 のノード数悪化が評価軽量化を上回ったため `19` を採用しています。
+pub(super) const ORD16_EXACT_EMPTIES_THRESHOLD: u8 = 19;
+
 /// 深さ 1 の浅い探索で有力なマス（隅→良辺→内周→C/X打ち）から順に調べるための静的ビットマスク列です。
 const SHALLOW_MOVE_ORDER_MASKS: [u64; 10] = [
     0x8100_0000_0000_0081,
@@ -97,7 +104,11 @@ impl Context {
         let d1_min = 20u8;
         let (value, moves) = if empties < d1_min {
             self.count_work(1)?;
-            let ord_thr: u8 = if self.runtime.model.has_ord16() { 17 } else { 15 };
+            let ord_thr: u8 = if self.runtime.model.has_ord16() {
+                ORD16_EXACT_EMPTIES_THRESHOLD
+            } else {
+                15
+            };
             let use_pen = selective || empties >= ord_thr;
             self.stats.evaluations += 1;
             if !use_pen {
@@ -180,7 +191,11 @@ impl Context {
         };
         let (value, moves) = if empties < d1_min {
             self.count_work(1)?;
-            let ord_thr: u8 = if self.runtime.model.has_ord16() { 17 } else { 15 };
+            let ord_thr: u8 = if self.runtime.model.has_ord16() {
+                ORD16_EXACT_EMPTIES_THRESHOLD
+            } else {
+                15
+            };
             let use_pen = selective || empties >= ord_thr;
             self.stats.evaluations += 1;
             if !use_pen {
