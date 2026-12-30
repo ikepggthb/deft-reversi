@@ -225,7 +225,7 @@ impl Context {
 
     #[cold]
     #[inline(never)]
-    fn check_abdada_unwind(&mut self, quality: u8, exact: bool) -> bool {
+    pub(super) fn check_abdada_unwind(&mut self, quality: u8, exact: bool) -> bool {
         if self
             .abdada
             .ancestors

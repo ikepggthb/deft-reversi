@@ -1562,11 +1562,63 @@ impl Context {
                     self.score_mobility_only(board, rem, second)?;
                 } else {
                     let st: &EvalState = ensure_st!();
-                    for cand in rem.iter_mut() {
+                    // 単独選択終盤の競合 All-node（`active_count >= 2`）では先着スレッドが通常の
+                    // 深いオーダリングを実行しているため、後続スレッドは 1 段階浅いオーダリング深さ
+                    // （`d6→d4, d4→d2, d3/d2→d1`）へ抑えて重複コストを削る。
+                    // Cut-node は TT 最善手品質（特に `e40 85%`）を保つため通常深さを維持する。
+                    let sel_contended_all = standalone_selective
+                        && !cut_node
+                        && in_flight.active_count(in_flight_hash(board, spec)) >= 2;
+                    // `empties >= 20` の単独選択終盤は 1 手あたり `d=2〜6` のオーダリング探索が重いため、
+                    // 候補手間で親 TT カット・エポック終了・祖先 TT 巻き戻しを確認して無駄な継続を防ぐ。
+                    let check_mid_order = standalone_selective && empties >= 20;
+                    let ord_empties = if sel_contended_all {
+                        match empties {
+                            36.. => 30,
+                            30..=35 => 24,
+                            20..=29 => 19,
+                            _ => empties,
+                        }
+                    } else {
+                        empties
+                    };
+                    for (ci, cand) in rem.iter_mut().enumerate() {
+                        if check_mid_order && ci > 0 {
+                            if self.abdada_aborted() {
+                                self.abdada.ancestors.pop(saved_anc);
+                                return Err(Aborted);
+                            }
+                            if let Some(score) = self.parent_tt_cutoff_exact(
+                                tt_idx,
+                                tt_sig,
+                                alpha,
+                                beta,
+                                spec,
+                                store_quality,
+                            ) {
+                                self.abdada.ancestors.pop(saved_anc);
+                                return Ok(score);
+                            }
+                            if empties >= 25
+                                && (!self.abdada.ancestors.is_empty()
+                                    || self.abdada.speculation.is_some())
+                                && self.abdada.ancestors.is_check_due(self.stats.nodes)
+                                && self.check_abdada_unwind(store_quality, true)
+                            {
+                                let anc_score = self.abdada.ancestors.pop(saved_anc);
+                                return Ok(anc_score.unwrap_or(0));
+                            }
+                        }
                         let bit = cand.square.bit();
                         let child = board.after_known_move(bit, cand.flips);
-                        let mut ord = self
-                            .narrow_endgame_ordering(st, child, bit, cand.flips, empties, alpha)?;
+                        let mut ord = self.narrow_endgame_ordering(
+                            st,
+                            child,
+                            bit,
+                            cand.flips,
+                            ord_empties,
+                            alpha,
+                        )?;
                         if selective {
                             ord +=
                                 self.end_cache.history_score(hist_side, cand.square.index()) >> 4;
