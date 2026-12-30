@@ -137,7 +137,12 @@ impl PureNnueConfig {
     }
 
     pub const fn off_w2(&self) -> usize {
-        self.off_gamma() + if self.use_film { self.n_slots * self.main_dim } else { 0 }
+        self.off_gamma()
+            + if self.use_film {
+                self.n_slots * self.main_dim
+            } else {
+                0
+            }
     }
 
     pub const fn off_b2(&self) -> usize {
@@ -270,7 +275,14 @@ impl EndgameOrd16 {
         embeddings_f32: &[f32],
         heads_f32: &[Vec<f32>],
     ) -> Result<Self, &'static str> {
-        Self::from_f32_range_ext(w2_dim, n_buckets, phase_start, false, embeddings_f32, heads_f32)
+        Self::from_f32_range_ext(
+            w2_dim,
+            n_buckets,
+            phase_start,
+            false,
+            embeddings_f32,
+            heads_f32,
+        )
     }
 
     pub fn from_f32_range_ext(
@@ -290,9 +302,7 @@ impl EndgameOrd16 {
         if num_phases == 0 || phase_start + num_phases > PHASE_COUNT {
             return Err("invalid EndgameOrd16 phase range");
         }
-        if !valid_w2
-            || !(1..=16).contains(&n_buckets)
-            || (n_buckets > 2 && n_buckets > num_phases)
+        if !valid_w2 || !(1..=16).contains(&n_buckets) || (n_buckets > 2 && n_buckets > num_phases)
         {
             return Err("invalid EndgameOrd16 w2_dim/pairwise/n_buckets");
         }
@@ -409,9 +419,7 @@ impl EndgameOrd16 {
             }
             for j in 0..w2_dim {
                 b2_q10[j] = (h[off_b2 + j] * 1024.0).round() as i32;
-                out_i16[j] = (h[off_out + j] * 128.0)
-                    .round()
-                    .clamp(-32767.0, 32767.0) as i16;
+                out_i16[j] = (h[off_out + j] * 128.0).round().clamp(-32767.0, 32767.0) as i16;
             }
             for k in 0..OPN4_ORD16_DIM {
                 skip_w_q10[k] = (h[off_skip + k] * 1024.0).round().clamp(-32767.0, 32767.0) as i16;
@@ -462,7 +470,13 @@ impl EndgameOrd16 {
         let mut tag = [0u8; 4];
         input.read_exact(&mut tag)?;
         let (w2_dim, n_buckets, pairwise, phase_start, num_phases) = if &tag == OPN4_ORD16_TAG {
-            (0usize, 1usize, false, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES)
+            (
+                0usize,
+                1usize,
+                false,
+                OPN4_ORD16_PHASE_START,
+                OPN4_ORD16_PHASES,
+            )
         } else if &tag == OPN4_ORD16_V2_TAG {
             let mut hdr = [0u8; 4];
             input.read_exact(&mut hdr)?;
@@ -756,9 +770,18 @@ impl EndgameOrd16 {
         let c128 = _mm256_set1_epi16(128);
 
         let mut base = _mm256_loadu_si256(head.b1_q256.as_ptr().cast());
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g0, _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().cast())));
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g1, _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().cast())));
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g2, _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().cast())));
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g0, _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().cast())),
+        );
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g1, _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().cast())),
+        );
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g2, _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().cast())),
+        );
 
         let mut a_sum = c0;
         let mut h_sum = c0;
@@ -804,9 +827,18 @@ impl EndgameOrd16 {
         let c255 = _mm256_set1_epi16(255);
 
         let mut base = _mm256_loadu_si256(head.b1_q256.as_ptr().cast());
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g0, _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().cast())));
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g1, _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().cast())));
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g2, _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().cast())));
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g0, _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().cast())),
+        );
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g1, _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().cast())),
+        );
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g2, _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().cast())),
+        );
 
         let mut a_sum = c0;
         let mut c_u8 = [[0u8; 16]; 4];
@@ -830,7 +862,10 @@ impl EndgameOrd16 {
         }
         let sw = _mm256_loadu_si256(head.skip_w_q10.as_ptr().cast());
         let prod = _mm256_madd_epi16(a_sum, sw);
-        let s4 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1));
+        let s4 = _mm_add_epi32(
+            _mm256_castsi256_si128(prod),
+            _mm256_extracti128_si256(prod, 1),
+        );
         let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
         let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
         let skip_out_128 = (_mm_cvtsi128_si32(s1) + 1024) >> 11;
@@ -855,7 +890,10 @@ impl EndgameOrd16 {
         }
         let ow = _mm256_cvtepi16_epi32(_mm_loadu_si128(head.out_i16.as_ptr().cast()));
         let prod = _mm256_mullo_epi32(h_sum, ow);
-        let s4 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1));
+        let s4 = _mm_add_epi32(
+            _mm256_castsi256_si128(prod),
+            _mm256_extracti128_si256(prod, 1),
+        );
         let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
         let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
         ((_mm_cvtsi128_si32(s1) + 512) >> 10) + head.bias_128
@@ -877,8 +915,14 @@ impl EndgameOrd16 {
         let mut sum0 = z;
         let mut sum1 = z;
         for r in 0..4 {
-            let p0 = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(accs[r][0], sc), 7), b2_0);
-            let p1 = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(accs[r][1], sc), 7), b2_1);
+            let p0 = _mm256_add_epi32(
+                _mm256_srai_epi32(_mm256_mullo_epi32(accs[r][0], sc), 7),
+                b2_0,
+            );
+            let p1 = _mm256_add_epi32(
+                _mm256_srai_epi32(_mm256_mullo_epi32(accs[r][1], sc), 7),
+                b2_1,
+            );
             let c0 = _mm256_min_epi32(_mm256_max_epi32(p0, z), q10);
             let c1 = _mm256_min_epi32(_mm256_max_epi32(p1, z), q10);
             let h0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(c0, c0), half), 10);
@@ -889,7 +933,10 @@ impl EndgameOrd16 {
         let ow0 = _mm256_cvtepi16_epi32(_mm_loadu_si128(head.out_i16.as_ptr().cast()));
         let ow1 = _mm256_cvtepi16_epi32(_mm_loadu_si128(head.out_i16.as_ptr().add(8).cast()));
         let prod = _mm256_add_epi32(_mm256_mullo_epi32(sum0, ow0), _mm256_mullo_epi32(sum1, ow1));
-        let s4 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1));
+        let s4 = _mm_add_epi32(
+            _mm256_castsi256_si128(prod),
+            _mm256_extracti128_si256(prod, 1),
+        );
         let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
         let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
         ((_mm_cvtsi128_si32(s1) + 512) >> 10) + head.bias_128
@@ -914,7 +961,10 @@ impl EndgameOrd16 {
                 let w = _mm256_load_si256(w2.add((d * 4 + q) * 32).cast());
                 for r in 0..4 {
                     let u = _mm256_set1_epi32(*c_u8[(d + r) & 3].as_ptr().cast::<i32>().add(q));
-                    acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(_mm256_maddubs_epi16(u, w), ones));
+                    acc[r] = _mm256_add_epi32(
+                        acc[r],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(u, w), ones),
+                    );
                 }
             }
         }
@@ -992,8 +1042,14 @@ impl EndgameOrd16 {
                     let u = _mm256_set1_epi32(std::ptr::read_unaligned(
                         c_u8[(d + r) & 3].as_ptr().add(q * 4) as *const i32,
                     ));
-                    acc[r][0] = _mm256_add_epi32(acc[r][0], _mm256_madd_epi16(_mm256_maddubs_epi16(u, w0), ones));
-                    acc[r][1] = _mm256_add_epi32(acc[r][1], _mm256_madd_epi16(_mm256_maddubs_epi16(u, w1), ones));
+                    acc[r][0] = _mm256_add_epi32(
+                        acc[r][0],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(u, w0), ones),
+                    );
+                    acc[r][1] = _mm256_add_epi32(
+                        acc[r][1],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(u, w1), ones),
+                    );
                 }
             }
         }
@@ -1044,13 +1100,20 @@ impl EndgameOrd16 {
                 let u1 = _mm256_set1_epi32(std::ptr::read_unaligned(p1.add(o) as *const i32));
                 let u2 = _mm256_set1_epi32(std::ptr::read_unaligned(p2.add(o) as *const i32));
                 let u3 = _mm256_set1_epi32(std::ptr::read_unaligned(p3.add(o) as *const i32));
-                dpbusd!(a0_0, u0, w0); dpbusd!(a0_1, u0, w1);
-                dpbusd!(a1_0, u1, w0); dpbusd!(a1_1, u1, w1);
-                dpbusd!(a2_0, u2, w0); dpbusd!(a2_1, u2, w1);
-                dpbusd!(a3_0, u3, w0); dpbusd!(a3_1, u3, w1);
+                dpbusd!(a0_0, u0, w0);
+                dpbusd!(a0_1, u0, w1);
+                dpbusd!(a1_0, u1, w0);
+                dpbusd!(a1_1, u1, w1);
+                dpbusd!(a2_0, u2, w0);
+                dpbusd!(a2_1, u2, w1);
+                dpbusd!(a3_0, u3, w0);
+                dpbusd!(a3_1, u3, w1);
             }
         }
-        Self::finish_v2_w16(head, [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]]) + skip_out_128
+        Self::finish_v2_w16(
+            head,
+            [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]],
+        ) + skip_out_128
     }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -1074,9 +1137,18 @@ impl EndgameOrd16 {
         let z128 = _mm_setzero_si128();
 
         let mut base = _mm256_loadu_si256(head.b1_q256.as_ptr().cast());
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g0, _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().cast())));
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g1, _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().cast())));
-        base = _mm256_add_epi16(base, _mm256_mulhrs_epi16(g2, _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().cast())));
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g0, _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().cast())),
+        );
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g1, _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().cast())),
+        );
+        base = _mm256_add_epi16(
+            base,
+            _mm256_mulhrs_epi16(g2, _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().cast())),
+        );
 
         let mut a_sum = c0;
         let mut pw_u8 = [[0u8; 8]; 4];
@@ -1097,7 +1169,10 @@ impl EndgameOrd16 {
         }
         let sw = _mm256_loadu_si256(head.skip_w_q10.as_ptr().cast());
         let prod = _mm256_madd_epi16(a_sum, sw);
-        let s4 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1));
+        let s4 = _mm_add_epi32(
+            _mm256_castsi256_si128(prod),
+            _mm256_extracti128_si256(prod, 1),
+        );
         let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
         let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
         let skip_out_128 = (_mm_cvtsi128_si32(s1) + 1024) >> 11;
@@ -1121,8 +1196,14 @@ impl EndgameOrd16 {
         let mut sum0 = z;
         let mut sum1 = z;
         for r in 0..4 {
-            let p0 = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(accs[r][0], sc), 7), b2_0);
-            let p1 = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(accs[r][1], sc), 7), b2_1);
+            let p0 = _mm256_add_epi32(
+                _mm256_srai_epi32(_mm256_mullo_epi32(accs[r][0], sc), 7),
+                b2_0,
+            );
+            let p1 = _mm256_add_epi32(
+                _mm256_srai_epi32(_mm256_mullo_epi32(accs[r][1], sc), 7),
+                b2_1,
+            );
             let c0 = _mm256_min_epi32(_mm256_max_epi32(p0, z), q10);
             let c1 = _mm256_min_epi32(_mm256_max_epi32(p1, z), q10);
             let h0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(c0, c0), half), 10);
@@ -1130,8 +1211,11 @@ impl EndgameOrd16 {
             sum0 = _mm256_add_epi32(sum0, h0);
             sum1 = _mm256_add_epi32(sum1, h1);
         }
-        let ow0 = _mm256_cvtepi16_epi32(_mm_loadu_si128(head.out_i16.as_ptr().add(half_off).cast()));
-        let ow1 = _mm256_cvtepi16_epi32(_mm_loadu_si128(head.out_i16.as_ptr().add(half_off + 8).cast()));
+        let ow0 =
+            _mm256_cvtepi16_epi32(_mm_loadu_si128(head.out_i16.as_ptr().add(half_off).cast()));
+        let ow1 = _mm256_cvtepi16_epi32(_mm_loadu_si128(
+            head.out_i16.as_ptr().add(half_off + 8).cast(),
+        ));
         _mm256_add_epi32(_mm256_mullo_epi32(sum0, ow0), _mm256_mullo_epi32(sum1, ow1))
     }
 
@@ -1156,7 +1240,10 @@ impl EndgameOrd16 {
                     let u = _mm256_set1_epi32(std::ptr::read_unaligned(
                         pw_u8[(d + r) & 3].as_ptr().add(q * 4) as *const i32,
                     ));
-                    acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(_mm256_maddubs_epi16(u, w), ones));
+                    acc[r] = _mm256_add_epi32(
+                        acc[r],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(u, w), ones),
+                    );
                 }
             }
         }
@@ -1234,8 +1321,14 @@ impl EndgameOrd16 {
                     let u = _mm256_set1_epi32(std::ptr::read_unaligned(
                         pw_u8[(d + r) & 3].as_ptr().add(q * 4) as *const i32,
                     ));
-                    acc[r][0] = _mm256_add_epi32(acc[r][0], _mm256_madd_epi16(_mm256_maddubs_epi16(u, w0), ones));
-                    acc[r][1] = _mm256_add_epi32(acc[r][1], _mm256_madd_epi16(_mm256_maddubs_epi16(u, w1), ones));
+                    acc[r][0] = _mm256_add_epi32(
+                        acc[r][0],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(u, w0), ones),
+                    );
+                    acc[r][1] = _mm256_add_epi32(
+                        acc[r][1],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(u, w1), ones),
+                    );
                 }
             }
         }
@@ -1286,13 +1379,20 @@ impl EndgameOrd16 {
                 let u1 = _mm256_set1_epi32(std::ptr::read_unaligned(p1.add(o) as *const i32));
                 let u2 = _mm256_set1_epi32(std::ptr::read_unaligned(p2.add(o) as *const i32));
                 let u3 = _mm256_set1_epi32(std::ptr::read_unaligned(p3.add(o) as *const i32));
-                dpbusd!(a0_0, u0, w0); dpbusd!(a0_1, u0, w1);
-                dpbusd!(a1_0, u1, w0); dpbusd!(a1_1, u1, w1);
-                dpbusd!(a2_0, u2, w0); dpbusd!(a2_1, u2, w1);
-                dpbusd!(a3_0, u3, w0); dpbusd!(a3_1, u3, w1);
+                dpbusd!(a0_0, u0, w0);
+                dpbusd!(a0_1, u0, w1);
+                dpbusd!(a1_0, u1, w0);
+                dpbusd!(a1_1, u1, w1);
+                dpbusd!(a2_0, u2, w0);
+                dpbusd!(a2_1, u2, w1);
+                dpbusd!(a3_0, u3, w0);
+                dpbusd!(a3_1, u3, w1);
             }
         }
-        Self::finish_v2_w16(head, [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]]) + skip_out_128
+        Self::finish_v2_w16(
+            head,
+            [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]],
+        ) + skip_out_128
     }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -1321,14 +1421,23 @@ impl EndgameOrd16 {
                         let u = _mm256_set1_epi32(std::ptr::read_unaligned(
                             pw_u8[(d + r) & 3].as_ptr().add(q * 4) as *const i32,
                         ));
-                        acc[r][0] = _mm256_add_epi32(acc[r][0], _mm256_madd_epi16(_mm256_maddubs_epi16(u, w0), ones));
-                        acc[r][1] = _mm256_add_epi32(acc[r][1], _mm256_madd_epi16(_mm256_maddubs_epi16(u, w1), ones));
+                        acc[r][0] = _mm256_add_epi32(
+                            acc[r][0],
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(u, w0), ones),
+                        );
+                        acc[r][1] = _mm256_add_epi32(
+                            acc[r][1],
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(u, w1), ones),
+                        );
                     }
                 }
             }
             prod = _mm256_add_epi32(prod, Self::finish_v2_w32_half(head, half * 16, acc));
         }
-        let s4 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1));
+        let s4 = _mm_add_epi32(
+            _mm256_castsi256_si128(prod),
+            _mm256_extracti128_si256(prod, 1),
+        );
         let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
         let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
         ((_mm_cvtsi128_si32(s1) + 512) >> 10) + head.bias_128 + skip_out_128
@@ -1381,10 +1490,14 @@ impl EndgameOrd16 {
                     let u1 = _mm256_set1_epi32(std::ptr::read_unaligned(p1.add(o) as *const i32));
                     let u2 = _mm256_set1_epi32(std::ptr::read_unaligned(p2.add(o) as *const i32));
                     let u3 = _mm256_set1_epi32(std::ptr::read_unaligned(p3.add(o) as *const i32));
-                    dpbusd!(a0_0, u0, w0); dpbusd!(a0_1, u0, w1);
-                    dpbusd!(a1_0, u1, w0); dpbusd!(a1_1, u1, w1);
-                    dpbusd!(a2_0, u2, w0); dpbusd!(a2_1, u2, w1);
-                    dpbusd!(a3_0, u3, w0); dpbusd!(a3_1, u3, w1);
+                    dpbusd!(a0_0, u0, w0);
+                    dpbusd!(a0_1, u0, w1);
+                    dpbusd!(a1_0, u1, w0);
+                    dpbusd!(a1_1, u1, w1);
+                    dpbusd!(a2_0, u2, w0);
+                    dpbusd!(a2_1, u2, w1);
+                    dpbusd!(a3_0, u3, w0);
+                    dpbusd!(a3_1, u3, w1);
                 }
             }
             prod = _mm256_add_epi32(
@@ -1396,7 +1509,10 @@ impl EndgameOrd16 {
                 ),
             );
         }
-        let s4 = _mm_add_epi32(_mm256_castsi256_si128(prod), _mm256_extracti128_si256(prod, 1));
+        let s4 = _mm_add_epi32(
+            _mm256_castsi256_si128(prod),
+            _mm256_extracti128_si256(prod, 1),
+        );
         let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
         let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
         ((_mm_cvtsi128_si32(s1) + 512) >> 10) + head.bias_128 + skip_out_128
@@ -1542,9 +1658,8 @@ impl PureNnueNetwork {
             for g in 0..PEN_GLOBALS {
                 let base = cfg.off_w1_glob() + (slot * PEN_GLOBALS + g) * cfg.main_dim;
                 for ch in 0..cfg.main_dim {
-                    w1_ext[slot][g][ch] = (h[base + ch] * 256.0)
-                        .round()
-                        .clamp(-32767.0, 32767.0) as i16;
+                    w1_ext[slot][g][ch] =
+                        (h[base + ch] * 256.0).round().clamp(-32767.0, 32767.0) as i16;
                 }
             }
             for ch in 0..cfg.main_dim {
@@ -1673,7 +1788,11 @@ impl PureNnueNetwork {
         let mut header = [0u8; 8];
         input.read_exact(&mut header)?;
         let w2_dim = usize::from(header[4]);
-        let n_slots = if header[5] == 0 { 1 } else { usize::from(header[5]) };
+        let n_slots = if header[5] == 0 {
+            1
+        } else {
+            usize::from(header[5])
+        };
         let has_ord16 = (header[3] & 4) != 0;
         let cfg = PureNnueConfig {
             main_dim: usize::from(header[0]),
@@ -1727,12 +1846,36 @@ impl PureNnueNetwork {
 
     #[inline(always)]
     fn globals_q15(board: &Board, my_m: u32, opp_m: u32) -> [i16; PEN_GLOBALS] {
-        let g = global_inputs_with_moves(board, my_m, opp_m);
-        [
-            ((i32::from(g[0]) * 32767 + 63) / 127) as i16,
-            ((i32::from(g[1]) * 32767 + 63) / 127) as i16,
-            ((i32::from(g[2]) * 32767 + 63) / 127) as i16,
-        ]
+        // 合法手数・石数は 0..=64 の有限域のため、毎回 127 で除算せず定数 LUT を直接参照します。
+        const MOB_Q15: [i16; 65] = {
+            let mut t = [0i16; 65];
+            let mut i = 0usize;
+            while i <= 64 {
+                let g = if i * 4 > 127 { 127 } else { i * 4 } as i32;
+                t[i] = ((g * 32767 + 63) / 127) as i16;
+                i += 1;
+            }
+            t
+        };
+        const CNT_Q15: [i16; 65] = {
+            let mut t = [0i16; 65];
+            let mut i = 0usize;
+            while i <= 64 {
+                let g = if i * 2 > 127 { 127 } else { i * 2 } as i32;
+                t[i] = ((g * 32767 + 63) / 127) as i16;
+                i += 1;
+            }
+            t
+        };
+        let disc_cnt = board.player_bits().count_ones() as usize;
+        // SAFETY: 合法手数・石数はいずれも 0..=64 の範囲です。
+        unsafe {
+            [
+                *MOB_Q15.get_unchecked((my_m as usize).min(64)),
+                *MOB_Q15.get_unchecked((opp_m as usize).min(64)),
+                *CNT_Q15.get_unchecked(disc_cnt),
+            ]
+        }
     }
 
     #[inline(always)]
@@ -1815,9 +1958,17 @@ impl PureNnueNetwork {
         let mut base = [[0i16; 64]; 2];
         for slot in 0..n_slots {
             for ch in 0..main_dim {
-                let mut b = if let Some(e) = &head.ext { e.b1_q256[slot][ch] } else { head.b1_q256[ch] };
+                let mut b = if let Some(e) = &head.ext {
+                    e.b1_q256[slot][ch]
+                } else {
+                    head.b1_q256[ch]
+                };
                 for g in 0..PEN_GLOBALS {
-                    let wg = if let Some(e) = &head.ext { e.w1_glob_q256[slot][g][ch] } else { head.w1_glob_q256[g][ch] };
+                    let wg = if let Some(e) = &head.ext {
+                        e.w1_glob_q256[slot][g][ch]
+                    } else {
+                        head.w1_glob_q256[g][ch]
+                    };
                     b = b.wrapping_add(Self::mulhrs_i16(gq[g], wg));
                 }
                 base[slot][ch] = b;
@@ -1851,7 +2002,11 @@ impl PureNnueNetwork {
                 let mut pre = [0i16; 64];
                 if cfg.use_film {
                     for k in 0..main_dim {
-                        let gm = if let Some(e) = &head.ext { e.gamma_q8192[slot][k] } else { head.gamma_q8192[k] };
+                        let gm = if let Some(e) = &head.ext {
+                            e.gamma_q8192[slot][k]
+                        } else {
+                            head.gamma_q8192[k]
+                        };
                         pre[k] = Self::mulhrs_i16(acc[slot][k].wrapping_shl(2), gm)
                             .wrapping_add(base[slot][k]);
                     }
@@ -1884,9 +2039,21 @@ impl PureNnueNetwork {
 
         let q_per_dir = slot_pw / 4;
         let n_quads = 4 * q_per_dir;
-        let w2_src: &[i8] = if let Some(e) = &head.ext { &e.w2_i8 } else { &head.w2_i8 };
-        let b2_src: &[i32] = if let Some(e) = &head.ext { &e.b2_q10 } else { &head.b2_q10 };
-        let out_src: &[i16] = if let Some(e) = &head.ext { &e.out_i16 } else { &head.out_i16 };
+        let w2_src: &[i8] = if let Some(e) = &head.ext {
+            &e.w2_i8
+        } else {
+            &head.w2_i8
+        };
+        let b2_src: &[i32] = if let Some(e) = &head.ext {
+            &e.b2_q10
+        } else {
+            &head.b2_q10
+        };
+        let out_src: &[i16] = if let Some(e) = &head.ext {
+            &e.out_i16
+        } else {
+            &head.out_i16
+        };
         let mut out_acc = 0i32;
         for r in 0..4 {
             let mut l2 = [0i32; OPN4_MAX_SECOND];
@@ -1935,20 +2102,48 @@ impl PureNnueNetwork {
                 self.cfg.use_film,
                 self.cfg.shared_skip,
             ) {
-                (24, 8, false, false) => return self.eval_avxvnni_fast::<24, 8, false, false>(phase, indices, gq),
-                (24, 8, true, false) => return self.eval_avxvnni_fast::<24, 8, true, false>(phase, indices, gq),
-                (32, 0, false, false) => return self.eval_avxvnni_fast::<32, 0, false, false>(phase, indices, gq),
-                (32, 0, true, false) => return self.eval_avxvnni_fast::<32, 0, true, false>(phase, indices, gq),
-                (32, 0, false, true) => return self.eval_avxvnni_fast::<32, 0, false, true>(phase, indices, gq),
-                (32, 8, false, false) => return self.eval_avxvnni_fast::<32, 8, false, false>(phase, indices, gq),
-                (32, 8, true, false) => return self.eval_avxvnni_fast::<32, 8, true, false>(phase, indices, gq),
-                (48, 8, false, false) => return self.eval_avxvnni_fast::<48, 8, false, false>(phase, indices, gq),
-                (48, 8, true, false) => return self.eval_avxvnni_fast::<48, 8, true, false>(phase, indices, gq),
-                (56, 8, false, false) => return self.eval_avxvnni_fast::<56, 8, false, false>(phase, indices, gq),
-                (56, 8, true, false) => return self.eval_avxvnni_fast::<56, 8, true, false>(phase, indices, gq),
-                (64, 0, false, false) => return self.eval_avxvnni_fast::<64, 0, false, false>(phase, indices, gq),
-                (64, 0, true, false) => return self.eval_avxvnni_fast::<64, 0, true, false>(phase, indices, gq),
-                (64, 0, false, true) => return self.eval_avxvnni_fast::<64, 0, false, true>(phase, indices, gq),
+                (24, 8, false, false) => {
+                    return self.eval_avxvnni_fast::<24, 8, false, false>(phase, indices, gq);
+                }
+                (24, 8, true, false) => {
+                    return self.eval_avxvnni_fast::<24, 8, true, false>(phase, indices, gq);
+                }
+                (32, 0, false, false) => {
+                    return self.eval_avxvnni_fast::<32, 0, false, false>(phase, indices, gq);
+                }
+                (32, 0, true, false) => {
+                    return self.eval_avxvnni_fast::<32, 0, true, false>(phase, indices, gq);
+                }
+                (32, 0, false, true) => {
+                    return self.eval_avxvnni_fast::<32, 0, false, true>(phase, indices, gq);
+                }
+                (32, 8, false, false) => {
+                    return self.eval_avxvnni_fast::<32, 8, false, false>(phase, indices, gq);
+                }
+                (32, 8, true, false) => {
+                    return self.eval_avxvnni_fast::<32, 8, true, false>(phase, indices, gq);
+                }
+                (48, 8, false, false) => {
+                    return self.eval_avxvnni_fast::<48, 8, false, false>(phase, indices, gq);
+                }
+                (48, 8, true, false) => {
+                    return self.eval_avxvnni_fast::<48, 8, true, false>(phase, indices, gq);
+                }
+                (56, 8, false, false) => {
+                    return self.eval_avxvnni_fast::<56, 8, false, false>(phase, indices, gq);
+                }
+                (56, 8, true, false) => {
+                    return self.eval_avxvnni_fast::<56, 8, true, false>(phase, indices, gq);
+                }
+                (64, 0, false, false) => {
+                    return self.eval_avxvnni_fast::<64, 0, false, false>(phase, indices, gq);
+                }
+                (64, 0, true, false) => {
+                    return self.eval_avxvnni_fast::<64, 0, true, false>(phase, indices, gq);
+                }
+                (64, 0, false, true) => {
+                    return self.eval_avxvnni_fast::<64, 0, false, true>(phase, indices, gq);
+                }
                 _ => {}
             }
         }
@@ -1970,20 +2165,48 @@ impl PureNnueNetwork {
                 self.cfg.use_film,
                 self.cfg.shared_skip,
             ) {
-                (24, 8, false, false) => return self.eval_avx2_fast::<24, 8, false, false>(phase, indices, gq),
-                (24, 8, true, false) => return self.eval_avx2_fast::<24, 8, true, false>(phase, indices, gq),
-                (32, 0, false, false) => return self.eval_avx2_fast::<32, 0, false, false>(phase, indices, gq),
-                (32, 0, true, false) => return self.eval_avx2_fast::<32, 0, true, false>(phase, indices, gq),
-                (32, 0, false, true) => return self.eval_avx2_fast::<32, 0, false, true>(phase, indices, gq),
-                (32, 8, false, false) => return self.eval_avx2_fast::<32, 8, false, false>(phase, indices, gq),
-                (32, 8, true, false) => return self.eval_avx2_fast::<32, 8, true, false>(phase, indices, gq),
-                (48, 8, false, false) => return self.eval_avx2_fast::<48, 8, false, false>(phase, indices, gq),
-                (48, 8, true, false) => return self.eval_avx2_fast::<48, 8, true, false>(phase, indices, gq),
-                (56, 8, false, false) => return self.eval_avx2_fast::<56, 8, false, false>(phase, indices, gq),
-                (56, 8, true, false) => return self.eval_avx2_fast::<56, 8, true, false>(phase, indices, gq),
-                (64, 0, false, false) => return self.eval_avx2_fast::<64, 0, false, false>(phase, indices, gq),
-                (64, 0, true, false) => return self.eval_avx2_fast::<64, 0, true, false>(phase, indices, gq),
-                (64, 0, false, true) => return self.eval_avx2_fast::<64, 0, false, true>(phase, indices, gq),
+                (24, 8, false, false) => {
+                    return self.eval_avx2_fast::<24, 8, false, false>(phase, indices, gq);
+                }
+                (24, 8, true, false) => {
+                    return self.eval_avx2_fast::<24, 8, true, false>(phase, indices, gq);
+                }
+                (32, 0, false, false) => {
+                    return self.eval_avx2_fast::<32, 0, false, false>(phase, indices, gq);
+                }
+                (32, 0, true, false) => {
+                    return self.eval_avx2_fast::<32, 0, true, false>(phase, indices, gq);
+                }
+                (32, 0, false, true) => {
+                    return self.eval_avx2_fast::<32, 0, false, true>(phase, indices, gq);
+                }
+                (32, 8, false, false) => {
+                    return self.eval_avx2_fast::<32, 8, false, false>(phase, indices, gq);
+                }
+                (32, 8, true, false) => {
+                    return self.eval_avx2_fast::<32, 8, true, false>(phase, indices, gq);
+                }
+                (48, 8, false, false) => {
+                    return self.eval_avx2_fast::<48, 8, false, false>(phase, indices, gq);
+                }
+                (48, 8, true, false) => {
+                    return self.eval_avx2_fast::<48, 8, true, false>(phase, indices, gq);
+                }
+                (56, 8, false, false) => {
+                    return self.eval_avx2_fast::<56, 8, false, false>(phase, indices, gq);
+                }
+                (56, 8, true, false) => {
+                    return self.eval_avx2_fast::<56, 8, true, false>(phase, indices, gq);
+                }
+                (64, 0, false, false) => {
+                    return self.eval_avx2_fast::<64, 0, false, false>(phase, indices, gq);
+                }
+                (64, 0, true, false) => {
+                    return self.eval_avx2_fast::<64, 0, true, false>(phase, indices, gq);
+                }
+                (64, 0, false, true) => {
+                    return self.eval_avx2_fast::<64, 0, false, true>(phase, indices, gq);
+                }
                 _ => {}
             }
         }
@@ -2019,9 +2242,27 @@ impl PureNnueNetwork {
 
         let load_base = |off: usize| -> __m256i {
             let mut b = _mm256_loadu_si256(head.b1_q256.as_ptr().add(off).cast());
-            b = _mm256_add_epi16(b, _mm256_mulhrs_epi16(g0, _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().add(off).cast())));
-            b = _mm256_add_epi16(b, _mm256_mulhrs_epi16(g1, _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().add(off).cast())));
-            b = _mm256_add_epi16(b, _mm256_mulhrs_epi16(g2, _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().add(off).cast())));
+            b = _mm256_add_epi16(
+                b,
+                _mm256_mulhrs_epi16(
+                    g0,
+                    _mm256_loadu_si256(head.w1_glob_q256[0].as_ptr().add(off).cast()),
+                ),
+            );
+            b = _mm256_add_epi16(
+                b,
+                _mm256_mulhrs_epi16(
+                    g1,
+                    _mm256_loadu_si256(head.w1_glob_q256[1].as_ptr().add(off).cast()),
+                ),
+            );
+            b = _mm256_add_epi16(
+                b,
+                _mm256_mulhrs_epi16(
+                    g2,
+                    _mm256_loadu_si256(head.w1_glob_q256[2].as_ptr().add(off).cast()),
+                ),
+            );
             b
         };
         let bk0 = load_base(0);
@@ -2029,10 +2270,26 @@ impl PureNnueNetwork {
         let bk2 = if MAIN > 32 { load_base(32) } else { c0 };
         let bk3 = if MAIN > 48 { load_base(48) } else { c0 };
 
-        let gm0 = if FILM { _mm256_loadu_si256(head.gamma_q8192.as_ptr().cast()) } else { c0 };
-        let gm1 = if FILM { _mm256_loadu_si256(head.gamma_q8192.as_ptr().add(16).cast()) } else { c0 };
-        let gm2 = if FILM && MAIN > 32 { _mm256_loadu_si256(head.gamma_q8192.as_ptr().add(32).cast()) } else { c0 };
-        let gm3 = if FILM && MAIN > 48 { _mm256_loadu_si256(head.gamma_q8192.as_ptr().add(48).cast()) } else { c0 };
+        let gm0 = if FILM {
+            _mm256_loadu_si256(head.gamma_q8192.as_ptr().cast())
+        } else {
+            c0
+        };
+        let gm1 = if FILM {
+            _mm256_loadu_si256(head.gamma_q8192.as_ptr().add(16).cast())
+        } else {
+            c0
+        };
+        let gm2 = if FILM && MAIN > 32 {
+            _mm256_loadu_si256(head.gamma_q8192.as_ptr().add(32).cast())
+        } else {
+            c0
+        };
+        let gm3 = if FILM && MAIN > 48 {
+            _mm256_loadu_si256(head.gamma_q8192.as_ptr().add(48).cast())
+        } else {
+            c0
+        };
 
         let act = |x: __m256i, gm: __m256i, bk: __m256i| -> __m256i {
             let p = if FILM {
@@ -2062,18 +2319,41 @@ impl PureNnueNetwork {
                 let ptr = emb_base.add((NN_OFFSETS[pat] + idx) * stride);
                 a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.cast())));
                 if (MAIN == 24 && SKIP == 8) || (MAIN == 32 && SKIP == 0) {
-                    a1 = _mm256_add_epi16(a1, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())));
+                    a1 = _mm256_add_epi16(
+                        a1,
+                        _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())),
+                    );
                 } else if MAIN == 32 && SKIP == 8 {
-                    a1 = _mm256_add_epi16(a1, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())));
-                    sk_r = _mm_add_epi16(sk_r, _mm_cvtepi8_epi16(_mm_loadl_epi64(ptr.add(32).cast())));
+                    a1 = _mm256_add_epi16(
+                        a1,
+                        _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())),
+                    );
+                    sk_r =
+                        _mm_add_epi16(sk_r, _mm_cvtepi8_epi16(_mm_loadl_epi64(ptr.add(32).cast())));
                 } else if MAIN == 48 && SKIP == 8 {
-                    a1 = _mm256_add_epi16(a1, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())));
-                    a2 = _mm256_add_epi16(a2, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(32).cast())));
-                    sk_r = _mm_add_epi16(sk_r, _mm_cvtepi8_epi16(_mm_loadl_epi64(ptr.add(48).cast())));
+                    a1 = _mm256_add_epi16(
+                        a1,
+                        _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())),
+                    );
+                    a2 = _mm256_add_epi16(
+                        a2,
+                        _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(32).cast())),
+                    );
+                    sk_r =
+                        _mm_add_epi16(sk_r, _mm_cvtepi8_epi16(_mm_loadl_epi64(ptr.add(48).cast())));
                 } else if (MAIN == 56 && SKIP == 8) || (MAIN == 64 && SKIP == 0) {
-                    a1 = _mm256_add_epi16(a1, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())));
-                    a2 = _mm256_add_epi16(a2, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(32).cast())));
-                    a3 = _mm256_add_epi16(a3, _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(48).cast())));
+                    a1 = _mm256_add_epi16(
+                        a1,
+                        _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(16).cast())),
+                    );
+                    a2 = _mm256_add_epi16(
+                        a2,
+                        _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(32).cast())),
+                    );
+                    a3 = _mm256_add_epi16(
+                        a3,
+                        _mm256_cvtepi8_epi16(_mm_loadu_si128(ptr.add(48).cast())),
+                    );
                 }
             }
 
@@ -2099,9 +2379,11 @@ impl PureNnueNetwork {
                 let hi1 = _mm_srli_si128(p1_lo, 8);
                 let lo_v = _mm256_set_m128i(p0_hi, p0_lo);
                 let hi_v = _mm256_set_m128i(hi1, hi0);
-                let m = _mm256_srli_epi16(_mm256_adds_epu16(_mm256_mullo_epi16(lo_v, hi_v), c128), 8);
+                let m =
+                    _mm256_srli_epi16(_mm256_adds_epu16(_mm256_mullo_epi16(lo_v, hi_v), c128), 8);
                 let pk = _mm256_packus_epi16(m, c0);
-                let bytes16 = _mm_unpacklo_epi64(_mm256_castsi256_si128(pk), _mm256_extracti128_si256(pk, 1));
+                let bytes16 =
+                    _mm_unpacklo_epi64(_mm256_castsi256_si128(pk), _mm256_extracti128_si256(pk, 1));
                 _mm_storeu_si128(pw[r].as_mut_ptr().cast(), bytes16);
             } else if MAIN == 32 {
                 if SKIP == 8 {
@@ -2111,7 +2393,8 @@ impl PureNnueNetwork {
                 let p1 = act(a1, gm1, bk1);
                 let m = _mm256_srli_epi16(_mm256_adds_epu16(_mm256_mullo_epi16(p0, p1), c128), 8);
                 let pk = _mm256_packus_epi16(m, c0);
-                let bytes16 = _mm_unpacklo_epi64(_mm256_castsi256_si128(pk), _mm256_extracti128_si256(pk, 1));
+                let bytes16 =
+                    _mm_unpacklo_epi64(_mm256_castsi256_si128(pk), _mm256_extracti128_si256(pk, 1));
                 _mm_storeu_si128(pw[r].as_mut_ptr().cast(), bytes16);
             } else if MAIN == 48 {
                 if SKIP == 8 {
@@ -2124,16 +2407,26 @@ impl PureNnueNetwork {
                 let m0 = _mm256_srli_epi16(_mm256_adds_epu16(_mm256_mullo_epi16(p0, hi0), c128), 8);
                 let m1 = _mm_srli_epi16(
                     _mm_adds_epu16(
-                        _mm_mullo_epi16(_mm256_castsi256_si128(p1), _mm256_extracti128_si256(p2, 1)),
+                        _mm_mullo_epi16(
+                            _mm256_castsi256_si128(p1),
+                            _mm256_extracti128_si256(p2, 1),
+                        ),
                         _mm_set1_epi16(128),
                     ),
                     8,
                 );
                 let pk0 = _mm256_packus_epi16(m0, c0);
-                let bytes16 = _mm_unpacklo_epi64(_mm256_castsi256_si128(pk0), _mm256_extracti128_si256(pk0, 1));
+                let bytes16 = _mm_unpacklo_epi64(
+                    _mm256_castsi256_si128(pk0),
+                    _mm256_extracti128_si256(pk0, 1),
+                );
                 _mm_storeu_si128(pw[r].as_mut_ptr().cast(), bytes16);
                 let pk1 = _mm_packus_epi16(m1, _mm_setzero_si128());
-                std::ptr::copy_nonoverlapping(&pk1 as *const __m128i as *const u8, pw[r].as_mut_ptr().add(16), 8);
+                std::ptr::copy_nonoverlapping(
+                    &pk1 as *const __m128i as *const u8,
+                    pw[r].as_mut_ptr().add(16),
+                    8,
+                );
             } else if MAIN == 56 && SKIP == 8 {
                 skip_v = _mm_add_epi16(skip_v, _mm256_extracti128_si256(a3, 1));
                 let p0 = act(a0, gm0, bk0);
@@ -2144,8 +2437,12 @@ impl PureNnueNetwork {
                 let p2_lo = _mm256_castsi256_si128(p2);
                 let p2_hi = _mm256_extracti128_si256(p2, 1);
                 let p3_lo = _mm256_castsi256_si128(p3);
-                let hi0 = _mm256_set_m128i(_mm_alignr_epi8(p2_hi, p2_lo, 8), _mm_alignr_epi8(p2_lo, p1_hi, 8));
-                let hi1 = _mm256_set_m128i(_mm_srli_si128(p3_lo, 8), _mm_alignr_epi8(p3_lo, p2_hi, 8));
+                let hi0 = _mm256_set_m128i(
+                    _mm_alignr_epi8(p2_hi, p2_lo, 8),
+                    _mm_alignr_epi8(p2_lo, p1_hi, 8),
+                );
+                let hi1 =
+                    _mm256_set_m128i(_mm_srli_si128(p3_lo, 8), _mm_alignr_epi8(p3_lo, p2_hi, 8));
                 let m0 = _mm256_srli_epi16(_mm256_adds_epu16(_mm256_mullo_epi16(p0, hi0), c128), 8);
                 let m1 = _mm256_srli_epi16(_mm256_adds_epu16(_mm256_mullo_epi16(p1, hi1), c128), 8);
                 let pk = _mm256_permute4x64_epi64(_mm256_packus_epi16(m0, m1), 0xD8);
@@ -2170,10 +2467,16 @@ impl PureNnueNetwork {
                 _mm256_madd_epi16(sh1, _mm256_loadu_si256(swp.add(16).cast())),
             );
             if MAIN > 32 {
-                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(sh2, _mm256_loadu_si256(swp.add(32).cast())));
+                acc = _mm256_add_epi32(
+                    acc,
+                    _mm256_madd_epi16(sh2, _mm256_loadu_si256(swp.add(32).cast())),
+                );
             }
             if MAIN > 48 {
-                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(sh3, _mm256_loadu_si256(swp.add(48).cast())));
+                acc = _mm256_add_epi32(
+                    acc,
+                    _mm256_madd_epi16(sh3, _mm256_loadu_si256(swp.add(48).cast())),
+                );
             }
             let lo = _mm256_castsi256_si128(acc);
             let hi = _mm256_extracti128_si256(acc, 1);
@@ -2196,7 +2499,10 @@ impl PureNnueNetwork {
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[inline(always)]
-    unsafe fn finish_l2_avx2_fast(head: &PackedHeadPure, accs: [[std::arch::x86_64::__m256i; 2]; 4]) -> i32 {
+    unsafe fn finish_l2_avx2_fast(
+        head: &PackedHeadPure,
+        accs: [[std::arch::x86_64::__m256i; 2]; 4],
+    ) -> i32 {
         use std::arch::x86_64::*;
         let sc = _mm256_set1_epi32(head.w2_scale);
         let b2_0 = _mm256_loadu_si256(head.b2_q10.as_ptr().cast());
@@ -2207,8 +2513,14 @@ impl PureNnueNetwork {
         let mut sum0 = z;
         let mut sum1 = z;
         for r in 0..4 {
-            let p0 = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(accs[r][0], sc), 8), b2_0);
-            let p1 = _mm256_add_epi32(_mm256_srai_epi32(_mm256_mullo_epi32(accs[r][1], sc), 8), b2_1);
+            let p0 = _mm256_add_epi32(
+                _mm256_srai_epi32(_mm256_mullo_epi32(accs[r][0], sc), 8),
+                b2_0,
+            );
+            let p1 = _mm256_add_epi32(
+                _mm256_srai_epi32(_mm256_mullo_epi32(accs[r][1], sc), 8),
+                b2_1,
+            );
             let c0 = _mm256_min_epi32(_mm256_max_epi32(p0, z), q10);
             let c1 = _mm256_min_epi32(_mm256_max_epi32(p1, z), q10);
             let h0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(c0, c0), half), 10);
@@ -2280,13 +2592,21 @@ impl PureNnueNetwork {
                 let u1 = _mm256_set1_epi32(std::ptr::read_unaligned(p1.add(o) as *const i32));
                 let u2 = _mm256_set1_epi32(std::ptr::read_unaligned(p2.add(o) as *const i32));
                 let u3 = _mm256_set1_epi32(std::ptr::read_unaligned(p3.add(o) as *const i32));
-                dpbusd!(a0_0, u0, w0); dpbusd!(a0_1, u0, w1);
-                dpbusd!(a1_0, u1, w0); dpbusd!(a1_1, u1, w1);
-                dpbusd!(a2_0, u2, w0); dpbusd!(a2_1, u2, w1);
-                dpbusd!(a3_0, u3, w0); dpbusd!(a3_1, u3, w1);
+                dpbusd!(a0_0, u0, w0);
+                dpbusd!(a0_1, u0, w1);
+                dpbusd!(a1_0, u1, w0);
+                dpbusd!(a1_1, u1, w1);
+                dpbusd!(a2_0, u2, w0);
+                dpbusd!(a2_1, u2, w1);
+                dpbusd!(a3_0, u3, w0);
+                dpbusd!(a3_1, u3, w1);
             }
         }
-        skip_out_128 + Self::finish_l2_avx2_fast(head, [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]])
+        skip_out_128
+            + Self::finish_l2_avx2_fast(
+                head,
+                [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]],
+            )
     }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -2331,15 +2651,18 @@ impl PureNnueNetwork {
                 wp = wp.add(64);
                 macro_rules! one {
                     ($p:expr, $acc0:ident, $acc1:ident) => {
-                        let u = _mm256_set1_epi32(std::ptr::read_unaligned($p.add(o) as *const i32));
+                        let u =
+                            _mm256_set1_epi32(std::ptr::read_unaligned($p.add(o) as *const i32));
                         let uh = _mm256_and_si256(_mm256_srli_epi16(u, 1), mask7f);
                         let ul = _mm256_and_si256(u, mask1);
                         let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(uh, w0), ones16);
                         let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(uh, w1), ones16);
                         let q0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ul, w0), ones16);
                         let q1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ul, w1), ones16);
-                        $acc0 = _mm256_add_epi32($acc0, _mm256_add_epi32(_mm256_slli_epi32(p0, 1), q0));
-                        $acc1 = _mm256_add_epi32($acc1, _mm256_add_epi32(_mm256_slli_epi32(p1, 1), q1));
+                        $acc0 =
+                            _mm256_add_epi32($acc0, _mm256_add_epi32(_mm256_slli_epi32(p0, 1), q0));
+                        $acc1 =
+                            _mm256_add_epi32($acc1, _mm256_add_epi32(_mm256_slli_epi32(p1, 1), q1));
                     };
                 }
                 one!(p0, a0_0, a0_1);
@@ -2348,7 +2671,11 @@ impl PureNnueNetwork {
                 one!(p3, a3_0, a3_1);
             }
         }
-        skip_out_128 + Self::finish_l2_avx2_fast(head, [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]])
+        skip_out_128
+            + Self::finish_l2_avx2_fast(
+                head,
+                [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]],
+            )
     }
 
     fn build_l1_scalar_ord(
@@ -2369,9 +2696,17 @@ impl PureNnueNetwork {
         let mut base = [[0i16; 64]; 2];
         for slot in 0..n_slots {
             for ch in 0..main_dim {
-                let mut b = if let Some(e) = &head.ext { e.b1_q256[slot][ch] } else { head.b1_q256[ch] };
+                let mut b = if let Some(e) = &head.ext {
+                    e.b1_q256[slot][ch]
+                } else {
+                    head.b1_q256[ch]
+                };
                 for g in 0..PEN_GLOBALS {
-                    let wg = if let Some(e) = &head.ext { e.w1_glob_q256[slot][g][ch] } else { head.w1_glob_q256[g][ch] };
+                    let wg = if let Some(e) = &head.ext {
+                        e.w1_glob_q256[slot][g][ch]
+                    } else {
+                        head.w1_glob_q256[g][ch]
+                    };
                     b = b.wrapping_add(Self::mulhrs_i16(gq[g], wg));
                 }
                 base[slot][ch] = b;
@@ -2396,7 +2731,11 @@ impl PureNnueNetwork {
                 let mut pre = [0i16; 64];
                 if cfg.use_film {
                     for k in 0..main_dim {
-                        let gm = if let Some(e) = &head.ext { e.gamma_q8192[slot][k] } else { head.gamma_q8192[k] };
+                        let gm = if let Some(e) = &head.ext {
+                            e.gamma_q8192[slot][k]
+                        } else {
+                            head.gamma_q8192[k]
+                        };
                         pre[k] = Self::mulhrs_i16(acc[slot][k].wrapping_shl(2), gm)
                             .wrapping_add(base[slot][k]);
                     }
@@ -2459,7 +2798,10 @@ impl PureNnueNetwork {
                     out.push(f64::from(skip_sum[k]) / 128.0);
                 }
                 for j in 0..cfg.slot_pw() {
-                    let s = i32::from(pw[0][j]) + i32::from(pw[1][j]) + i32::from(pw[2][j]) + i32::from(pw[3][j]);
+                    let s = i32::from(pw[0][j])
+                        + i32::from(pw[1][j])
+                        + i32::from(pw[2][j])
+                        + i32::from(pw[3][j]);
                     out.push(s as f64 / 256.0);
                 }
             }
@@ -2569,7 +2911,10 @@ impl PureNnueNetwork {
         let mut pacc = 0i32;
         let slot_pw = cfg.slot_pw();
         for j in 0..slot_pw {
-            let s = i32::from(pw[0][j]) + i32::from(pw[1][j]) + i32::from(pw[2][j]) + i32::from(pw[3][j]);
+            let s = i32::from(pw[0][j])
+                + i32::from(pw[1][j])
+                + i32::from(pw[2][j])
+                + i32::from(pw[3][j]);
             pacc += s * i32::from(oh.weights[cfg.skip_dim + j]);
         }
         let mut gacc = 0i32;
@@ -2636,7 +2981,8 @@ mod tests {
             let mut board = Board::new();
             for step in 0..48 {
                 let st = EvalState::from_board(board);
-                let idx: &[u16; FEATURE_COUNT] = st.current_indices()[..FEATURE_COUNT].try_into().unwrap();
+                let idx: &[u16; FEATURE_COUNT] =
+                    st.current_indices()[..FEATURE_COUNT].try_into().unwrap();
                 let my_m = board.get_moves().count_ones();
                 let opp_m = board.get_opponent_moves().count_ones();
                 let gq = PureNnueNetwork::globals_q15(&board, my_m, opp_m);
@@ -2665,7 +3011,13 @@ mod tests {
 
         // Verify EndgameOrd16 (L1 + V2 W2=8/16 + Pairwise W2=8/16/32 + parity 1/2 buckets + custom ply 30..49 range) & OPN4 parity buckets round-trip + SIMD bit-exactness
         for &(w2_dim, pairwise, n_bkt, phase_start, num_phases) in &[
-            (0usize, false, 1usize, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES),
+            (
+                0usize,
+                false,
+                1usize,
+                OPN4_ORD16_PHASE_START,
+                OPN4_ORD16_PHASES,
+            ),
             (0, false, 3, 30, 18),
             (0, false, 4, 30, 24),
             (8, false, 1, OPN4_ORD16_PHASE_START, OPN4_ORD16_PHASES),
@@ -2721,8 +3073,12 @@ mod tests {
             assert_eq!(cfg.bucket_of(58), 10);
             assert_eq!(cfg.bucket_of(59), 11);
             let emb = vec![0.0f32; cfg.n_buckets * OPN4_STATES * cfg.stride()];
-            let heads: Vec<Vec<f32>> = (0..PHASE_COUNT).map(|_| vec![0.0f32; cfg.head_len()]).collect();
-            let mut net = PureNnueNetwork::from_f32(cfg, &emb, &heads, EndgameOrderingHead::default()).unwrap();
+            let heads: Vec<Vec<f32>> = (0..PHASE_COUNT)
+                .map(|_| vec![0.0f32; cfg.head_len()])
+                .collect();
+            let mut net =
+                PureNnueNetwork::from_f32(cfg, &emb, &heads, EndgameOrderingHead::default())
+                    .unwrap();
             net.set_ord16(Some(ord16));
             let mut buf = Vec::new();
             net.write(&mut buf).unwrap();
@@ -2740,13 +3096,17 @@ mod tests {
                 let phase = phase_of(&board);
                 if loaded_o16.covers_phase(phase) {
                     let st = EvalState::from_board(board);
-                    let idx: &[u16; FEATURE_COUNT] = st.current_indices()[..FEATURE_COUNT].try_into().unwrap();
+                    let idx: &[u16; FEATURE_COUNT] =
+                        st.current_indices()[..FEATURE_COUNT].try_into().unwrap();
                     let my_m = board.get_moves().count_ones();
                     let opp_m = board.get_opponent_moves().count_ones();
                     let gq = PureNnueNetwork::globals_q15(&board, my_m, opp_m);
                     let s_v = loaded_o16.evaluate_scalar(phase, idx, gq);
                     let f_v = loaded.evaluate_ordering(phase, &board, idx, my_m, opp_m);
-                    assert_eq!(s_v, f_v, "ord16(w2={w2_dim},pw={pairwise},bkt={n_bkt},ps={phase_start}) mismatch step={step} phase={phase}");
+                    assert_eq!(
+                        s_v, f_v,
+                        "ord16(w2={w2_dim},pw={pairwise},bkt={n_bkt},ps={phase_start}) mismatch step={step} phase={phase}"
+                    );
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
                     if pairwise {
                         let avx2_v = unsafe {
@@ -2757,7 +3117,10 @@ mod tests {
                                 _ => unreachable!(),
                             }
                         };
-                        assert_eq!(s_v, avx2_v, "ord16 pw avx2 mismatch w2={w2_dim} step={step}");
+                        assert_eq!(
+                            s_v, avx2_v,
+                            "ord16 pw avx2 mismatch w2={w2_dim} step={step}"
+                        );
                     }
                 }
                 let moves = board.get_moves();

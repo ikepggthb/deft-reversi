@@ -356,44 +356,66 @@ impl EvalEntry {
     };
 }
 
-/// スレッドローカルな静的評価値キャッシュです（スレッド数に応じて容量調整、完全盤面一致）。
+/// 64B キャッシュライン 1 本に収まる 3-way 評価キャッシュバケットです（3×19B + 1B cursor = 58B <= 64B）。
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct EvalBucket {
+    entries: [EvalEntry; 3],
+    cursor: u8,
+    _pad: [u8; 6],
+}
+
+const _: () = assert!(std::mem::size_of::<EvalBucket>() == 64);
+
+impl EvalBucket {
+    const EMPTY: Self = Self {
+        entries: [EvalEntry::EMPTY; 3],
+        cursor: 0,
+        _pad: [0; 6],
+    };
+}
+
+/// スレッドローカルな 3-way 静的評価値キャッシュです（スレッド数に応じて容量調整、完全盤面一致）。
 #[derive(Default)]
 pub(in crate::search) struct EvalCache {
-    table: Box<[EvalEntry]>,
+    table: Box<[EvalBucket]>,
     mask: usize,
 }
 
 impl EvalCache {
-    const MIN_SLOTS: usize = 8_192;
-    const SINGLE_THREAD_SLOTS: usize = 16_384;
+    const MIN_BUCKETS: usize = 1_024;
+    const SINGLE_THREAD_BUCKETS: usize = 8_192;
 
+    /// スレッド数に応じて 3-way 64B バケット数を調整します。
+    /// 1T では L2 キャッシュ内に収まる 8,192 バケット（24,576 件・512 KiB）、
+    /// 多スレッド（20T 等）では L3 上の NNUE 埋め込みテーブルを追い出さない 1,024 バケット（64 KiB）を使います。
     fn ensure_for(&mut self, threads: usize) {
         if self.table.is_empty() {
-            let slots = if threads <= 1 {
-                Self::SINGLE_THREAD_SLOTS
+            let buckets = if threads <= 1 {
+                Self::SINGLE_THREAD_BUCKETS
             } else if threads <= 4 {
-                32_768
+                4_096
             } else if threads <= 16 {
-                16_384
+                2_048
             } else {
-                Self::MIN_SLOTS
+                Self::MIN_BUCKETS
             };
-            self.allocate(slots);
+            self.allocate(buckets);
         }
     }
 
     #[inline(always)]
     fn ensure(&mut self) {
         if self.table.is_empty() {
-            self.allocate(Self::MIN_SLOTS);
+            self.allocate(Self::MIN_BUCKETS);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn allocate(&mut self, slots: usize) {
-        self.table = vec![EvalEntry::EMPTY; slots].into_boxed_slice();
-        self.mask = slots - 1;
+    fn allocate(&mut self, buckets: usize) {
+        self.table = vec![EvalBucket::EMPTY; buckets].into_boxed_slice();
+        self.mask = buckets - 1;
     }
 
     #[inline(always)]
@@ -401,22 +423,25 @@ impl EvalCache {
         self.ensure();
         let slot = (board_hash(board) as usize) & self.mask;
         let want_tag = if use_pen { 2 } else { 1 };
+        let p = board.player_bits();
+        let o = board.opponent_bits();
         // SAFETY: `self.ensure()` により `slot <= self.mask < self.table.len()` です。
-        // 19B パック構造体は約 29% のスロットで 64B キャッシュラインを跨ぐため、
-        // 先頭 8B の `player` を最初に照合してミス時の 2 本目キャッシュライン参照を避けます。
+        // 3-way すべてが単一 64B キャッシュライン内に整列しておりライン跨ぎが発生しません。
         unsafe {
-            let ptr = self.table.as_ptr().add(slot);
-            if std::ptr::addr_of!((*ptr).player).read_unaligned() == board.player_bits()
-                && std::ptr::addr_of!((*ptr).opponent).read_unaligned() == board.opponent_bits()
-                && std::ptr::addr_of!((*ptr).tag).read_unaligned() == want_tag
-            {
-                (
-                    slot,
-                    Some(i32::from(std::ptr::addr_of!((*ptr).raw).read_unaligned())),
-                )
-            } else {
-                (slot, None)
+            let bucket = self.table.get_unchecked(slot);
+            for i in 0..3 {
+                let ptr = bucket.entries.as_ptr().add(i);
+                if std::ptr::addr_of!((*ptr).player).read_unaligned() == p
+                    && std::ptr::addr_of!((*ptr).opponent).read_unaligned() == o
+                    && std::ptr::addr_of!((*ptr).tag).read_unaligned() == want_tag
+                {
+                    return (
+                        slot,
+                        Some(i32::from(std::ptr::addr_of!((*ptr).raw).read_unaligned())),
+                    );
+                }
             }
+            (slot, None)
         }
     }
 
@@ -426,12 +451,15 @@ impl EvalCache {
         let tag = if use_pen { 2 } else { 1 };
         // SAFETY: `slot` は `probe` により `0..self.table.len()` に収まっています。
         unsafe {
-            *self.table.get_unchecked_mut(slot) = EvalEntry {
+            let bucket = self.table.get_unchecked_mut(slot);
+            let idx = usize::from(bucket.cursor);
+            *bucket.entries.get_unchecked_mut(idx) = EvalEntry {
                 player: board.player_bits(),
                 opponent: board.opponent_bits(),
                 raw: raw as i16,
                 tag,
             };
+            bucket.cursor = if idx == 2 { 0 } else { (idx + 1) as u8 };
         }
     }
 }
@@ -462,34 +490,71 @@ impl MidEntry {
     };
 }
 
-/// 全幅中盤探索（`exact = false, probcut = false`）専用の L2 収容 2 層スレッドローカル置換表です。
+/// 64B キャッシュライン 1 本に収まる 3-way 全幅中盤キャッシュバケットです（3×20B + 1B cursor = 61B <= 64B）。
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct MidBucket {
+    entries: [MidEntry; 3],
+    cursor: u8,
+    _pad: [u8; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<MidBucket>() == 64);
+
+impl MidBucket {
+    const EMPTY: Self = Self {
+        entries: [MidEntry::EMPTY; 3],
+        cursor: 0,
+        _pad: [0; 3],
+    };
+}
+
+/// 全幅中盤探索（`exact = false, probcut = false`）専用の L2 収容 2 層 3-way スレッドローカル置換表です。
 /// 上位層（`depth >= 4`）と下位層（`depth = 2..=3`）に分離し、浅いノードが深い検証結果を追い出すのを防ぎます。
 #[derive(Default)]
 pub(in crate::search) struct MidCache {
-    table: Box<[MidEntry]>,
+    table: Box<[MidBucket]>,
     hi_mask: usize,
     lo_offset: usize,
     lo_mask: usize,
 }
 
 impl MidCache {
-    const HI_SLOTS: usize = 4_096;
-    const LO_SLOTS: usize = 8_192;
+    const MIN_HI_BUCKETS: usize = 1_024;
+    const MIN_LO_BUCKETS: usize = 2_048;
+
+    /// スレッド数に応じて上位層（`depth >= 4`）・下位層（`depth = 2..=3`）の 3-way 64B バケット数を調整します。
+    /// 1T では 2.5 MiB を使って中盤の同一局面再探索を約 6〜8% 削減し、
+    /// 20T では 192 KiB/スレッドに抑えて L3 キャッシュ競合を防ぎます。
+    fn ensure_for(&mut self, threads: usize) {
+        if self.table.is_empty() {
+            let (hi, lo) = if threads <= 1 {
+                (8_192, 32_768)
+            } else if threads <= 4 {
+                (4_096, 8_192)
+            } else if threads <= 16 {
+                (2_048, 4_096)
+            } else {
+                (Self::MIN_HI_BUCKETS, Self::MIN_LO_BUCKETS)
+            };
+            self.allocate_sized(hi, lo);
+        }
+    }
 
     #[inline(always)]
     fn ensure(&mut self) {
         if self.table.is_empty() {
-            self.allocate();
+            self.allocate_sized(Self::MIN_HI_BUCKETS, Self::MIN_LO_BUCKETS);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn allocate(&mut self) {
-        self.table = vec![MidEntry::EMPTY; Self::HI_SLOTS + Self::LO_SLOTS].into_boxed_slice();
-        self.hi_mask = Self::HI_SLOTS - 1;
-        self.lo_offset = Self::HI_SLOTS;
-        self.lo_mask = Self::LO_SLOTS - 1;
+    fn allocate_sized(&mut self, hi: usize, lo: usize) {
+        self.table = vec![MidBucket::EMPTY; hi + lo].into_boxed_slice();
+        self.hi_mask = hi - 1;
+        self.lo_offset = hi;
+        self.lo_mask = lo - 1;
     }
 
     #[inline(always)]
@@ -512,17 +577,30 @@ impl MidCache {
     ) -> (usize, Option<(i32, i32)>, u8) {
         self.ensure();
         let slot = self.slot_index(board, depth);
+        let p = board.player_bits();
+        let o = board.opponent_bits();
         // SAFETY: `self.ensure()` により `slot < self.table.len()` です。
-        let e = unsafe { *self.table.get_unchecked(slot) };
-        if e.depth != 0 && e.player == board.player_bits() && e.opponent == board.opponent_bits() {
-            if e.depth == depth {
-                (slot, Some((i32::from(e.lower), i32::from(e.upper))), e.best)
-            } else {
-                (slot, None, e.best)
+        // 先頭 8B の `player` を最初に照合してミス時の不要な構造体コピーを避けます。
+        let bucket = unsafe { self.table.get_unchecked(slot) };
+        let mut hint = 64u8;
+        for i in 0..3 {
+            let ptr = unsafe { bucket.entries.as_ptr().add(i) };
+            let ep = unsafe { std::ptr::addr_of!((*ptr).player).read_unaligned() };
+            if ep == p {
+                let eo = unsafe { std::ptr::addr_of!((*ptr).opponent).read_unaligned() };
+                let ed = unsafe { std::ptr::addr_of!((*ptr).depth).read_unaligned() };
+                if ed != 0 && eo == o {
+                    let eb = unsafe { std::ptr::addr_of!((*ptr).best).read_unaligned() };
+                    if ed == depth {
+                        let el = unsafe { std::ptr::addr_of!((*ptr).lower).read_unaligned() };
+                        let eu = unsafe { std::ptr::addr_of!((*ptr).upper).read_unaligned() };
+                        return (slot, Some((i32::from(el), i32::from(eu))), eb);
+                    }
+                    hint = eb;
+                }
             }
-        } else {
-            (slot, None, 64)
         }
+        (slot, None, hint)
     }
 
     /// 子ノード（ETC）用に読み取り専用で `(lower, upper)` を照会します。
@@ -532,16 +610,22 @@ impl MidCache {
             return None;
         }
         let slot = self.slot_index(board, depth);
+        let p = board.player_bits();
+        let o = board.opponent_bits();
         // SAFETY: `!self.table.is_empty()` より `slot < self.table.len()` です。
-        let e = unsafe { *self.table.get_unchecked(slot) };
-        if e.depth == depth
-            && e.player == board.player_bits()
-            && e.opponent == board.opponent_bits()
-        {
-            Some((i32::from(e.lower), i32::from(e.upper)))
-        } else {
-            None
+        let bucket = unsafe { self.table.get_unchecked(slot) };
+        for i in 0..3 {
+            let ptr = unsafe { bucket.entries.as_ptr().add(i) };
+            if unsafe { std::ptr::addr_of!((*ptr).player).read_unaligned() } == p
+                && unsafe { std::ptr::addr_of!((*ptr).opponent).read_unaligned() } == o
+                && unsafe { std::ptr::addr_of!((*ptr).depth).read_unaligned() } == depth
+            {
+                let el = unsafe { std::ptr::addr_of!((*ptr).lower).read_unaligned() };
+                let eu = unsafe { std::ptr::addr_of!((*ptr).upper).read_unaligned() };
+                return Some((i32::from(el), i32::from(eu)));
+            }
         }
+        None
     }
 
     /// 探索結果の厳密な上下界と最善手を格納します（同一盤面・同一深さなら上下界をマージします）。
@@ -568,42 +652,77 @@ impl MidCache {
         } else {
             64
         };
+        let p = board.player_bits();
+        let o = board.opponent_bits();
         // SAFETY: `slot` は `probe` により `0..self.table.len()` に収まっています。
-        let ptr = unsafe { self.table.as_mut_ptr().add(slot) };
-        let old = unsafe { *ptr };
-        let same_board = old.depth != 0
-            && old.player == board.player_bits()
-            && old.opponent == board.opponent_bits();
-        if same_board && old.depth > depth {
-            return;
-        }
-        let (lower, upper, best_sq) = if same_board && old.depth == depth {
-            let l = old.lower.max(new_lower);
-            let u = old.upper.min(new_upper);
-            let b = if best < 64 { best } else { old.best };
-            if l <= u {
-                (l, u, b)
-            } else {
-                (new_lower, new_upper, b)
+        let bucket = unsafe { self.table.get_unchecked_mut(slot) };
+        let mut match_idx: Option<usize> = None;
+        let mut empty_idx: Option<usize> = None;
+        for i in 0..3 {
+            let e = unsafe { *bucket.entries.get_unchecked(i) };
+            if e.depth == 0 {
+                if empty_idx.is_none() {
+                    empty_idx = Some(i);
+                }
+            } else if e.player == p && e.opponent == o {
+                match_idx = Some(i);
+                break;
             }
-        } else {
-            let b = if best < 64 {
-                best
-            } else if same_board {
-                old.best
+        }
+        let target = if let Some(i) = match_idx {
+            let old = unsafe { *bucket.entries.get_unchecked(i) };
+            if old.depth > depth {
+                return;
+            }
+            let (lower, upper, best_sq) = if old.depth == depth {
+                let l = old.lower.max(new_lower);
+                let u = old.upper.min(new_upper);
+                let b = if best < 64 { best } else { old.best };
+                if l <= u {
+                    (l, u, b)
+                } else {
+                    (new_lower, new_upper, b)
+                }
             } else {
-                64
+                let b = if best < 64 { best } else { old.best };
+                (new_lower, new_upper, b)
             };
-            (new_lower, new_upper, b)
+            unsafe {
+                *bucket.entries.get_unchecked_mut(i) = MidEntry {
+                    player: p,
+                    opponent: o,
+                    lower,
+                    upper,
+                    depth,
+                    best: best_sq,
+                };
+            }
+            return;
+        } else if let Some(i) = empty_idx {
+            i
+        } else {
+            let c = usize::from(bucket.cursor);
+            let mut pick = c;
+            // カーソル位置がより深いエントリなら、浅いウェイを優先して置き換えます。
+            if unsafe { bucket.entries.get_unchecked(c).depth } > depth {
+                for j in 0..3 {
+                    if unsafe { bucket.entries.get_unchecked(j).depth } <= depth {
+                        pick = j;
+                        break;
+                    }
+                }
+            }
+            bucket.cursor = if pick == 2 { 0 } else { (pick + 1) as u8 };
+            pick
         };
         unsafe {
-            *ptr = MidEntry {
-                player: board.player_bits(),
-                opponent: board.opponent_bits(),
-                lower,
-                upper,
+            *bucket.entries.get_unchecked_mut(target) = MidEntry {
+                player: p,
+                opponent: o,
+                lower: new_lower,
+                upper: new_upper,
                 depth,
-                best: best_sq,
+                best,
             };
         }
     }
@@ -739,12 +858,14 @@ impl EndgameCache {
         self.deep.ensure(deep_bytes);
         self.shallow.ensure(shallow_bytes);
         self.eval.ensure_for(threads);
+        self.mid.ensure_for(threads);
     }
 
-    /// 評価キャッシュだけをスレッド数に応じた容量で事前確保します（中盤探索開始時用）。
+    /// 評価キャッシュ・中盤キャッシュをスレッド数に応じた容量で事前確保します（中盤探索開始時用）。
     #[inline(always)]
     pub(in crate::search) fn prepare_eval(&mut self, threads: usize) {
         self.eval.ensure_for(threads);
+        self.mid.ensure_for(threads);
     }
 
     /// Deep キャッシュから `score <= alpha` の fail-low 境界を引きます（空き 13 マスの ETC 用）。
