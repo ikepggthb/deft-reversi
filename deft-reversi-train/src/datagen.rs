@@ -12,7 +12,9 @@
 
 use crate::{Result, rd};
 use clap::Args;
-use deft_reversi_engine::{Action, Board, Engine, EngineOptions, Goal, Model, SearchRequest, Selectivity, Square};
+use deft_reversi_engine::{
+    Action, Board, Engine, EngineOptions, Goal, Model, SearchRequest, Selectivity, Square,
+};
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use serde::Serialize;
 use std::{
@@ -166,6 +168,9 @@ pub struct GenerateSelfplayArgs {
     /// 揺らぎ区間（`ply < K`）の着手選択を `d=4` Softmax ではなく純粋な一様ランダム手にする。
     #[arg(long, default_value_t = false)]
     pure_random_perturb: bool,
+    /// 揺らぎ区間（`ply < K`）での `FLAG_SEARCH_ONLY` 探索・記録を省略し、`K` 手目以降の本気対局（`BOTH` / `EXACT`）のみを高速生成する。
+    #[arg(long, default_value_t = false)]
+    skip_perturbed_search: bool,
 }
 
 #[derive(Args, Debug)]
@@ -213,7 +218,9 @@ fn parse_selectivity(pct: u8) -> Result<Selectivity> {
         98 => Ok(Selectivity::Percent98),
         99 => Ok(Selectivity::Percent99),
         100 => Ok(Selectivity::Full),
-        _ => Err(format!("unsupported selectivity {pct} (expected 83, 85, 95, 98, 99, 100)").into()),
+        _ => {
+            Err(format!("unsupported selectivity {pct} (expected 83, 85, 95, 98, 99, 100)").into())
+        }
     }
 }
 
@@ -280,7 +287,10 @@ fn enumerate_opening_layers(max_ply: u8) -> Vec<Vec<(u64, u64)>> {
 
 /// 末端層 `layers[max_ply]` のスコアから `layers[max_ply - 1..=0]` へボトムアップ Negamax 伝播する。
 /// 早期終局（全滅）および強制パス時の手番符号を正しく扱う。
-fn propagate_opening_scores(layers: &[Vec<(u64, u64)>], leaf_scores: Vec<i8>) -> Result<Vec<Vec<i8>>> {
+fn propagate_opening_scores(
+    layers: &[Vec<(u64, u64)>],
+    leaf_scores: Vec<i8>,
+) -> Result<Vec<Vec<i8>>> {
     let max_ply = layers.len() - 1;
     let mut scores: Vec<Vec<i8>> = vec![Vec::new(); layers.len()];
     scores[max_ply] = leaf_scores;
@@ -356,7 +366,10 @@ pub fn run_generate_opening(args: GenerateOpeningArgs) -> Result<()> {
     );
 
     let model = Model::from_file(&args.model)?;
-    let root_engine = Engine::new(model, EngineOptions::default().threads(1).tt_mib(args.tt_mib))?;
+    let root_engine = Engine::new(
+        model,
+        EngineOptions::default().threads(1).tt_mib(args.tt_mib),
+    )?;
 
     let leaf_layer = &layers[usize::from(args.max_ply)];
     let leaf_count = leaf_layer.len();
@@ -369,7 +382,8 @@ pub fn run_generate_opening(args: GenerateOpeningArgs) -> Result<()> {
 
     let mut worker_engines = Vec::with_capacity(threads);
     for _ in 0..threads {
-        worker_engines.push(root_engine.fork(EngineOptions::default().threads(1).tt_mib(args.tt_mib))?);
+        worker_engines
+            .push(root_engine.fork(EngineOptions::default().threads(1).tt_mib(args.tt_mib))?);
     }
     drop(root_engine);
 
@@ -456,7 +470,9 @@ pub fn run_generate_opening(args: GenerateOpeningArgs) -> Result<()> {
 
     let leaf_scores = leaf_scores_ptr.into_inner().unwrap();
     // 末端スコアをチェックポイント保存しておく（後段の失敗時に再評価を省くため）
-    let ckpt_path = args.out_dir.join(format!("leaf_scores_ply{:02}.bin", args.max_ply));
+    let ckpt_path = args
+        .out_dir
+        .join(format!("leaf_scores_ply{:02}.bin", args.max_ply));
     {
         let raw_u8: Vec<u8> = leaf_scores.iter().map(|&s| s as u8).collect();
         fs::write(&ckpt_path, raw_u8)?;
@@ -692,6 +708,7 @@ fn play_one_game(
     top_k: usize,
     temp: f64,
     pure_random_perturb: bool,
+    skip_perturbed_search: bool,
     rng: &mut StdRng,
     out: &mut Vec<DgenRecord>,
 ) -> Result<()> {
@@ -750,8 +767,8 @@ fn play_one_game(
         let ply = stones - 4;
 
         if ply < band.k {
-            // 揺らぎフェーズ：11 手目（15 石）以降は探索値（または空き <= exact_empties なら exact）を記録
-            if ply >= 11 {
+            // 揺らぎフェーズ：`skip_perturbed_search` が無効な場合のみ 11 手目以降を探索記録する
+            if !skip_perturbed_search && ply >= 11 {
                 if empties <= exact_empties {
                     let res = engine.search(board, &exact_req)?;
                     let sc = res.score.unwrap_or(0).clamp(-64, 64) as i8;
@@ -807,7 +824,9 @@ fn play_one_game(
             } else {
                 let res = engine.search(board, &mid_req)?;
                 let sc = res.score.unwrap_or(0).clamp(-64, 64) as i8;
-                let action = res.best_move.ok_or("midgame search returned no best_move")?;
+                let action = res
+                    .best_move
+                    .ok_or("midgame search returned no best_move")?;
                 pending_serious.push((board, sc, side));
                 board = board.play(action).map_err(|e| e.to_string())?;
                 side = -side;
@@ -877,10 +896,14 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
     );
 
     let model = Model::from_file(&args.model)?;
-    let root_engine = Engine::new(model, EngineOptions::default().threads(1).tt_mib(args.tt_mib))?;
+    let root_engine = Engine::new(
+        model,
+        EngineOptions::default().threads(1).tt_mib(args.tt_mib),
+    )?;
     let mut worker_engines = Vec::with_capacity(threads);
     for _ in 0..threads {
-        worker_engines.push(root_engine.fork(EngineOptions::default().threads(1).tt_mib(args.tt_mib))?);
+        worker_engines
+            .push(root_engine.fork(EngineOptions::default().threads(1).tt_mib(args.tt_mib))?);
     }
     drop(root_engine);
 
@@ -960,13 +983,13 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
             let temp = args.temp;
             let mid_depth_hi = args.mid_depth;
             let pure_rand = args.pure_random_perturb;
+            let skip_pert = args.skip_perturbed_search;
 
             scope.spawn(move || {
                 let file = match File::create(&shard_path) {
                     Ok(f) => f,
                     Err(e) => {
-                        *fail_ref.lock().unwrap() =
-                            Some(format!("{}: {e}", shard_path.display()));
+                        *fail_ref.lock().unwrap() = Some(format!("{}: {e}", shard_path.display()));
                         return;
                     }
                 };
@@ -1016,6 +1039,7 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
                         top_k,
                         temp,
                         pure_rand,
+                        skip_pert,
                         &mut rng,
                         &mut buf,
                     ) {
@@ -1370,7 +1394,11 @@ pub fn run_build_dataset(args: BuildDatasetArgs) -> Result<()> {
         let mean_abs_train = if train_vec.is_empty() {
             0.0
         } else {
-            train_vec.iter().map(|&(_, v)| f64::from(v.abs())).sum::<f64>() / train_vec.len() as f64
+            train_vec
+                .iter()
+                .map(|&(_, v)| f64::from(v.abs()))
+                .sum::<f64>()
+                / train_vec.len() as f64
         };
 
         write_rd_file(&rd::path(out_dir, stones, "train"), &train_vec)?;
@@ -1508,12 +1536,39 @@ mod tests {
                 4,
                 2.0,
                 false,
+                false,
                 &mut rng,
                 &mut recs,
             )
             .unwrap();
         }
         assert!(!recs.is_empty());
+
+        // `pure_random_perturb + skip_perturbed_search` では `FLAG_SEARCH_ONLY` が出ず、
+        // `K` 手目以降の `FLAG_BOTH` / `FLAG_EXACT` のみが記録されることを検証
+        let mut skip_recs = Vec::new();
+        for g in 1..=4u32 {
+            let band = choose_k_band(&bands, rng.r#gen());
+            play_one_game(
+                &mut engine,
+                start,
+                g,
+                band,
+                2,
+                Selectivity::Percent83,
+                4,
+                6,
+                4,
+                2.0,
+                true,
+                true,
+                &mut rng,
+                &mut skip_recs,
+            )
+            .unwrap();
+        }
+        assert!(!skip_recs.is_empty());
+        assert!(skip_recs.iter().all(|r| r.flags != FLAG_SEARCH_ONLY));
         // EXACT レコードは search_score == final_score かつ有効範囲
         for r in &recs {
             assert!((-64..=64).contains(&r.search_score));
