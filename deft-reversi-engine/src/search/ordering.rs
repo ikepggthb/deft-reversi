@@ -68,10 +68,10 @@ impl Context {
         let (value, moves) = if depth <= 1 {
             self.count_work(1)?;
             self.stats.evaluations += 1;
-            let (raw, moves) = self
-                .runtime
-                .model
-                .evaluate_raw_child(&parent.state, &child, bit, flips, true);
+            let (raw, moves) =
+                self.runtime
+                    .model
+                    .evaluate_raw_child(&parent.state, &child, bit, flips, true);
             (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
         } else {
             let state = parent.state.played(bit, flips);
@@ -373,13 +373,10 @@ impl Context {
             if let Some(raw) = cached {
                 (raw, child.get_moves())
             } else {
-                let (raw, legal) = self.runtime.model.evaluate_raw_child(
-                    parent_state,
-                    &child,
-                    bit,
-                    flips,
-                    true,
-                );
+                let (raw, legal) =
+                    self.runtime
+                        .model
+                        .evaluate_raw_child(parent_state, &child, bit, flips, true);
                 self.end_cache.eval.store(slot, child, raw, true);
                 (raw, legal)
             }
@@ -458,26 +455,25 @@ impl Context {
                 self.enter()?;
                 self.stats.evaluations += 1;
                 let (slot, cached) = self.end_cache.eval.probe(child, true);
-                let (raw, child_moves) = if let Some(raw) = cached {
-                    (raw, child.get_moves())
+                // 終局局面も `final_score() * 128` として格納し、`EvalCache` ヒット時の
+                // 不要な `child.get_moves()` 再計算を排除します（`evaluate_depth1_raw_swapped` と一貫）。
+                let val = if let Some(raw) = cached {
+                    raw
                 } else {
                     let (raw, child_moves) = self
                         .runtime
                         .model
                         .evaluate_raw_child(state, &child, bit, flips, true);
-                    self.end_cache.eval.store(slot, child, raw, true);
-                    (raw, child_moves)
+                    let val = if child_moves == 0 && child.get_opponent_moves() == 0 {
+                        child.final_score() * 128
+                    } else {
+                        raw
+                    };
+                    self.end_cache.eval.store(slot, child, val, true);
+                    val
                 };
-                let (child_val, raw_player) = if child_moves == 0 && child.get_opponent_moves() == 0
-                {
-                    let f = child.final_score();
-                    (f, (-f * 128).clamp(i16::MIN as i32, i16::MAX as i32) as i16)
-                } else {
-                    (
-                        ((raw + raw.signum() * 64) / 128).clamp(-64, 64),
-                        (-raw).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    )
-                };
+                let child_val = ((val + val.signum() * 64) / 128).clamp(-64, 64);
+                let raw_player = (-val).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 if record {
                     hints.push(sq as u8, raw_player);
                 }
@@ -541,22 +537,24 @@ impl Context {
                     self.enter()?;
                     self.stats.evaluations += 1;
                     let (slot, cached) = self.end_cache.eval.probe(child, true);
-                    let (raw, child_moves) = if let Some(raw) = cached {
-                        (raw, child.get_moves())
+                    // 終局スコアを `EvalCache` へ直接格納し、キャッシュヒット時の終局判定再計算を省きます。
+                    let val = if let Some(raw) = cached {
+                        raw
                     } else {
                         let indices = state.played_current(bit, flips);
                         let (raw, child_moves) = self
                             .runtime
                             .model
                             .evaluate_raw_indices_and_moves(&child, &indices, true);
-                        self.end_cache.eval.store(slot, child, raw, true);
-                        (raw, child_moves)
+                        let val = if child_moves == 0 && child.get_opponent_moves() == 0 {
+                            child.final_score() * 128
+                        } else {
+                            raw
+                        };
+                        self.end_cache.eval.store(slot, child, val, true);
+                        val
                     };
-                    let child_val = if child_moves == 0 && child.get_opponent_moves() == 0 {
-                        child.final_score()
-                    } else {
-                        ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
-                    };
+                    let child_val = ((val + val.signum() * 64) / 128).clamp(-64, 64);
                     let score = -child_val;
                     best = best.max(score);
                     if score >= beta {

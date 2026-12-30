@@ -1496,10 +1496,17 @@ impl Context {
         // 2. 残り候補手のオーダリング
         let mut deferred = DeferredMoves::new();
         let rem = &mut candidates[..remaining_count];
+        // 中盤単体探索（`!endgame_job`）の競合ノード（`active_count >= 2`）では先着スレッドが通常の評価
+        // オーダリングを実行しているため、後続スレッドは All-node（TT 最善手を書かない）で軽量オーダリングへ
+        // 切り替えて重複する NNUE 評価を省く。Cut-node では TT 最善手品質を保つため `d=1` 評価を維持し、
+        // `depth >= 15` の `d=2` 昇格のみ抑止する（終盤準備探索では TT 品質保護のため無効）。
+        let node_contended = !exact
+            && !self.runtime.endgame_job
+            && in_flight.active_count(in_flight_hash(board, spec)) >= 2;
         if remaining_count > 1 {
             let hist_side = usize::from(empties & 1);
             if !exact {
-                if !cut_node && spec.depth <= 5 {
+                if !cut_node && (spec.depth <= 5 || node_contended) {
                     self.score_fast_ordering(
                         board,
                         rem,
@@ -1509,11 +1516,16 @@ impl Context {
                     )?;
                 } else {
                     let st: &EvalState = ensure_st!();
+                    let ord_depth = if node_contended {
+                        spec.depth.min(14)
+                    } else {
+                        spec.depth
+                    };
                     for cand in rem.iter_mut() {
                         let bit = cand.square.bit();
                         let child = board.after_known_move(bit, cand.flips);
                         let mut ord = self
-                            .midgame_ordering(st, child, bit, cand.flips, alpha, spec.depth)?
+                            .midgame_ordering(st, child, bit, cand.flips, alpha, ord_depth)?
                             + (self.end_cache.history_score(hist_side, cand.square.index()) >> 4);
                         if cand.square.index() == second {
                             ord += tree::MIDGAME_TT_PRIORITY / 2;
@@ -1680,7 +1692,12 @@ impl Context {
             };
             let move_index = (total_moves - remaining_count) + idx;
             let lmr_r = if can_lmr {
-                tree::midgame_lmr_reduction(spec.depth, move_index, total_moves)
+                tree::midgame_lmr_reduction(
+                    spec.depth,
+                    move_index,
+                    total_moves,
+                    !self.runtime.endgame_job,
+                )
             } else {
                 0
             };
@@ -1806,7 +1823,12 @@ impl Context {
                 let child_board = board.after_known_move(cand.square.bit(), cand.flips);
                 let move_index = (total_moves - remaining_count) + idx;
                 let lmr_r = if can_lmr {
-                    tree::midgame_lmr_reduction(spec.depth, move_index, total_moves)
+                    tree::midgame_lmr_reduction(
+                        spec.depth,
+                        move_index,
+                        total_moves,
+                        !self.runtime.endgame_job,
+                    )
                 } else {
                     0
                 };

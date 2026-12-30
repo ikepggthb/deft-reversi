@@ -726,6 +726,8 @@ impl Engine {
             cache_epoch: self.cache_epoch,
             history_epoch: new_history_epoch(),
             exact_preparation: job.mode == SearchMode::Exact && !job.timed_levels,
+            endgame_job: matches!(job.mode, SearchMode::Exact | SearchMode::SelectiveEndgame)
+                && !job.timed_levels,
             exact_early_prep: job.mode == SearchMode::Exact
                 && !job.timed_levels
                 && job.board.empty_count() >= 20,

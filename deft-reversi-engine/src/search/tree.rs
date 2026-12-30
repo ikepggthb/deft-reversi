@@ -49,13 +49,23 @@ const PROBCUT_EXACT_UPPER_MARGIN: f64 = 2.0;
 const PROBCUT_LOWER_MARGIN: f64 = 4.0;
 /// 中盤の選択的 Non-PV ノードにおける LMR（Late Move Reductions）の深さ削減量を返します。
 ///
-/// オセロは 1 手ごとの葉パリティ振動が大きいため、`reduction = 1` ではパリティ反転による偽の
-/// fail-high 再探索と評価誤差が増えます。`depth >= 6`・4 手目以降（`move_index >= 3`）・候補 4 手以上で
-/// `reduction = 2`（パリティ保存）とすることで、前イテレーションと同一パリティの TT を再利用しつつ
-/// `mid150` L18 1T を -42%、L21 20T を -31% 高速化し、XOT 等時間対局（`time1` 120 局）でも 53.8% を確認しました。
+/// オセロは 1 手ごとの葉パリティ振動が大きいため、奇数の削減量ではパリティ反転による偽の
+/// fail-high 再探索と評価誤差が増えます。
+/// - `allow_deep_lmr`（中盤単体探索）かつ `depth >= 12`・7 手目以降（`move_index >= 6`）・候補 7 手以上:
+///   `reduction = 4`（パリティ保存）。1T 決定論的計測（`mid150` L18 / `mid40` L21）で参照解 MAE の悪化ゼロ
+///   （一致率 88.0% → 88.7%）のまま 1T 約 -2.2%、20T L21 で追加約 -5% 高速化することを確認しました。
+///   終盤ジョブ直前の中盤準備探索（`d6〜d28@83%`）では置換表充填密度を保つため 2 段目を抑止します。
+/// - `depth >= 6`・4 手目以降（`move_index >= 3`）・候補 4 手以上: `reduction = 2`（パリティ保存）。
 #[inline(always)]
-pub(super) const fn midgame_lmr_reduction(depth: u8, move_index: usize, total_moves: usize) -> u8 {
-    if depth >= 6 && move_index >= 3 && total_moves >= 4 {
+pub(super) const fn midgame_lmr_reduction(
+    depth: u8,
+    move_index: usize,
+    total_moves: usize,
+    allow_deep_lmr: bool,
+) -> u8 {
+    if allow_deep_lmr && depth >= 12 && move_index >= 6 && total_moves >= 7 {
+        4
+    } else if depth >= 6 && move_index >= 3 && total_moves >= 4 {
         2
     } else {
         0
@@ -846,7 +856,25 @@ impl Context {
         let skip_fh_for_node = skip_fh_by_tt
             && self.runtime.exact_preparation
             && (!self.runtime.exact_early_prep || quality >= Selectivity::Percent99.quality());
-        if allow_probcut && probcut_selective && (!exact || empties >= pc_min) && !skip_fh_for_node
+        // 中盤単体探索の ABDADA 並列探索中に複数スレッドが同一ノードへ同時合流したとき（`active_count >= 2`）、
+        // 先着スレッドがすでに ProbCut 浅い探索を実行しているため、後続スレッドは重複する ProbCut を省く。
+        // 選択的終盤や終盤直前の中盤準備探索（`endgame_job`）では、ProbCut 省略や準備 TT の希薄化が
+        // `e40 85%` 等で完全読み下層への波及を招くため、中盤単体探索のみに限定する。
+        let skip_contended_pc = !exact
+            && !self.runtime.endgame_job
+            && self.abdada.active
+            && !self.abdada.in_shallow
+            && self.quality_override == 0
+            && {
+                // SAFETY: `self.abdada.active` の間は `in_flight` が有効です。
+                let in_flight: &abdada::InFlightTable = unsafe { &*self.abdada.in_flight_raw() };
+                in_flight.active_count(abdada::in_flight_hash(board, spec)) >= 2
+            };
+        if allow_probcut
+            && probcut_selective
+            && (!exact || empties >= pc_min)
+            && !skip_fh_for_node
+            && !skip_contended_pc
         {
             let st = ensure_state!();
             if let Some(score) = self.probcut_ex(
@@ -1248,7 +1276,7 @@ impl Context {
             };
             let move_index = base_move_index + index - 1;
             let lmr_r = if can_lmr {
-                midgame_lmr_reduction(depth, move_index, raw_count)
+                midgame_lmr_reduction(depth, move_index, raw_count, !self.runtime.endgame_job)
             } else {
                 0
             };
@@ -3862,6 +3890,7 @@ mod tt_tests {
             endgame_early_probcut_min: super::endgame::EXACT_PREPARATION_PROBCUT_MIN,
             midgame_probcut_min: u8::MAX,
             exact_preparation: true,
+            endgame_job: true,
             exact_early_prep: false,
             cache_epoch: 0,
             history_epoch: 0,

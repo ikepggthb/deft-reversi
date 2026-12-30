@@ -85,6 +85,10 @@ pub(super) struct Runtime {
     pub(super) midgame_probcut_min: u8,
     /// 完全読み（`Selectivity::Full`）直前の準備ステージとして選択探索を実行しているかを表します。
     pub(super) exact_preparation: bool,
+    /// 終盤ステージ（`Exact` / `SelectiveEndgame`）を含む探索かどうかを表します。
+    /// `true` のとき、終盤直前の中盤準備探索（`d6〜d28@83%` 等）は置換表充填と予測精度を保つため
+    /// 競合ノード省略や 2 段目 LMR を適用せず、中盤単体探索のみで有効にします。
+    pub(super) endgame_job: bool,
     /// 空き 20 マス以上の完全読み（83%→95%→99%→100% の多段準備）かどうかを表します。
     /// `true` のとき初期準備（83%・95%）で fail-low ProbCut と `endgame_early_probcut_min` を有効にします。
     pub(super) exact_early_prep: bool,
@@ -251,6 +255,7 @@ pub(super) fn test_context() -> Context {
         endgame_early_probcut_min: super::endgame::PROBCUT_MIN_EMPTIES,
         midgame_probcut_min: u8::MAX,
         exact_preparation: false,
+        endgame_job: false,
         exact_early_prep: false,
         cache_epoch: 0,
         history_epoch: 0,

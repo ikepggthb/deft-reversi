@@ -402,14 +402,21 @@ impl EvalCache {
         let slot = (board_hash(board) as usize) & self.mask;
         let want_tag = if use_pen { 2 } else { 1 };
         // SAFETY: `self.ensure()` により `slot <= self.mask < self.table.len()` です。
-        let entry = unsafe { *self.table.get_unchecked(slot) };
-        if entry.tag == want_tag
-            && entry.player == board.player_bits()
-            && entry.opponent == board.opponent_bits()
-        {
-            (slot, Some(i32::from(entry.raw)))
-        } else {
-            (slot, None)
+        // 19B パック構造体は約 29% のスロットで 64B キャッシュラインを跨ぐため、
+        // 先頭 8B の `player` を最初に照合してミス時の 2 本目キャッシュライン参照を避けます。
+        unsafe {
+            let ptr = self.table.as_ptr().add(slot);
+            if std::ptr::addr_of!((*ptr).player).read_unaligned() == board.player_bits()
+                && std::ptr::addr_of!((*ptr).opponent).read_unaligned() == board.opponent_bits()
+                && std::ptr::addr_of!((*ptr).tag).read_unaligned() == want_tag
+            {
+                (
+                    slot,
+                    Some(i32::from(std::ptr::addr_of!((*ptr).raw).read_unaligned())),
+                )
+            } else {
+                (slot, None)
+            }
         }
     }
 
