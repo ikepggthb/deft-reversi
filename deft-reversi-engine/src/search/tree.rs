@@ -47,6 +47,32 @@ pub(super) const MIDGAME_ETC_DEPTH: u8 = SIMPLE_SEARCH_DEPTH + 2;
 const PROBCUT_MIDGAME_UPPER_MARGIN: f64 = 8.0;
 const PROBCUT_EXACT_UPPER_MARGIN: f64 = 2.0;
 const PROBCUT_LOWER_MARGIN: f64 = 4.0;
+/// 中盤の選択的 Null-Window 葉近傍（`depth == 2 / 3`）における静的 Futility / Reverse Futility の
+/// マージン（石数、`(depth2, depth3)`）を選択率品質に応じて返します。
+///
+/// ProbCut の最小適用深さ（`depth >= 4`）直下にある `depth == 2 / 3` は通常探索のままでは
+/// 窓外へ大きく外れた枝まで全展開するため、`MidCache` ミス時に `EvalCache` 経由の静的評価が
+/// `[alpha - margin, beta + margin]` の外側にあれば即座に枝刈りします。
+/// XOT 等時間 1 秒対局 240 局（調整 120 局 + 未見評価 120 局）で `(8, 12)` が
+/// `88勝 80分 72敗`（勝率 53.3%、+23 Elo、平均石差 +0.18）かつ 1T/20T 固定深さ -17〜18% を達成し、
+/// `(6, 10)` は -23 Elo へ悪化したため `83%/85%` は `(8, 12)`、`95%` は安全側の `(12, 16)`、
+/// `98%/99%/100%` は無効としています。
+#[inline(always)]
+const fn midgame_futility_margins(quality: u8) -> (i32, i32) {
+    if quality == 0 {
+        (0, 0)
+    } else if quality <= 2 {
+        // Percent83 / Percent85
+        (8, 12)
+    } else if quality == 3 {
+        // Percent95
+        (12, 16)
+    } else {
+        // Percent98 / Percent99
+        (0, 0)
+    }
+}
+
 /// 中盤の選択的 Non-PV ノードにおける LMR（Late Move Reductions）の深さ削減量を返します。
 ///
 /// オセロは 1 手ごとの葉パリティ振動が大きいため、奇数の削減量ではパリティ反転による偽の
@@ -3072,8 +3098,21 @@ impl Context {
         strict_probcut: bool,
     ) -> Result<i32, Aborted> {
         let beta = alpha + 1;
+        // 終盤ジョブ・ProbCut 浅い検証（`in_shallow` / `strict_probcut`）・非選択探索には一切適用せず、
+        // 中盤単体の選択的メイン探索木（`depth == 2 / 3`）のみ静的 Futility を許可します。
+        let (fut_d2, fut_d3) = if allow_probcut
+            && !strict_probcut
+            && self.is_selective()
+            && !self.runtime.endgame_job
+            && self.quality_override == 0
+            && !self.abdada.in_shallow
+        {
+            midgame_futility_margins(self.active_quality(false))
+        } else {
+            (0, 0)
+        };
         if depth < ORDERED_SEARCH_DEPTH {
-            return self.ordering_search(board, state, alpha, beta, depth);
+            return self.ordering_search_ex(board, state, alpha, beta, depth, fut_d2);
         }
         self.enter()?;
         let mut moves = board.get_moves();
@@ -3126,6 +3165,14 @@ impl Context {
                 }
                 known_lower = known_lower.max(lower);
             }
+        }
+        // `MidCache` 照会後に評価することでキャッシュヒット時の無駄な評価呼び出しを避け、
+        // 枝刈り成立時は近似境界を `MidCache` へ書き込まずに返します。
+        if depth == 3
+            && fut_d3 > 0
+            && let Some(cut) = self.try_static_futility(board, state, moves, alpha, beta, fut_d3)
+        {
+            return Ok(cut);
         }
         let opponent = board.opponent_bits();
         let flip_ctx = BoardFlipCtx::new(board.player_bits(), opponent);

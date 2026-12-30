@@ -491,15 +491,65 @@ impl Context {
         Ok(best)
     }
 
+    /// 静的評価（`EvalCache` 経由）で `[alpha, beta]` 窓の外側 `margin` 石以上にある場合に即座に枝刈りします。
+    /// 呼び出し元で `moves != 0`（非終局）を保証してから呼びます。
+    #[inline]
+    pub(super) fn try_static_futility(
+        &mut self,
+        board: Board,
+        state: &EvalState,
+        moves: u64,
+        alpha: i32,
+        beta: i32,
+        margin: i32,
+    ) -> Option<i32> {
+        let (slot, cached) = self.end_cache.eval.probe(board, true);
+        let raw = if let Some(r) = cached {
+            r
+        } else {
+            self.stats.evaluations += 1;
+            let val = self.runtime.model.evaluate_raw_indices_with_moves(
+                &board,
+                state.current_indices(),
+                moves,
+                true,
+            );
+            self.end_cache.eval.store(slot, board, val, true);
+            val
+        };
+        let eval = ((raw + raw.signum() * 64) / 128).clamp(-64, 64);
+        if eval >= beta + margin {
+            Some(beta)
+        } else if eval <= alpha - margin {
+            Some(alpha)
+        } else {
+            None
+        }
+    }
+
     /// オーダリング専用の軽量な Alpha-Beta 探索です（置換表への書き込みや ProbCut 枝刈りを行いません）。
     /// `depth == 1` では子局面の片側視点（`played_current`）だけを更新して再帰と両視点更新を省略します。
     pub(super) fn ordering_search(
         &mut self,
         board: Board,
         state: &EvalState,
+        alpha: i32,
+        beta: i32,
+        depth: u8,
+    ) -> Result<i32, Aborted> {
+        self.ordering_search_ex(board, state, alpha, beta, depth, 0)
+    }
+
+    /// `depth == 2` の選択的中盤葉近傍向けに静的 Futility マージン（`futility_d2`、0 で無効）を
+    /// 指定できる [`ordering_search`](Self::ordering_search) の内部実装です。
+    pub(super) fn ordering_search_ex(
+        &mut self,
+        board: Board,
+        state: &EvalState,
         mut alpha: i32,
         mut beta: i32,
         depth: u8,
+        futility_d2: i32,
     ) -> Result<i32, Aborted> {
         self.enter()?;
         if depth == 0 {
@@ -516,7 +566,14 @@ impl Context {
             }
             let passed = state.passed();
             return self
-                .ordering_search(board.board_after_pass(), &passed, -beta, -alpha, depth)
+                .ordering_search_ex(
+                    board.board_after_pass(),
+                    &passed,
+                    -beta,
+                    -alpha,
+                    depth,
+                    futility_d2,
+                )
                 .map(|value| -value);
         }
         let mut best = -65;
@@ -580,6 +637,15 @@ impl Context {
             beta = beta.min(upper);
             known_lower = lower;
         }
+        // `MidCache` ミス時のみ `depth == 2` の静的 Futility を判定し、
+        // 枝刈りした近似境界は `MidCache` へ書き込まないようにします。
+        if depth == 2
+            && futility_d2 > 0
+            && let Some(cut) =
+                self.try_static_futility(board, state, moves, alpha, beta, futility_d2)
+        {
+            return Ok(cut);
+        }
         if moves.is_power_of_two() {
             let sq = moves.trailing_zeros() as usize;
             let bit = moves;
@@ -589,7 +655,7 @@ impl Context {
             } else {
                 let child_board = board.after_known_move(bit, flips);
                 let child_state = state.played(bit, flips);
-                -self.ordering_search(child_board, &child_state, -beta, -alpha, depth - 1)?
+                -self.ordering_search_ex(child_board, &child_state, -beta, -alpha, depth - 1, 0)?
             };
             let final_score = score.max(known_lower);
             self.end_cache.mid.store(
@@ -618,8 +684,14 @@ impl Context {
                 }
                 let child_board = board.after_known_move(bit, flips);
                 let child_state = state.played(bit, flips);
-                let score =
-                    -self.ordering_search(child_board, &child_state, -beta, -alpha, depth - 1)?;
+                let score = -self.ordering_search_ex(
+                    child_board,
+                    &child_state,
+                    -beta,
+                    -alpha,
+                    depth - 1,
+                    0,
+                )?;
                 best = score;
                 best_sq = mid_best;
                 if score >= beta {
@@ -693,7 +765,8 @@ impl Context {
             }
             let m = cands[i];
             let child_state = state.played(m.bit, m.flips);
-            let score = -self.ordering_search(m.child, &child_state, -beta, -alpha, depth - 1)?;
+            let score =
+                -self.ordering_search_ex(m.child, &child_state, -beta, -alpha, depth - 1, 0)?;
             if score > best {
                 best = score;
                 best_sq = m.sq;
