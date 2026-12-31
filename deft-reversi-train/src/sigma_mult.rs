@@ -766,6 +766,9 @@ pub struct TrainArgs {
     /// 乱数シード。
     #[arg(long, default_value_t = 13)]
     seed: u64,
+    /// 実験用: ReLU とヘッドの間に 16 → 16 の全結合層（ReLU 付き）を置く（`.sm1` には書き出せない）。
+    #[arg(long, default_value_t = false)]
+    head2: bool,
 }
 
 struct RuleTable {
@@ -1077,10 +1080,50 @@ fn load_positions(
     Ok(out)
 }
 
+/// 実験用: ReLU の後に置く 16 → 16 の全結合層（ReLU 付き）。
+#[derive(Clone)]
+struct Layer2 {
+    v: [[f32; HIDDEN]; HIDDEN],
+    c: [f32; HIDDEN],
+}
+
+impl Layer2 {
+    /// 単位行列で初期化する（学習開始時は 1 層の SM1 と同じ出力になる）。
+    fn identity(rng: &mut StdRng) -> Self {
+        let mut v = [[0.0f32; HIDDEN]; HIDDEN];
+        for (j, row) in v.iter_mut().enumerate() {
+            for (k, x) in row.iter_mut().enumerate() {
+                *x = if j == k { 1.0 } else { 0.0 } + rng.gen_range(-0.01f32..0.01f32);
+            }
+        }
+        Self {
+            v,
+            c: [0.0; HIDDEN],
+        }
+    }
+
+    /// `(z, z の ReLU 前)` を返す。
+    #[inline]
+    fn forward(&self, h: &[f32; HIDDEN]) -> ([f32; HIDDEN], [f32; HIDDEN]) {
+        let mut pre = self.c;
+        for (j, row) in self.v.iter().enumerate() {
+            for k in 0..HIDDEN {
+                pre[j] += row[k] * h[k];
+            }
+        }
+        let mut z = [0.0f32; HIDDEN];
+        for j in 0..HIDDEN {
+            z[j] = pre[j].max(0.0);
+        }
+        (z, pre)
+    }
+}
+
 struct ModelParams {
     emb: Vec<[f32; HIDDEN]>,
     head_w: Vec<[f32; HIDDEN]>,
     active_mask: Vec<bool>,
+    layer2: Option<Layer2>,
 }
 
 impl ModelParams {
@@ -1102,6 +1145,7 @@ impl ModelParams {
             emb,
             head_w,
             active_mask: vec![true; total_rows],
+            layer2: None,
         }
     }
 
@@ -1127,6 +1171,13 @@ impl ModelParams {
 
     #[inline]
     fn predict_mult(&self, h: &[f32; HIDDEN], head: usize) -> f32 {
+        let z;
+        let h = if let Some(l2) = &self.layer2 {
+            z = l2.forward(h).0;
+            &z
+        } else {
+            h
+        };
         let w = &self.head_w[head];
         let mut s = 0.0f32;
         for k in 0..HIDDEN {
@@ -1148,6 +1199,13 @@ impl ModelParams {
                     acc[k] = acc[k].saturating_add(q);
                 }
             }
+        }
+        if self.layer2.is_some() {
+            let mut r = [0.0f32; HIDDEN];
+            for k in 0..HIDDEN {
+                r[k] = f32::from(acc[k].max(0)) / SCALE_I16;
+            }
+            return self.predict_mult(&r, head);
         }
         let w = &self.head_w[head];
         let mut s = 0.0f32;
@@ -1564,6 +1622,8 @@ struct WorkerBuf {
     touched: Vec<u32>,
     touched_flag: Vec<bool>,
     g_head: Vec<[f32; HIDDEN]>,
+    g_v: [[f32; HIDDEN]; HIDDEN],
+    g_c: [f32; HIDDEN],
     feats: Vec<u32>,
     loss: f64,
     w_sum: f64,
@@ -1576,6 +1636,8 @@ impl WorkerBuf {
             touched: Vec::with_capacity(32_768),
             touched_flag: vec![false; total_rows],
             g_head: vec![[0.0; HIDDEN]; n_heads],
+            g_v: [[0.0; HIDDEN]; HIDDEN],
+            g_c: [0.0; HIDDEN],
             feats: Vec::with_capacity(64),
             loss: 0.0,
             w_sum: 0.0,
@@ -1908,7 +1970,18 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         t0.elapsed().as_secs_f64()
     );
 
+    if args.head2 && args.out.is_some() {
+        return Err("--head2 is experimental and cannot be exported with --out".into());
+    }
     let mut params = ModelParams::new(spec.total_rows, n_heads, args.seed);
+    if args.head2 {
+        let mut rng = StdRng::seed_from_u64(args.seed ^ 0x7777);
+        params.layer2 = Some(Layer2::identity(&mut rng));
+    }
+    let mut m_v = [[0.0f32; HIDDEN]; HIDDEN];
+    let mut v_v = [[0.0f32; HIDDEN]; HIDDEN];
+    let mut m_c = [0.0f32; HIDDEN];
+    let mut v_c = [0.0f32; HIDDEN];
     let mut active_pat = 0usize;
     for (i, &count) in counts.iter().enumerate().skip(GLOBALS_ROWS) {
         if count < args.min_count {
@@ -1948,6 +2021,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
     let mut best_val_nll = f64::INFINITY;
     let mut best_emb = params.emb.clone();
     let mut best_head = params.head_w.clone();
+    let mut best_layer2 = params.layer2.clone();
 
     let head_mode = args.heads;
     let exact_weight = args.exact_weight;
@@ -1974,6 +2048,8 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                         wb.loss = 0.0;
                         wb.w_sum = 0.0;
                         wb.g_head.fill([0.0; HIDDEN]);
+                        wb.g_v = [[0.0; HIDDEN]; HIDDEN];
+                        wb.g_c = [0.0; HIDDEN];
                         wb.touched.clear();
 
                         for &rid in sub {
@@ -1994,10 +2070,15 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                                     }
                                 }
                             }
-                            let mut h = [0.0f32; HIDDEN];
+                            let mut h0 = [0.0f32; HIDDEN];
                             for k in 0..HIDDEN {
-                                h[k] = pre[k].max(0.0);
+                                h0[k] = pre[k].max(0.0);
                             }
+                            // 2 層目があればヘッドへの入力は z、なければ h0。
+                            let (h, zpre) = match &params_ref.layer2 {
+                                Some(l2) => l2.forward(&h0),
+                                None => (h0, [1.0f32; HIDDEN]),
+                            };
 
                             let mut dh = [0.0f32; HIDDEN];
                             let mut any_t = false;
@@ -2080,6 +2161,24 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                             if !any_t {
                                 continue;
                             }
+                            if let Some(l2) = &params_ref.layer2 {
+                                // dh はここまで z に対する勾配。2 層目を通して h0 へ戻す。
+                                let mut dz = dh;
+                                for (d, &zp) in dz.iter_mut().zip(&zpre) {
+                                    if zp <= 0.0 {
+                                        *d = 0.0;
+                                    }
+                                }
+                                let mut d0 = [0.0f32; HIDDEN];
+                                for (j, &dzj) in dz.iter().enumerate() {
+                                    wb.g_c[j] += dzj;
+                                    for k in 0..HIDDEN {
+                                        wb.g_v[j][k] += dzj * h0[k];
+                                        d0[k] += dzj * l2.v[j][k];
+                                    }
+                                }
+                                dh = d0;
+                            }
                             for k in 0..HIDDEN {
                                 if pre[k] <= 0.0 {
                                     dh[k] = 0.0;
@@ -2105,9 +2204,19 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
 
             let active_workers = batch_ids.chunks(sub_len).len();
             let mut g_head = vec![[0.0f32; HIDDEN]; n_heads];
+            let mut g_v = [[0.0f32; HIDDEN]; HIDDEN];
+            let mut g_c = [0.0f32; HIDDEN];
             touched.clear();
             let mut batch_w = 0.0f64;
             for wb in &mut workers[..active_workers] {
+                for (dst, src) in g_c.iter_mut().zip(&wb.g_c) {
+                    *dst += src;
+                }
+                for (dst_r, src_r) in g_v.iter_mut().zip(&wb.g_v) {
+                    for (dst, src) in dst_r.iter_mut().zip(src_r) {
+                        *dst += src;
+                    }
+                }
                 ep_loss += wb.loss;
                 ep_w += wb.w_sum;
                 batch_w += wb.w_sum;
@@ -2147,6 +2256,22 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                     params.head_w[hd][k] -= lr * mh / (vh.sqrt() + eps);
                 }
             }
+            if let Some(l2) = &mut params.layer2 {
+                for j in 0..HIDDEN {
+                    let g = g_c[j] * inv_bw;
+                    m_c[j] = beta1 * m_c[j] + (1.0 - beta1) * g;
+                    v_c[j] = beta2 * v_c[j] + (1.0 - beta2) * g * g;
+                    l2.c[j] -= lr * (m_c[j] / bc1) / ((v_c[j] / bc2).sqrt() + eps);
+                    for k in 0..HIDDEN {
+                        let ident = if j == k { 1.0 } else { 0.0 };
+                        // 単位行列からのずれに L2 をかける。
+                        let g = g_v[j][k] * inv_bw + l2_head * (l2.v[j][k] - ident);
+                        m_v[j][k] = beta1 * m_v[j][k] + (1.0 - beta1) * g;
+                        v_v[j][k] = beta2 * v_v[j][k] + (1.0 - beta2) * g * g;
+                        l2.v[j][k] -= lr * (m_v[j][k] / bc1) / ((v_v[j][k] / bc2).sqrt() + eps);
+                    }
+                }
+            }
             for &i in &touched {
                 touched_flag[i] = false;
                 let ge = &mut g_emb[i];
@@ -2167,6 +2292,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
             best_val_nll = va_all.model_nll;
             best_emb = params.emb.clone();
             best_head = params.head_w.clone();
+            best_layer2 = params.layer2.clone();
             "*"
         } else {
             ""
@@ -2189,6 +2315,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
 
     params.emb = best_emb;
     params.head_w = best_head;
+    params.layer2 = best_layer2;
 
     println!("\n=== BEST VALIDATION BREAKDOWN ===");
     let (s_mid, s_ex) = print_validation_breakdown(&val_data, &params);
