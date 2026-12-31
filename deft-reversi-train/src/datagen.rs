@@ -756,13 +756,18 @@ fn play_one_game(
     let depth_bit = u8::from(mid_depth % 2 == 1) << 4;
     let meta = (band.band_id & 0x0F) | depth_bit;
 
+    // 連続する手番間で直前手の置換表・PV を引き継ぎ（`reuse_pv`）、中盤の浅い準備反復（d5/6..9/10）や
+    // 終盤移行時の重複ステージを省略する。完全読み（`exact_req`）は終局までの検証済み PV を復元して
+    // 残り手番（e19..1）の再探索を丸ごと省くため `skip_pv_recovery` を外す。
     let mid_req = SearchRequest::new(Goal::Depth(mid_depth))
         .selectivity(sel)
+        .reuse_pv()
         .skip_pv_recovery();
     let sel_end_req = SearchRequest::new(Goal::Endgame)
         .selectivity(selective_endgame_sel)
+        .reuse_pv()
         .skip_pv_recovery();
-    let exact_req = SearchRequest::new(Goal::Endgame).skip_pv_recovery();
+    let exact_req = SearchRequest::new(Goal::Endgame).reuse_pv();
 
     // K 以降の空き > exact_empties 局面を一時保持（終局時に final_score を埋める）
     let mut pending_serious: Vec<(Board, i8, i8)> = Vec::with_capacity(32);
@@ -820,6 +825,29 @@ fn play_one_game(
             if empties <= exact_empties {
                 let res = engine.search(board, &exact_req)?;
                 let sc = res.score.unwrap_or(0).clamp(-64, 64) as i8;
+                // 完全読みで終局まで検証済みの PV が得られた場合、PV 上の各局面は
+                // 全幅探索の帰納法により厳密値 `±sc` が数学的に保証されるため、
+                // 残り全手（e19..1）の `engine.search` 呼び出しを省略してそのまま記録する。
+                if res.is_solved() && res.pv_final_score(board) == Some(i32::from(sc)) {
+                    let mut cur_sc = sc;
+                    for &act in &res.pv {
+                        if !board.must_pass() {
+                            out.push(DgenRecord {
+                                player: board.player_bits(),
+                                opponent: board.opponent_bits(),
+                                game_id,
+                                search_score: cur_sc,
+                                final_score: cur_sc,
+                                flags: FLAG_EXACT,
+                                meta,
+                            });
+                        }
+                        board = board.play(act).map_err(|e| e.to_string())?;
+                        side = -side;
+                        cur_sc = -cur_sc;
+                    }
+                    continue;
+                }
                 let action = res.best_move.ok_or("exact search returned no best_move")?;
                 out.push(DgenRecord {
                     player: board.player_bits(),
@@ -917,14 +945,16 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
     );
 
     let model = Model::from_file(&args.model)?;
-    let root_engine = Engine::new(
-        model,
-        EngineOptions::default().threads(1).tt_mib(args.tt_mib),
-    )?;
+    // 独立した `threads(1)` ワーカーを `threads` 本並走させるため、`cache_threads(threads)` を渡して
+    // 各ワーカーのローカルキャッシュ（Deep/Mid/Eval/Shallow）を L3 キャッシュに収まるサイズへ抑える。
+    let worker_opts = EngineOptions::default()
+        .threads(1)
+        .tt_mib(args.tt_mib)
+        .cache_threads(threads);
+    let root_engine = Engine::new(model, worker_opts)?;
     let mut worker_engines = Vec::with_capacity(threads);
     for _ in 0..threads {
-        worker_engines
-            .push(root_engine.fork(EngineOptions::default().threads(1).tt_mib(args.tt_mib))?);
+        worker_engines.push(root_engine.fork(worker_opts)?);
     }
     drop(root_engine);
 
@@ -1597,12 +1627,20 @@ mod tests {
         }
         assert!(!skip_recs.is_empty());
         assert!(skip_recs.iter().all(|r| r.flags != FLAG_SEARCH_ONLY));
-        // EXACT レコードは search_score == final_score かつ有効範囲
+        // EXACT レコードは search_score == final_score かつ有効範囲であり、
+        // 検証済み PV 展開で生成された各局面が独立した完全読み値と完全一致することを検証
         for r in &recs {
             assert!((-64..=64).contains(&r.search_score));
             assert!((-64..=64).contains(&r.final_score));
             if r.flags == FLAG_EXACT {
                 assert_eq!(r.search_score, r.final_score);
+                let b = Board::from_bits(r.player, r.opponent).unwrap();
+                let exact = engine
+                    .search(b, &SearchRequest::new(Goal::Endgame))
+                    .unwrap()
+                    .score
+                    .unwrap();
+                assert_eq!(i32::from(r.search_score), exact);
             }
         }
 

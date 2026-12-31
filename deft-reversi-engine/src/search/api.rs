@@ -58,12 +58,17 @@ pub struct EngineOptions {
     pub threads: usize,
     /// メイン置換表のサイズ（MiB）です。
     pub tt_mib: usize,
+    /// スレッドローカルキャッシュ（Deep / Mid / Eval / Shallow）の容量配分に使う並列ワーカー数ヒントです。
+    /// `0` のときは `threads` をそのまま使います。独立した `threads(1)` エンジンを多数並走させる自己対局などで
+    /// 全ワーカー数を指定すると、各ワーカーのローカルキャッシュを L3 競合を抑えたサイズへ縮小できます。
+    pub cache_threads: usize,
 }
 impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             threads: 1,
             tt_mib: 256,
+            cache_threads: 0,
         }
     }
 }
@@ -76,6 +81,11 @@ impl EngineOptions {
     /// 置換表サイズ（MiB）を設定します。
     pub fn tt_mib(mut self, tt_mib: usize) -> Self {
         self.tt_mib = tt_mib;
+        self
+    }
+    /// スレッドローカルキャッシュの容量配分に用いる並列ワーカー数ヒントを設定します。
+    pub fn cache_threads(mut self, cache_threads: usize) -> Self {
+        self.cache_threads = cache_threads;
         self
     }
 }

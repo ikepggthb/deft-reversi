@@ -107,7 +107,7 @@ impl Context {
             let empty = !(board.player_bits() | board.opponent_bits());
             let count = empty.count_ones() as u8;
             if count == LOCAL_END_MAX {
-                self.end_cache.prepare(self.runtime.threads);
+                self.end_cache.prepare(self.runtime.cache_threads);
                 let empties = Empties::from_mask(empty);
                 let mut nodes = 0u64;
                 let score = ordered::ordered_fast_with_hints(
@@ -147,7 +147,7 @@ impl Context {
             let empty = !(board.player_bits() | board.opponent_bits());
             let count = empty.count_ones() as u8;
             if count >= 7 {
-                self.end_cache.prepare(self.runtime.threads);
+                self.end_cache.prepare(self.runtime.cache_threads);
                 let empties = Empties::from_mask(empty);
                 let mut nodes = 0u64;
                 let score = if self.abdada.active && count >= LOCAL_END_MAX {
@@ -230,7 +230,7 @@ impl Context {
             );
         }
         debug_assert!(count <= MAX_LOCAL_END);
-        self.end_cache.prepare(self.runtime.threads);
+        self.end_cache.prepare(self.runtime.cache_threads);
         let empties = Empties::from_mask(empty);
         #[cfg(not(feature = "endgame-pattern-ordering"))]
         if !self.node_limited {

@@ -469,7 +469,7 @@ impl Engine {
         // 探索中はこのコンテキストが `end_cache` を所有し、リクエスト終了後に Engine へ戻します。
         context.end_cache = std::mem::take(&mut self.end_cache);
         context.end_cache.sync_history_epoch(runtime.history_epoch);
-        context.end_cache.prepare_eval(self.options.threads);
+        context.end_cache.prepare_eval(runtime.cache_threads);
         let mut last = None;
         let plan = self.plan(&job);
         let warm = self.warm_start(&job, mask, &plan);
@@ -674,11 +674,14 @@ impl Engine {
                 {
                     return None;
                 }
-                // 同じ探索モードかつ同じ MPC ステージのイテレーションだけをスキップ対象とし、
-                // より深い一致エントリがあっても目標（最終）イテレーション自体は必ず残します。
+                // 同じ探索モードで同等以上の精度（`quality == 0` の完全読み、または選択率の品質値が
+                // 目標イテレーション以上）のエントリだけをスキップ対象とし、最終イテレーション自体は必ず残します。
+                // これにより、直前の 85% 終盤や完全読みの置換表結果から次手の準備反復を省略できます。
                 let index = plan[..plan.len() - 1].iter().rposition(|iteration| {
+                    let iter_q = iteration.selectivity.quality();
+                    let quality_ok = entry.quality == 0 || (iter_q != 0 && entry.quality >= iter_q);
                     entry.exact_mode == iteration.exact
-                        && entry.quality == iteration.selectivity.quality()
+                        && quality_ok
                         && entry.depth >= iteration.depth
                 })?;
                 Some((index + 1, best, i32::from(entry.lower)))
@@ -706,6 +709,7 @@ impl Engine {
             pending_ready: Padded(std::sync::Condvar::new()),
             parallel: self.options.threads > 1,
             threads: self.options.threads,
+            cache_threads: self.options.cache_threads.max(self.options.threads),
             exact_leaf_max: match job.board.empty_count() {
                 31.. => endgame::MAX_LOCAL_END,
                 29..=30 => endgame::LOCAL_END_MAX + 2,
@@ -1419,6 +1423,77 @@ mod warm_start_tests {
         );
         assert_eq!(warmed.score, Some(0));
         assert!(!warmed.score_is_upper_bound);
+    }
+
+    #[test]
+    fn warm_start_accepts_stronger_quality_and_keeps_final_target() {
+        let mut engine = Engine::new(
+            crate::Model::from_pattern(crate::PatternModel::zero()),
+            EngineOptions::default().tt_mib(1).cache_threads(4),
+        )
+        .unwrap();
+        engine.calibration = indexed_rules(vec![ProbCutRule {
+            exact: true,
+            depth: 20,
+            empties: 20,
+            shallow_depth: 4,
+            slope: 1.0,
+            intercept: 0.0,
+            deviation: 3.0,
+        }]);
+        let board = crate::test_util::random_board(7, 20);
+        let best = board.legal_moves().next().unwrap();
+        let req = SearchRequest::new(Goal::Endgame)
+            .reuse_pv()
+            .keep_generation();
+        let job = engine.resolve(board, &req).unwrap();
+        let plan = engine.plan(&job);
+        // plan = [d2@83%, end@83%, end@95%, end@99%, end@100%]
+        assert!(plan.len() >= 4);
+
+        // 85% 終盤キャッシュがあれば d2@83% と end@83% をスキップして end@95% から再開する。
+        let current_gen = engine.generation;
+        engine.pv_table.store(
+            board,
+            crate::transposition::Entry {
+                lower: 2,
+                upper: 2,
+                depth: 20,
+                quality: Selectivity::Percent85.quality(),
+                best: best.index(),
+                second: 255,
+                generation: current_gen,
+                exact_mode: true,
+            },
+        );
+        let (skip_85, sq_85, sc_85) = engine
+            .warm_start(&job, board.get_moves(), &plan)
+            .expect("85% entry should warm-start 83% prep");
+        assert_eq!(sq_85, best);
+        assert_eq!(sc_85, 2);
+        assert_eq!(plan[skip_85].selectivity, Selectivity::Percent95);
+
+        // Full (quality == 0) エントリがあれば全準備ステージをスキップし、最終 Full 反復だけを残す。
+        engine.pv_table.store(
+            board,
+            crate::transposition::Entry {
+                lower: -4,
+                upper: -4,
+                depth: 20,
+                quality: Selectivity::Full.quality(),
+                best: best.index(),
+                second: 255,
+                generation: current_gen,
+                exact_mode: true,
+            },
+        );
+        let (skip_full, sq_full, sc_full) = engine
+            .warm_start(&job, board.get_moves(), &plan)
+            .expect("Full entry should skip all prep stages");
+        assert_eq!(sq_full, best);
+        assert_eq!(sc_full, -4);
+        assert_eq!(skip_full, plan.len() - 1);
+        assert_eq!(plan[skip_full].selectivity, Selectivity::Full);
     }
 
     #[test]

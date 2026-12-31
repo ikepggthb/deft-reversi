@@ -989,7 +989,7 @@ impl AbdadaSession {
             context
                 .end_cache
                 .sync_history_epoch(self.runtime.history_epoch);
-            context.end_cache.prepare_eval(self.runtime.threads);
+            context.end_cache.prepare_eval(self.runtime.cache_threads);
             let in_flight = self
                 .runtime
                 .in_flight

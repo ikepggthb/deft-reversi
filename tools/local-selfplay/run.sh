@@ -18,7 +18,8 @@ SEEDS="${SEEDS:-$OUT_DIR/ply08_seeds.bin}"
 XOT="${XOT:-$REPO_ROOT/local/openings/xot/openingslarge.txt}"
 
 THREADS="${THREADS:-$(nproc)}"
-TT_MIB="${TT_MIB:-8}"
+# 20 ワーカー並走時の L3 競合を抑えるため、1 ワーカーあたりの置換表は 2 MiB を既定とする
+TT_MIB="${TT_MIB:-2}"
 MID_DEPTH="${MID_DEPTH:-12}"
 EXACT_EMPTIES="${EXACT_EMPTIES:-20}"
 SELECTIVE_EMPTIES="${SELECTIVE_EMPTIES:-22}"

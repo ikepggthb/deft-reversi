@@ -1526,7 +1526,7 @@ impl Context {
         const BOUNDARY_TT_MIN_NODES: u64 = 64;
 
         let beta = alpha + 1;
-        self.end_cache.prepare(self.runtime.threads);
+        self.end_cache.prepare(self.runtime.cache_threads);
         if let Some(score) = self.end_cache.deep_probe_hi(board, alpha) {
             return Ok(score);
         }
@@ -1722,7 +1722,7 @@ impl Context {
             }
         }
 
-        self.end_cache.prepare(self.runtime.threads);
+        self.end_cache.prepare(self.runtime.cache_threads);
         let empties_mask = Empties::from_mask(!(player | opponent));
         let child_spec = SearchSpec {
             depth: spec.depth.saturating_sub(1),
@@ -3927,6 +3927,7 @@ mod tt_tests {
             pending_ready: Padded(std::sync::Condvar::new()),
             parallel: true,
             threads: 4,
+            cache_threads: 4,
             split_empties: SPLIT_EMPTIES,
             exact_leaf_max: super::endgame::LOCAL_END_MAX,
             quality: AtomicU8::new(Selectivity::Percent83.quality()),

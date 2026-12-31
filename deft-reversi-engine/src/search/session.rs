@@ -65,6 +65,8 @@ pub(super) struct Runtime {
     pub(super) pending_ready: Padded<std::sync::Condvar>,
     pub(super) parallel: bool,
     pub(super) threads: usize,
+    /// スレッドローカルキャッシュ容量の算出に使う実効並列数（`options.cache_threads.max(options.threads)`）。
+    pub(super) cache_threads: usize,
     /// 終盤完全読みにおいてノード分割（YBWC による並列化）を許可する最小空きマス数（`tree::split_empties`）です。
     pub(super) split_empties: u8,
     /// 完全読みステージでスレッドローカル終盤ソルバが担当する最大空きマス数（ルート空き数に応じて 12〜15）です。
@@ -245,6 +247,7 @@ pub(super) fn test_context() -> Context {
         pending_ready: Padded(std::sync::Condvar::new()),
         parallel: false,
         threads: 1,
+        cache_threads: 1,
         split_empties: u8::MAX,
         exact_leaf_max: super::endgame::LOCAL_END_MAX,
         quality: AtomicU8::new(0),

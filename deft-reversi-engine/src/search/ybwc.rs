@@ -155,7 +155,8 @@ impl Context {
                 point.active.load(Ordering::SeqCst) == 0
             });
             self.end_cache = EndgameCache::take_thread(epoch);
-            self.end_cache.sync_history_epoch(self.runtime.history_epoch);
+            self.end_cache
+                .sync_history_epoch(self.runtime.history_epoch);
             self.stats.join_time += join_start.elapsed();
         }
         self.ancestors = old_ancestors;
@@ -202,8 +203,11 @@ impl Context {
                 break;
             }
             if let Some(bounds) = &point.root_bounds {
-                parallel::lock(bounds)[candidate.square.index() as usize]
-                    .update(line.score, effective_alpha, point.beta);
+                parallel::lock(bounds)[candidate.square.index() as usize].update(
+                    line.score,
+                    effective_alpha,
+                    point.beta,
+                );
             }
             if line.score > point.best_score.load(Ordering::Acquire) || line.score >= point.beta {
                 let mut best = parallel::lock(&point.best);
@@ -304,7 +308,7 @@ impl SplitWork for Split {
             context
                 .end_cache
                 .sync_history_epoch(self.runtime.history_epoch);
-            context.end_cache.prepare_eval(self.runtime.threads);
+            context.end_cache.prepare_eval(self.runtime.cache_threads);
             context.stats.helper_jobs += 1;
             context.split_loop(self);
             std::mem::take(&mut context.end_cache).put_thread(self.runtime.cache_epoch);
