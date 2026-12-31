@@ -35,7 +35,6 @@ struct ShallowNode {
 /// ノード上限・分割カットなしの空き 5〜6 マス高速 Null-Window カーネルです。
 /// System V ABI の 6 整数レジスタに収まるよう `presorted: u64` のみを受け取り、
 /// ノード数は `sc.nodes` へ直接加算します（スタック引数ゼロ）。
-#[cfg_attr(feature = "endgame-pattern-ordering", allow(dead_code))]
 pub(super) fn shallow_fast<const EMPTIES: u8>(
     board: Board,
     alpha: i32,
@@ -126,7 +125,6 @@ pub(super) fn shallow_fast<const EMPTIES: u8>(
     best
 }
 
-#[cfg_attr(feature = "endgame-pattern-ordering", allow(dead_code))]
 #[inline(always)]
 fn shallow_move_group_fast<const EMPTIES: u8>(
     board: Board,
@@ -149,7 +147,6 @@ fn shallow_move_group_fast<const EMPTIES: u8>(
     None
 }
 
-#[cfg_attr(feature = "endgame-pattern-ordering", allow(dead_code))]
 #[inline(never)]
 fn shallow_move_fast<const EMPTIES: u8>(
     board: Board,

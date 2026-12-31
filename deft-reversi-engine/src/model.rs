@@ -1,26 +1,19 @@
-//! 評価モデルファイル（DPR2 形式）の読み書きを行うモジュールです。
+//! 評価モデルファイル（DPR2 v6 形式）の読み書きを行うモジュールです。
 //!
 //! DPR2（Deft Pattern Reversi v2）はこのエンジン専用のバイナリ形式で、
-//! 局面の評価重み、補助ニューラルネット（盤面パターンと局面指標から評価を補正する小型ニューラルネットワーク）、
+//! 純 NNUE 評価ネットワーク（`OPN4` + 任意の終盤軽量オーダリング `O16A`/`O16B`）、
 //! および ProbCut（浅い探索の結果から深い探索での枝刈り可否を統計的に予測する手法）の較正データを格納します。
 //!
 //! バイナリレイアウト（リトルエンディアン）:
-//! - 先頭にマジックナンバー `DPR2`、続いてバージョン番号 `u32`（1〜6）
-//! - 60 フェーズ（空きマス数ごとの段階）分の `i16` 重み（パターンごとの重み表、128 個の着手可能数重み、バイアス）
-//! - バージョン 2 のみ：`MPC2` タグ、選択率ステージ数（`u8`）、各ステージのパーセント値（`u8`）と
+//! - 先頭にマジックナンバー `DPR2`、続いてバージョン番号 `u32`（現行は `6` のみ）
+//! - 60 フェーズ（空きマス数ごとの段階）分の `i16` メタ情報（128 個の着手可能数重みとバイアス、計 15.5 KiB）
+//! - ネットワーク部：`OPN4` タグ + 純 NNUE 本体（`evaluation/pure_nnue.rs`・`evaluation/ord16.rs` 参照）、
+//!   またはテスト用ダミーモデルを示す `ZERO` タグ
+//! - 任意：`MPC2` タグ、選択率ステージ数（`u8`）、各ステージのパーセント値（`u8`）と
 //!   中盤用・終盤完全読み用の標準偏差倍率（`f64` × 2）、続いてルール数（`u32`）と各ルール
 //!   （`exact: u8`, `depth: u8`, `empties: u8`, `shallow_depth: u8`, `slope/intercept/deviation: f64`）。
 //!   ステージ列はエンジンの [`ProbCutSigmas::STAGES`] と一致していなければなりません。
-//!   旧形式の `MPC1` は過去エンジンのステージ構成用であり、このバージョンでは読み込みません。
-//! - バージョン 3：60 フェーズ重みに続き、`PEN1` タグと 60 フェーズ分の補助ニューラルネットパラメータ
-//!   （`evaluation/pen.rs` 参照）、その後ろに任意でバージョン 2 と同じ ProbCut 較正データが続きます。
-//! - バージョン 4：バージョン 3 と同様ですが `PEN2` タグを使用し、石数差入力を含むネットワーク
-//!   （隠れユニットあたり `PEN_INPUTS` 個の重み）を格納します。
-//! - バージョン 5：60 フェーズの線形重みに `OPN2` または `OPN3` と方向共有埋め込み・60 個の方向共有ヘッドを続けます
-//!   （`evaluation/oriented.rs` 参照）。
-//! - バージョン 6：60 フェーズの線形表を廃し、純 NNUE（`OPN4` + 任意の終盤軽量オーダリング `O16A`/`O16B`）を格納します
-//!   （`evaluation/pure_nnue.rs`・`evaluation/ord16.rs` 参照）。
-//! - 任意で `MPC2` ブロックの直後に `SM1\0` ブロック（[`SigmaMultModel`] のバイナリ形式そのまま）を
+//! - 任意：`MPC2` ブロックの直後に `SM1\0` ブロック（[`SigmaMultModel`] のバイナリ形式そのまま）を
 //!   連結できます。評価関数・ProbCut 較正・局面依存 MPC 倍率モデルを 1 ファイルで配布・読み込みできます。
 use crate::{
     SigmaMultModel,
@@ -32,6 +25,9 @@ use std::{
     path::Path,
     sync::Arc,
 };
+
+/// 現行エンジンがサポートする DPR2 フォーマットバージョンです。
+pub(crate) const DPR2_VERSION: u32 = 6;
 
 /// `InvalidData` 種別の `io::Error` を生成するヘルパー関数です。
 pub(crate) fn invalid_data(error: impl std::fmt::Display) -> io::Error {
@@ -63,7 +59,7 @@ impl Model {
     pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::from_bytes(&std::fs::read(path)?)
     }
-    /// メモリ上のバイト列から DPR2 モデルをデコードします。
+    /// メモリ上のバイト列から DPR2 v6 モデルをデコードします。
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         let (pattern, mut rest, calibrated) = read_weights(bytes)?;
         let calibration = if calibrated {
@@ -88,7 +84,7 @@ impl Model {
         })
     }
     /// モデルファイルから ProbCut 較正部分（および同梱 `sigma_mult`）を無視して評価重みだけを読み込みます。
-    /// 旧エンジンの較正を含むモデルに対して、新しいルールで較正をやり直す用途で使います。
+    /// 旧較正を含むモデルに対して、新しいルールで較正をやり直す用途で使います。
     #[cfg(feature = "tuning")]
     pub fn weights_from_file(path: impl AsRef<Path>) -> io::Result<Self> {
         let bytes = std::fs::read(path)?;
@@ -113,8 +109,7 @@ impl Model {
     pub fn sigma_mult(&self) -> Option<&Arc<SigmaMultModel>> {
         self.sigma_mult.as_ref()
     }
-    /// モデルを DPR2 形式で書き出します。
-    /// 保持している評価バックエンドと較正の有無に応じてバージョン 1〜6（`PatternModel::version` 準拠）で書き出します。
+    /// モデルを DPR2 v6 形式で書き出します。
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
         if self.sigma_mult.is_some() && self.calibration.is_none() {
             return Err(io::Error::new(
@@ -122,20 +117,10 @@ impl Model {
                 "sigma_mult requires ProbCut calibration",
             ));
         }
-        let version = match self.pattern.version() {
-            1 if self.calibration.is_some() => 2,
-            v => v,
-        };
         out.write_all(b"DPR2")?;
-        out.write_all(&version.to_le_bytes())?;
-        if version == 6 {
-            self.pattern.write_phase_meta_only(&mut out)?;
-        } else {
-            self.pattern.write_phases(&mut out)?;
-        }
-        if self.pattern.has_pen() {
-            self.pattern.write_pen(&mut out)?;
-        }
+        out.write_all(&DPR2_VERSION.to_le_bytes())?;
+        self.pattern.write_phase_meta(&mut out)?;
+        self.pattern.write_network(&mut out)?;
         if let Some(c) = &self.calibration {
             out.write_all(b"MPC2")?;
             out.write_all(&[ProbCutSigmas::STAGES.len() as u8])?;
@@ -157,7 +142,7 @@ impl Model {
         }
         Ok(())
     }
-    /// 較正データを持たない評価パターンモデルだけから [`Model`] を構築します。
+    /// 較正データを持たない評価モデルだけから [`Model`] を構築します。
     #[cfg(feature = "tuning")]
     pub fn from_pattern(pattern: PatternModel) -> Self {
         Self {
@@ -221,7 +206,7 @@ impl Model {
     }
 }
 
-/// 評価重み（および v3/v4 の補助ニューラルネット）を読み込み、残りのバイト列と較正データの有無フラグを返します。
+/// DPR2 v6 の評価重みとネットワーク部を読み込み、残りのバイト列と較正データの有無フラグを返します。
 fn read_weights(mut bytes: &[u8]) -> io::Result<(PatternModel, &[u8], bool)> {
     let mut header = [0; 8];
     bytes.read_exact(&mut header)?;
@@ -229,19 +214,13 @@ fn read_weights(mut bytes: &[u8]) -> io::Result<(PatternModel, &[u8], bool)> {
         return Err(invalid_data("not a DPR2 model"));
     }
     let version = u32::from_le_bytes(header[4..].try_into().unwrap());
-    if !matches!(version, 1..=6) {
-        return Err(invalid_data(format!("unsupported DPR2 version {version}")));
+    if version != DPR2_VERSION {
+        return Err(invalid_data(format!(
+            "unsupported DPR2 version {version} (expected {DPR2_VERSION})"
+        )));
     }
-    let mut pattern = if version == 6 {
-        PatternModel::read_phase_meta_only(&mut bytes)?
-    } else {
-        PatternModel::read_phases(&mut bytes)?
-    };
-    if version >= 3 {
-        pattern = pattern.read_pen(&mut bytes, version)?;
-    }
-    // v2 は較正必須、v3 以降は末尾にデータが残っていれば較正ありとみなす。
-    let calibrated = version == 2 || (version >= 3 && !bytes.is_empty());
+    let pattern = PatternModel::read_phase_meta(&mut bytes)?.read_network(&mut bytes)?;
+    let calibrated = !bytes.is_empty();
     Ok((pattern, bytes, calibrated))
 }
 
@@ -317,30 +296,26 @@ fn read_calibration(input: &mut &[u8]) -> io::Result<Calibration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Board;
+    use crate::{Board, evaluation::PHASE_COUNT};
 
     fn model_with_bias() -> PatternModel {
-        let mut bytes = b"DPR2\x01\x00\x00\x00".to_vec();
-        for phase in 0..60i16 {
-            let n = crate::evaluation::PATTERN_WEIGHT_COUNT + 128;
-            bytes.extend(std::iter::repeat_n(0u8, n * 2));
-            bytes.extend(((phase + 1) * 128).to_le_bytes());
-        }
-        Model::from_bytes(&bytes).unwrap().pattern
+        let mobility = [[0i16; 128]; PHASE_COUNT];
+        let bias: [i16; PHASE_COUNT] = std::array::from_fn(|p| (p as i16 + 1) * 128);
+        PatternModel::from_phase_meta(&mobility, &bias).unwrap()
     }
 
     #[test]
-    fn version_one_and_two_round_trip_with_and_without_calibration() {
+    fn v6_round_trip_with_and_without_calibration() {
         let pattern = model_with_bias();
         let plain = Model {
             pattern: pattern.clone(),
             calibration: None,
             sigma_mult: None,
         };
-        let mut v1 = Vec::new();
-        plain.write_to(&mut v1).unwrap();
-        assert_eq!(&v1[..8], b"DPR2\x01\x00\x00\x00");
-        let read = Model::from_bytes(&v1).unwrap();
+        let mut bare = Vec::new();
+        plain.write_to(&mut bare).unwrap();
+        assert_eq!(&bare[..8], b"DPR2\x06\x00\x00\x00");
+        let read = Model::from_bytes(&bare).unwrap();
         assert!(!read.has_calibration());
         let board = Board::new();
         assert_eq!(read.pattern.evaluate(&board), 1);
@@ -357,11 +332,11 @@ mod tests {
             }),
             sigma_mult: None,
         };
-        let mut v2 = Vec::new();
-        calibrated.write_to(&mut v2).unwrap();
-        assert_eq!(&v2[..8], b"DPR2\x02\x00\x00\x00");
-        assert_eq!(&v2[..v1.len()][8..], &v1[8..]);
-        let read = Model::from_bytes(&v2).unwrap();
+        let mut with_mpc = Vec::new();
+        calibrated.write_to(&mut with_mpc).unwrap();
+        assert_eq!(&with_mpc[..8], b"DPR2\x06\x00\x00\x00");
+        assert_eq!(&with_mpc[..bare.len()], &bare[..]);
+        let read = Model::from_bytes(&with_mpc).unwrap();
         let c = read.calibration.unwrap();
         assert_eq!(c.sigmas, sigmas);
         assert_eq!(c.rules.len(), rules.len());
@@ -371,28 +346,30 @@ mod tests {
             && a.intercept.to_bits() == b.intercept.to_bits()
             && a.deviation.to_bits() == b.deviation.to_bits()));
 
-        // 途中で切れたデータ、末尾に余分なバイトがあるデータ、未知のバージョン、不整合なデータは拒否します。
-        assert!(Model::from_bytes(&v2[..v2.len() - 1]).is_err());
-        let mut longer = v2.clone();
+        // 途中で切れたデータ、末尾に余分なバイトがあるデータ、旧バージョン (1..=5) / 未知バージョン、不整合なデータは拒否します。
+        assert!(Model::from_bytes(&with_mpc[..with_mpc.len() - 1]).is_err());
+        let mut longer = with_mpc.clone();
         longer.push(0);
         assert!(Model::from_bytes(&longer).is_err());
-        let mut v9 = v2.clone();
-        v9[4] = 9;
-        assert!(Model::from_bytes(&v9).is_err());
+        for bad_ver in [1u8, 2, 3, 4, 5, 9] {
+            let mut wrong = with_mpc.clone();
+            wrong[4] = bad_ver;
+            assert!(Model::from_bytes(&wrong).is_err());
+        }
         assert!(Model::from_bytes(b"{\"format_version\":4}").is_err());
         // 重みデータの後ろには、タグ、ステージ数、そして各ステージのパーセント値と 2 つの倍率が並びます。
-        let stages = v1.len() + 5;
-        let mut bad_sigma = v2.clone();
+        let stages = bare.len() + 5;
+        let mut bad_sigma = with_mpc.clone();
         bad_sigma[stages + 1..stages + 9].copy_from_slice(&f64::NAN.to_le_bytes());
         assert!(Model::from_bytes(&bad_sigma).is_err());
         // 較正データには対象ステージ列が記録されており、現在のエンジンのステージと一致するものだけを読み込みます。
-        assert_eq!(v2[stages], 83);
-        let mut other_stage = v2.clone();
+        assert_eq!(with_mpc[stages], 83);
+        let mut other_stage = with_mpc.clone();
         other_stage[stages] = 77;
         let error = Model::from_bytes(&other_stage).err().unwrap().to_string();
         assert!(error.contains("[77, 85, 95, 98, 99]"), "{error}");
-        let mut earlier = v2.clone();
-        earlier[v1.len()..v1.len() + 4].copy_from_slice(b"MPC1");
+        let mut earlier = with_mpc.clone();
+        earlier[bare.len()..bare.len() + 4].copy_from_slice(b"MPC1");
         let error = Model::from_bytes(&earlier).err().unwrap().to_string();
         assert!(error.contains("earlier engine"), "{error}");
         // 旧形式の較正が含まれていても、評価重みだけは読み込んで較正をやり直せます。
@@ -405,8 +382,5 @@ mod tests {
             assert!(!weights.has_calibration());
             assert_eq!(weights.pattern.evaluate(&board), 1);
         }
-        let mut v2_without = v1.clone();
-        v2_without[4] = 2;
-        assert!(Model::from_bytes(&v2_without).is_err());
     }
 }

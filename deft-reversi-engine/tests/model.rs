@@ -14,8 +14,7 @@ fn model_roundtrip_and_input_validation() {
     bytes.push(0);
     assert!(PatternModel::read_from(Cursor::new(&bytes)).is_err());
     assert!(PatternModel::read_from(Cursor::new(b"unknown")).is_err());
-    assert!(PatternModel::new(Vec::new()).is_err());
-    assert!(PatternPhase::new(Vec::new(), [0; 128], 0).is_err());
+    assert!(PatternModel::from_phase_meta(&[], &[]).is_err());
 }
 
 #[test]
@@ -74,35 +73,22 @@ fn calibration_travels_with_the_model_and_bad_calibrations_are_rejected() {
     assert!(plain.with_calibration(legacy_main_rules(), bad).is_err());
 }
 
-fn pen_phase(hidden_bias: i32, output_bias: i32) -> Result<PenPhase, &'static str> {
-    PenPhase::new(
-        vec![[1; PEN_DIM]; PATTERN_WEIGHT_COUNT],
-        &[[1; PEN_INPUTS]; PEN_HIDDEN],
-        [hidden_bias; PEN_HIDDEN],
-        [3; PEN_HIDDEN],
-        output_bias,
-    )
-}
-
-#[test]
-fn pen_biases_beyond_the_limit_are_rejected() {
-    let limit = 1 << 24;
-    assert!(pen_phase(limit, -limit).is_ok());
-    assert!(pen_phase(limit + 1, 0).is_err());
-    assert!(pen_phase(0, -limit - 1).is_err());
-    assert!(pen_phase(i32::MIN, 0).is_err());
-    assert!(pen_phase(0, i32::MAX).is_err());
+fn sample_opn4(head_bias: f32) -> PatternModel {
+    let cfg = PureNnueConfig::new(24, 0, 1, false);
+    let emb = vec![0.0f32; cfg.n_buckets * OPN4_STATES * cfg.stride()];
+    let hlen = cfg.head_len();
+    let mut head = vec![0.0f32; hlen];
+    head[cfg.off_bias()] = head_bias;
+    let heads = vec![head; PHASE_COUNT];
+    let net = PureNnueNetwork::from_f32(cfg, &emb, &heads).unwrap();
+    PatternModel::from_pure_nnue(&[[0; 128]; PHASE_COUNT], &[0; PHASE_COUNT], net).unwrap()
 }
 
 #[test]
 fn evaluation_model_output_includes_the_networks() {
-    let linear = PatternModel::zero();
-    let pen = |bias| {
-        linear
-            .clone()
-            .with_pen(vec![pen_phase(0, bias).unwrap(); PHASE_COUNT])
-            .unwrap()
-    };
+    let zero = PatternModel::zero();
+    let opn4_a = sample_opn4(0.0);
+    let opn4_b = sample_opn4(3.0);
     let identity = |pattern: PatternModel| {
         let model = Model::from_pattern(pattern)
             .with_calibration(legacy_main_rules(), ProbCutSigmas::NORMAL)
@@ -112,93 +98,45 @@ fn evaluation_model_output_includes_the_networks() {
         engine.write_evaluation_model(&mut out).unwrap();
         out
     };
-    let (plain, with_pen, other_pen) =
-        (identity(linear.clone()), identity(pen(0)), identity(pen(7)));
-    // Without networks the output is the linear weights, as before.
-    let mut v1 = Vec::new();
-    linear.write_to(&mut v1).unwrap();
-    assert_eq!(plain, v1);
-    // Networks are part of the evaluation, so they change the output.
-    assert_ne!(plain, with_pen);
-    assert_ne!(with_pen, other_pen);
+    let (plain, with_net_a, with_net_b) = (
+        identity(zero.clone()),
+        identity(opn4_a.clone()),
+        identity(opn4_b),
+    );
+    let mut expected_zero = Vec::new();
+    zero.write_to(&mut expected_zero).unwrap();
+    assert_eq!(plain, expected_zero);
+    assert_ne!(plain, with_net_a);
+    assert_ne!(with_net_a, with_net_b);
     // The output is a model file without a calibration.
-    let read = Model::from_bytes(&with_pen).unwrap();
+    let read = Model::from_bytes(&with_net_a).unwrap();
     assert!(!read.has_calibration());
     let board = Board::new();
-    assert_eq!(read.pattern().evaluate(&board), pen(0).evaluate(&board));
-}
-
-/// A network whose hidden weights are 1 on the embedding and mobility
-/// inputs and `board` on the disc input.
-fn pen_with_board_weight(board: i8) -> PenPhase {
-    let mut hidden = [[1i8; PEN_INPUTS]; PEN_HIDDEN];
-    for row in &mut hidden {
-        row[PEN_INPUTS - 1..].fill(board);
-    }
-    let embeddings = (0..PATTERN_WEIGHT_COUNT)
-        .map(|i| std::array::from_fn(|d| ((i * 7 + d * 13) % 41) as i8 - 8))
-        .collect();
-    PenPhase::new(
-        embeddings,
-        &hidden,
-        [-2000; PEN_HIDDEN],
-        [300; PEN_HIDDEN],
-        5,
-    )
-    .unwrap()
+    assert_eq!(read.pattern().evaluate(&board), opn4_a.evaluate(&board));
 }
 
 #[test]
-fn pen1_and_pen2_networks_round_trip_in_their_versions() {
-    let boards = {
-        let mut boards = vec![Board::new()];
-        let mut board = Board::new();
-        while !board.is_terminal() {
-            let moves = board.legal_moves();
-            board = match moves.into_iter().last() {
-                Some(square) => board.play(square.into()).unwrap(),
-                None => board.play(Action::Pass).unwrap(),
-            };
-            boards.push(board);
-        }
-        boards
-    };
-    for (weight, version) in [(0i8, 3u8), (3, 4)] {
-        let pattern = PatternModel::zero()
-            .with_pen(vec![pen_with_board_weight(weight); PHASE_COUNT])
-            .unwrap();
-        let mut bytes = Vec::new();
-        Model::from_pattern(pattern.clone())
-            .write_to(&mut bytes)
-            .unwrap();
-        assert_eq!(&bytes[..8], &[b'D', b'P', b'R', b'2', version, 0, 0, 0]);
-        let tag: &[u8] = if version == 3 { b"PEN1" } else { b"PEN2" };
-        assert!(bytes.windows(4).any(|w| w == tag));
-        let read = Model::from_bytes(&bytes).unwrap();
-        let mut again = Vec::new();
-        read.write_to(&mut again).unwrap();
-        assert_eq!(again, bytes);
-        for board in &boards {
-            assert_eq!(read.pattern().evaluate(board), pattern.evaluate(board));
-        }
-        // A wrong tag for the version is refused.
-        let at = bytes.windows(4).position(|w| w == tag).unwrap();
-        let mut wrong = bytes.clone();
-        wrong[at..at + 4].copy_from_slice(if version == 3 { b"PEN2" } else { b"PEN1" });
-        assert!(Model::from_bytes(&wrong).is_err());
-    }
-    // The disc input changes the evaluation somewhere.
-    let with = PatternModel::zero()
-        .with_pen(vec![pen_with_board_weight(3); PHASE_COUNT])
+fn opn4_model_round_trips_and_rejects_legacy_ord_head() {
+    let pattern = sample_opn4(2.5);
+    let mut bytes = Vec::new();
+    Model::from_pattern(pattern.clone())
+        .write_to(&mut bytes)
         .unwrap();
-    let without = PatternModel::zero()
-        .with_pen(vec![pen_with_board_weight(0); PHASE_COUNT])
-        .unwrap();
-    assert!(
-        boards
-            .iter()
-            .any(|b| with.evaluate(b) != without.evaluate(b))
+    assert_eq!(&bytes[..8], b"DPR2\x06\x00\x00\x00");
+    assert!(bytes.windows(4).any(|w| w == b"OPN4"));
+    let read = Model::from_bytes(&bytes).unwrap();
+    let mut again = Vec::new();
+    read.write_to(&mut again).unwrap();
+    assert_eq!(again, bytes);
+    assert_eq!(
+        read.pattern().evaluate(&Board::new()),
+        pattern.evaluate(&Board::new())
     );
+    // Legacy Ord-1/2/3 header (non-zero mode in the final 7 bytes) is rejected.
+    let mut legacy_ord = bytes.clone();
+    let n = legacy_ord.len();
+    legacy_ord[n - 7] = 1;
+    assert!(Model::from_bytes(&legacy_ord).is_err());
 }
 
 #[test]

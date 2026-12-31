@@ -12,8 +12,6 @@ publish.workspace = true
 [features]
 # Model construction, MPC configuration and ProbCut rules, for tuning tools.
 tuning = []
-# Experimental: main-model pattern weights are not calibrated for ordering.
-endgame-pattern-ordering = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

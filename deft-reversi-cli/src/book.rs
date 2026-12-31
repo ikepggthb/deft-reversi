@@ -47,11 +47,10 @@ pub fn run(args: BookArgs) -> crate::Result<()> {
     };
     if command == "--version" || command == "version" {
         println!(
-            "deft_reversi_book {} (git {}) search_revision={} endgame_pattern_ordering={}",
+            "deft_reversi_book {} (git {}) search_revision={}",
             deft_reversi_book::VERSION,
             deft_reversi_engine::GIT_REVISION,
             deft_reversi_engine::SEARCH_SEMANTICS_REVISION,
-            cfg!(feature = "endgame-pattern-ordering")
         );
         return Ok(());
     }

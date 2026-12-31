@@ -4,8 +4,6 @@
 //! 空きマス数に応じて 4 マス以下（`last_four` / `small`）・5〜6 マス（`shallow`）・7〜15 マス（`ordered`）の
 //! 専用カーネルへ振り分けます。
 //! スレッドローカルキャッシュ（`local_tt`）は厳密な完全読みの上下界のみを保持します。
-#[cfg(feature = "endgame-pattern-ordering")]
-use super::EvalState;
 use super::{Aborted, Action, Board, Context, Line, Square};
 mod last_four;
 mod local_tt;
@@ -17,13 +15,11 @@ pub(in crate::search) use local_tt::board_hash;
 pub(super) use local_tt::{EndgameCache, new_cache_epoch, new_history_epoch};
 pub(in crate::search) use ordered::E12EvalHints;
 pub(super) use ordered::endgame_ordering;
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) use ordered::{
     AbdadaStop, NeverStop, endgame_ordering_sq, is_aborted_score, ordered_fast,
     ordered_fast_boundary,
 };
 use parity::{Empties, odd_quadrants, odd_regions, sort_last4};
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) use shallow::isolated_empties;
 
 /// 浅い専用カーネル（5〜6 マス）の上限空きマス数です。
@@ -94,7 +90,6 @@ impl Context {
     }
 
     /// 空き 12 マスの選択的探索で `d=1` ProbCut 評価ヒントを引き継いで完全読みを実行します。
-    #[cfg_attr(feature = "endgame-pattern-ordering", allow(unused_variables))]
     pub(super) fn tail_score_entered_with_moves_and_hints(
         &mut self,
         board: Board,
@@ -104,7 +99,6 @@ impl Context {
         hints: &ordered::E12EvalHints,
     ) -> Result<(i32, u64), Aborted> {
         debug_assert_eq!(beta, alpha + 1);
-        #[cfg(not(feature = "endgame-pattern-ordering"))]
         if !self.node_limited && hints.complete && hints.len > 0 {
             let empty = !(board.player_bits() | board.opponent_bits());
             let count = empty.count_ones() as u8;
@@ -156,7 +150,6 @@ impl Context {
 
     /// 既に計算済みの合法手 `moves` を受け取って空き 12 マス以下の Null-Window 終盤探索を実行し、
     /// `(スコア, サブツリー訪問ノード数)` を返します。
-    #[cfg_attr(feature = "endgame-pattern-ordering", allow(unused_variables))]
     pub(super) fn tail_score_entered_with_moves(
         &mut self,
         board: Board,
@@ -166,7 +159,6 @@ impl Context {
     ) -> Result<(i32, u64), Aborted> {
         debug_assert_eq!(beta, alpha + 1);
         let before = self.stats.nodes;
-        #[cfg(not(feature = "endgame-pattern-ordering"))]
         if !self.node_limited {
             let empty = !(board.player_bits() | board.opponent_bits());
             let count = empty.count_ones() as u8;
@@ -243,7 +235,6 @@ impl Context {
         debug_assert!(count <= MAX_LOCAL_END);
         self.end_cache.prepare(self.runtime.cache_threads);
         let empties = Empties::from_mask(empty);
-        #[cfg(not(feature = "endgame-pattern-ordering"))]
         if !self.node_limited {
             let mut nodes = 0u64;
             let score = if count >= 7 {

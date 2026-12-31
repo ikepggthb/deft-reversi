@@ -16,10 +16,7 @@ pub use super::ord16::{
     opn4_ord16_head_len, opn4_ord16_head_len_ext,
 };
 use super::{
-    FEATURE_COUNT, HugeSlice, NN_OFFSETS, NN_WEIGHT_COUNT, PHASE_COUNT,
-    globals11::EndgameOrderingHead,
-    pen::{PEN_GLOBALS, global_inputs_with_moves},
-    simd,
+    FEATURE_COUNT, HugeSlice, NN_OFFSETS, NN_WEIGHT_COUNT, PEN_GLOBALS, PHASE_COUNT, simd,
 };
 use crate::Board;
 use std::{
@@ -225,7 +222,6 @@ pub struct PureNnueNetwork {
     embeddings: Arc<HugeSlice<i8>>,
     raw_heads: Vec<Vec<f32>>,
     packed: Vec<PackedHeadPure>,
-    ordering_head: EndgameOrderingHead,
     ord16: Option<Arc<EndgameOrd16>>,
 }
 
@@ -234,7 +230,6 @@ impl PureNnueNetwork {
         cfg: PureNnueConfig,
         embeddings_f32: &[f32],
         heads_f32: &[Vec<f32>],
-        ordering_head: EndgameOrderingHead,
     ) -> Result<Self, &'static str> {
         cfg.validate()?;
         let stride = cfg.stride();
@@ -269,7 +264,6 @@ impl PureNnueNetwork {
             embeddings: Arc::new(emb),
             raw_heads: heads_f32.to_vec(),
             packed,
-            ordering_head,
             ord16: None,
         })
     }
@@ -306,14 +300,6 @@ impl PureNnueNetwork {
             }
         }
         out
-    }
-
-    pub fn set_ordering_head(&mut self, head: EndgameOrderingHead) {
-        self.ordering_head = head;
-    }
-
-    pub fn ordering_head(&self) -> &EndgameOrderingHead {
-        &self.ordering_head
     }
 
     fn pack_head(cfg: PureNnueConfig, h: &[f32]) -> PackedHeadPure {
@@ -442,7 +428,8 @@ impl PureNnueNetwork {
                 out.write_all(&v.to_le_bytes())?;
             }
         }
-        self.ordering_head.write(&mut out)?;
+        // 旧 Ord-1/2/3 ヘッダ領域とのバイナリ互換のため、無効ヘッダ（mode=0, len=0, bias=0 の 7 バイト）を書き出します。
+        out.write_all(&[0u8; 7])?;
         if let Some(o16) = &self.ord16 {
             o16.write(&mut out)?;
         }
@@ -499,23 +486,15 @@ impl PureNnueNetwork {
             }
             raw_heads.push(h);
         }
-        let ordering_head = EndgameOrderingHead::read(&mut input)?;
-        let min_ord_weights = match ordering_head.mode {
-            0 => 0,
-            1 => 8 + PEN_GLOBALS,
-            2 => cfg.stride() + PEN_GLOBALS,
-            3 => cfg.skip_dim + cfg.slot_pw() + PEN_GLOBALS,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsupported OPN4 ordering head mode",
-                ));
-            }
-        };
-        if ordering_head.weights.len() < min_ord_weights {
+        // 既存の v6 OPN4 ファイルに含まれる旧 Ord-1/2/3 ヘッダ 7 バイトを読み飛ばし、無効（mode=0, len=0）のみ受け入れます。
+        let mut ord_hdr = [0u8; 7];
+        input.read_exact(&mut ord_hdr)?;
+        let ord_mode = ord_hdr[0];
+        let ord_len = u16::from_le_bytes([ord_hdr[1], ord_hdr[2]]);
+        if ord_mode != 0 || ord_len != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "truncated OPN4 ordering head weights",
+                "legacy Ord-1/2/3 ordering head in OPN4 model is no longer supported",
             ));
         }
         let ord16 = if has_ord16 {
@@ -529,7 +508,6 @@ impl PureNnueNetwork {
             embeddings: Arc::new(emb),
             raw_heads,
             packed,
-            ordering_head,
             ord16,
         })
     }
@@ -593,7 +571,7 @@ impl PureNnueNetwork {
         }
     }
 
-    /// 終盤軽量オーダリング専用経路（`use_pen == false` 用：`EndgameOrd16` / `Ord-1 / 2 / 3`、未設定時はフル評価）。
+    /// 終盤軽量オーダリング専用経路（`use_pen == false` 用：`EndgameOrd16`、未設定時はフル評価）。
     #[inline]
     pub fn evaluate_ordering(
         &self,
@@ -608,12 +586,7 @@ impl PureNnueNetwork {
         {
             return ord16.evaluate(phase, indices, Self::globals_q15(board, my_m, opp_m));
         }
-        match self.ordering_head.mode {
-            1 if self.cfg.skip_dim == 8 => self.eval_ord1(phase, board, indices, my_m, opp_m),
-            2 => self.eval_ord2(phase, board, indices, my_m, opp_m),
-            3 => self.eval_ord3(phase, board, indices, my_m, opp_m),
-            _ => self.evaluate(phase, board, indices, my_m, opp_m),
-        }
+        self.evaluate(phase, board, indices, my_m, opp_m)
     }
 
     /// スカラー参照実装（全幅・全 SIMD カーネルとのビット完全一致テスト基準）。
@@ -1370,251 +1343,6 @@ impl PureNnueNetwork {
                 )
         }
     }
-
-    fn build_l1_scalar_ord(
-        &self,
-        phase: usize,
-        indices: &[u16; FEATURE_COUNT],
-        gq: [i16; PEN_GLOBALS],
-    ) -> ([i16; 8], [[u8; 64]; 4]) {
-        let cfg = self.cfg;
-        let main_dim = cfg.main_dim;
-        let skip_dim = cfg.skip_dim;
-        let stride = cfg.stride();
-        let pw_dim = cfg.pw_dim();
-        let n_slots = cfg.n_slots;
-        let head = &self.packed[phase];
-        let bkt_off = cfg.bucket_of(phase) * OPN4_STATES;
-        let emb = self.embeddings.as_slice();
-        let mut base = [[0i16; 64]; 2];
-        for (slot, base_slot) in base[..n_slots].iter_mut().enumerate() {
-            for (ch, dst) in base_slot[..main_dim].iter_mut().enumerate() {
-                let mut b = if let Some(e) = &head.ext {
-                    e.b1_q256[slot][ch]
-                } else {
-                    head.b1_q256[ch]
-                };
-                for (g, &gv) in gq.iter().enumerate() {
-                    let wg = if let Some(e) = &head.ext {
-                        e.w1_glob_q256[slot][g][ch]
-                    } else {
-                        head.w1_glob_q256[g][ch]
-                    };
-                    b = b.wrapping_add(simd::mulhrs_i16(gv, wg));
-                }
-                *dst = b;
-            }
-        }
-        let mut pw = [[0u8; 64]; 4];
-        let mut skip_sum = [0i16; 8];
-        for (r, pw_r) in pw.iter_mut().enumerate() {
-            let mut acc = [[0i16; 64]; 2];
-            for (pat, &nn_off) in NN_OFFSETS.iter().enumerate() {
-                let slot = if n_slots == 1 { 0 } else { OPN4_PAT_SLOT[pat] };
-                let st = bkt_off + nn_off + usize::from(indices[pat * 4 + r]);
-                let row = &emb[st * stride..st * stride + stride];
-                for (dst, &v) in acc[slot][..main_dim].iter_mut().zip(&row[..main_dim]) {
-                    *dst = dst.wrapping_add(i16::from(v));
-                }
-                for (dst, &v) in skip_sum[..skip_dim].iter_mut().zip(&row[main_dim..stride]) {
-                    *dst = dst.wrapping_add(i16::from(v));
-                }
-            }
-            for slot in 0..n_slots {
-                let mut pre = [0i16; 64];
-                if cfg.use_film {
-                    for k in 0..main_dim {
-                        let gm = if let Some(e) = &head.ext {
-                            e.gamma_q8192[slot][k]
-                        } else {
-                            head.gamma_q8192[k]
-                        };
-                        pre[k] = simd::mulhrs_i16(acc[slot][k].wrapping_shl(2), gm)
-                            .wrapping_add(base[slot][k]);
-                    }
-                } else {
-                    for k in 0..main_dim {
-                        pre[k] = acc[slot][k].wrapping_add(base[slot][k]);
-                    }
-                }
-                for j in 0..pw_dim {
-                    pw_r[slot * pw_dim + j] = simd::pw_q8(pre[j], pre[j + pw_dim]);
-                }
-            }
-        }
-        (skip_sum, pw)
-    }
-
-    /// 終盤軽量オーダリング専用ヘッド学習用: 指定 `mode` (`1`, `2`, `3`) の実数特徴量ベクトルを抽出します。
-    #[cfg(feature = "tuning")]
-    pub fn extract_ord_features(&self, phase: usize, board: &Board, mode: u8) -> Vec<f64> {
-        let st = super::EvalState::from_board(*board);
-        let idx: &[u16; FEATURE_COUNT] = st.current_indices()[..FEATURE_COUNT].try_into().unwrap();
-        let my_m = board.get_moves().count_ones();
-        let opp_m = board.get_opponent_moves().count_ones();
-        let g = global_inputs_with_moves(board, my_m, opp_m);
-        let gq = Self::globals_q15(board, my_m, opp_m);
-        let cfg = self.cfg;
-        let stride = cfg.stride();
-        let bkt_off = cfg.bucket_of(phase) * OPN4_STATES;
-        let emb = self.embeddings.as_slice();
-
-        let mut emb_sum = [0i32; 72];
-        for (pat, &off) in NN_OFFSETS.iter().enumerate() {
-            for r in 0..4 {
-                let s = bkt_off + off + usize::from(idx[pat * 4 + r]);
-                let row = &emb[s * stride..s * stride + stride];
-                for (dst, &v) in emb_sum[..stride].iter_mut().zip(row.iter()) {
-                    *dst += i32::from(v);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        match mode {
-            1 => {
-                for &v in &emb_sum[cfg.main_dim..cfg.main_dim + cfg.skip_dim] {
-                    out.push(v as f64 / 128.0);
-                }
-            }
-            2 => {
-                for &v in &emb_sum[..cfg.main_dim] {
-                    out.push(v as f64 / 256.0);
-                }
-                for &v in &emb_sum[cfg.main_dim..cfg.main_dim + cfg.skip_dim] {
-                    out.push(v as f64 / 128.0);
-                }
-            }
-            3 => {
-                let (skip_sum, pw) = self.build_l1_scalar_ord(phase, idx, gq);
-                for &v in &skip_sum[..cfg.skip_dim] {
-                    out.push(f64::from(v) / 128.0);
-                }
-                for j in 0..cfg.slot_pw() {
-                    let s: i32 = pw.iter().map(|dir| i32::from(dir[j])).sum();
-                    out.push(s as f64 / 256.0);
-                }
-            }
-            _ => {}
-        }
-        for &gv in &g {
-            out.push(f64::from(gv) / 127.0);
-        }
-        out
-    }
-
-    fn eval_ord1(
-        &self,
-        phase: usize,
-        board: &Board,
-        indices: &[u16; FEATURE_COUNT],
-        my_m: u32,
-        opp_m: u32,
-    ) -> i32 {
-        let oh = &self.ordering_head;
-        let cfg = self.cfg;
-        let stride = cfg.stride();
-        let bkt_off = cfg.bucket_of(phase) * OPN4_STATES;
-        let emb = self.embeddings.as_slice();
-        let mut skip_sum = [0i16; 8];
-        for (pat, &off) in NN_OFFSETS.iter().enumerate() {
-            for r in 0..4 {
-                let s = bkt_off + off + usize::from(indices[pat * 4 + r]);
-                let base = s * stride + cfg.main_dim;
-                for (dst, &v) in skip_sum.iter_mut().zip(&emb[base..base + 8]) {
-                    *dst = dst.wrapping_add(i16::from(v));
-                }
-            }
-        }
-        let g = global_inputs_with_moves(board, my_m, opp_m);
-        let sacc: i32 = skip_sum
-            .iter()
-            .zip(&oh.weights[..8])
-            .map(|(&a, &w)| i32::from(a) * i32::from(w))
-            .sum();
-        let gacc: i32 = g
-            .iter()
-            .zip(&oh.weights[8..8 + PEN_GLOBALS])
-            .map(|(&gv, &w)| ((i32::from(gv) * 1024 + 63) / 127) * i32::from(w))
-            .sum();
-        ((sacc + 512) >> 10) + ((gacc + 4096) >> 13) + oh.bias
-    }
-
-    fn eval_ord2(
-        &self,
-        phase: usize,
-        board: &Board,
-        indices: &[u16; FEATURE_COUNT],
-        my_m: u32,
-        opp_m: u32,
-    ) -> i32 {
-        let oh = &self.ordering_head;
-        let cfg = self.cfg;
-        let stride = cfg.stride();
-        let bkt_off = cfg.bucket_of(phase) * OPN4_STATES;
-        let emb = self.embeddings.as_slice();
-        let mut sum = [0i16; 72];
-        for (pat, &off) in NN_OFFSETS.iter().enumerate() {
-            for r in 0..4 {
-                let s = bkt_off + off + usize::from(indices[pat * 4 + r]);
-                let row = &emb[s * stride..s * stride + stride];
-                for (dst, &v) in sum[..stride].iter_mut().zip(row.iter()) {
-                    *dst = dst.wrapping_add(i16::from(v));
-                }
-            }
-        }
-        let g = global_inputs_with_moves(board, my_m, opp_m);
-        let macc: i32 = sum[..cfg.main_dim]
-            .iter()
-            .zip(&oh.weights[..cfg.main_dim])
-            .map(|(&a, &w)| i32::from(a) * i32::from(w))
-            .sum();
-        let sacc: i32 = sum[cfg.main_dim..stride]
-            .iter()
-            .zip(&oh.weights[cfg.main_dim..stride])
-            .map(|(&a, &w)| i32::from(a) * i32::from(w))
-            .sum();
-        let gacc: i32 = g
-            .iter()
-            .zip(&oh.weights[stride..stride + PEN_GLOBALS])
-            .map(|(&gv, &w)| ((i32::from(gv) * 1024 + 63) / 127) * i32::from(w))
-            .sum();
-        ((macc + 1024) >> 11) + ((sacc + 512) >> 10) + ((gacc + 4096) >> 13) + oh.bias
-    }
-
-    fn eval_ord3(
-        &self,
-        phase: usize,
-        board: &Board,
-        indices: &[u16; FEATURE_COUNT],
-        my_m: u32,
-        opp_m: u32,
-    ) -> i32 {
-        let oh = &self.ordering_head;
-        let cfg = self.cfg;
-        let g = global_inputs_with_moves(board, my_m, opp_m);
-        let gq = Self::globals_q15(board, my_m, opp_m);
-        let (skip_sum, pw) = self.build_l1_scalar_ord(phase, indices, gq);
-        let sacc: i32 = skip_sum[..cfg.skip_dim]
-            .iter()
-            .zip(&oh.weights[..cfg.skip_dim])
-            .map(|(&a, &w)| i32::from(a) * i32::from(w))
-            .sum();
-        let mut pacc = 0i32;
-        let slot_pw = cfg.slot_pw();
-        for (j, &w) in oh.weights[cfg.skip_dim..cfg.skip_dim + slot_pw]
-            .iter()
-            .enumerate()
-        {
-            let s: i32 = pw.iter().map(|dir| i32::from(dir[j])).sum();
-            pacc += s * i32::from(w);
-        }
-        let gacc: i32 = g
-            .iter()
-            .zip(&oh.weights[cfg.skip_dim + slot_pw..cfg.skip_dim + slot_pw + PEN_GLOBALS])
-            .map(|(&gv, &w)| ((i32::from(gv) * 1024 + 63) / 127) * i32::from(w))
-            .sum();
-        ((sacc + 512) >> 10) + ((pacc + 1024) >> 11) + ((gacc + 4096) >> 13) + oh.bias
-    }
 }
 
 #[cfg(test)]
@@ -1659,8 +1387,7 @@ mod tests {
             let heads: Vec<Vec<f32>> = (0..PHASE_COUNT)
                 .map(|_| (0..hlen).map(|_| next_f() * 2.0).collect())
                 .collect();
-            let net = PureNnueNetwork::from_f32(cfg, &emb, &heads, EndgameOrderingHead::default())
-                .unwrap();
+            let net = PureNnueNetwork::from_f32(cfg, &emb, &heads).unwrap();
 
             let mut buf = Vec::new();
             net.write(&mut buf).unwrap();
@@ -1766,9 +1493,7 @@ mod tests {
             let heads: Vec<Vec<f32>> = (0..PHASE_COUNT)
                 .map(|_| vec![0.0f32; cfg.head_len()])
                 .collect();
-            let mut net =
-                PureNnueNetwork::from_f32(cfg, &emb, &heads, EndgameOrderingHead::default())
-                    .unwrap();
+            let mut net = PureNnueNetwork::from_f32(cfg, &emb, &heads).unwrap();
             net.set_ord16(Some(ord16));
             let mut buf = Vec::new();
             net.write(&mut buf).unwrap();

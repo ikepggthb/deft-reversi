@@ -234,8 +234,8 @@ fn configuration_is_validated() {
 #[test]
 fn parallel_matches_serial_at_fixed_depth() {
     let board = Board::new();
-    let serial = engine(1).search(board, &depth(10)).unwrap();
-    let parallel = engine(4).search(board, &depth(10)).unwrap();
+    let serial = engine(1).search(board, &depth(12)).unwrap();
+    let parallel = engine(4).search(board, &depth(12)).unwrap();
     assert_eq!(serial.score, parallel.score);
     assert_eq!(parallel.stop_reason, StopReason::Completed);
     // On a fresh pool this position offers enough work for at least one helper

@@ -1127,7 +1127,8 @@ impl Engine {
     pub fn write_analysis_settings(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
         out.write_all(b"deft-search-semantics")?;
         out.write_all(&SEARCH_SEMANTICS_REVISION.to_le_bytes())?;
-        out.write_all(&[u8::from(cfg!(feature = "endgame-pattern-ordering"))])?;
+        // 旧 `endgame-pattern-ordering` フィーチャー有無フラグとの `.dbook` ハッシュ互換のため固定 0 を書き出します。
+        out.write_all(&[0u8])?;
         for rule in self.calibration.iter().flatten() {
             out.write_all(&[
                 u8::from(rule.exact),

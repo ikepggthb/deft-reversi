@@ -92,18 +92,11 @@ impl Context {
         let leaf_max = self.exact_leaf_max();
         let pc_min = self.active_endgame_probcut_min();
         if exact && empties <= leaf_max && (!self.is_selective() || empties < pc_min) {
-            #[cfg(not(feature = "endgame-pattern-ordering"))]
             if empties == leaf_max
                 && (leaf_max > super::endgame::LOCAL_END_MAX || self.abdada.active)
                 && !self.node_limited
             {
                 return self.nws_leaf_boundary_exact(board, alpha, spec, empties);
-            }
-            #[cfg(feature = "endgame-pattern-ordering")]
-            if empties == super::endgame::LOCAL_END_MAX
-                && let Some(st) = state
-            {
-                self.end_ordering[1] = Some((board, *st));
             }
             return self.tail_score_entered(board, alpha, beta);
         }
@@ -137,7 +130,6 @@ impl Context {
             return self.nws_12_selective(board, state, alpha, spec, cut_node);
         }
 
-        #[cfg(not(feature = "endgame-pattern-ordering"))]
         if exact
             && leaf_max == super::endgame::LOCAL_END_MAX
             && empties == super::endgame::LOCAL_END_MAX + 1

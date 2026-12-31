@@ -149,12 +149,6 @@ CLIの `solve` がOBFの盤面64文字と手番X/Oを読み、結果・ノード
 
 7〜13マスのゼロ窓探索は、相手の着手可能数（隅を2倍）、自分の隅の確定石、升の価値、四分割パリティの順で手を並べる（Edaxの軽量手順付けから潜在合法手を除いたもの）。評価特徴の差分更新は升ごとの差分ベクトルの加算で行う。5〜6マスのゼロ窓探索でも、7〜13マス・4マスと同じ閾値で安定石カットを行い、8近傍に他の空きがない升を先に探索する。局所TTは各層1024スロット。14マスのゼロ窓節点では、局所TTにしか保存されない13マスの子について主TTのETCを省く。安定石判定はカットに必要な安定石数が確定した時点で伝播を打ち切り、辺の安定石表はコンパイル時に生成する。[Edax・Egaroucidとの差の調査](https://github.com/ikepggthb/deft-reversi-notes/blob/main/endgame/2026-10-28-engine-gap/README.md)と[続き](https://github.com/ikepggthb/deft-reversi-notes/blob/main/endgame/2026-10-28-edax-gap/README.md)に、空き数別の節点分布、各試作の単独比較、採用・保留の理由と測定条件を記録した。
 
-`--features endgame-pattern-ordering` は、残り11〜13マスのゼロ窓探索にパターン評価を追加する実験用機能。7〜10マスは合法手数とparityによる軽い手順付けを使う。既存モデルの44パターンを使い、特徴量を差分更新し、候補評価では子の片側の特徴量だけを計算する。終盤手順付け専用に学習した係数ではなく、既定では無効。比較と試作の経緯は[測定レポート](https://github.com/ikepggthb/deft-reversi-notes/blob/main/endgame/2026-10-27-endgame-implementation/README.md)を参照。
-
-```sh
-RUSTFLAGS="-Ctarget-cpu=native" cargo build --locked --release -p deft-reversi-cli --features endgame-pattern-ordering
-```
-
 現deft・Edax・Egaroucidの通常SIMD版／AVX-512版を、FFO40〜49・1コア・主TT約839万項目で比較した。[3エンジンの比較](https://github.com/ikepggthb/deft-reversi-notes/blob/main/engine-comparison/2026-10-27-three-engines/README.md)に8周分の時間、局面別の差、評価データ・ハッシュ・計時条件を記録した。
 
 ## 対象外と制約

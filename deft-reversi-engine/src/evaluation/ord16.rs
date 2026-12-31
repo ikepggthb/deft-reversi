@@ -10,7 +10,7 @@
 //!   `3..=16` = 対象フェーズ範囲（`phase_start..phase_start + num_phases`）を均等分割
 
 use super::{
-    FEATURE_COUNT, HugeSlice, NN_OFFSETS, NN_WEIGHT_COUNT, PHASE_COUNT, pen::PEN_GLOBALS, simd,
+    FEATURE_COUNT, HugeSlice, NN_OFFSETS, NN_WEIGHT_COUNT, PEN_GLOBALS, PHASE_COUNT, simd,
 };
 use std::{
     io::{self, Read, Write},

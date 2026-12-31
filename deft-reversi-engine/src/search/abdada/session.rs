@@ -306,7 +306,6 @@ impl Default for AbdadaState {
 }
 
 impl AbdadaState {
-    #[cfg(not(feature = "endgame-pattern-ordering"))]
     #[inline(always)]
     pub(in crate::search) fn epoch_ref(&self) -> &AtomicU64 {
         debug_assert!(self.active && !self.epoch_ptr.is_null());

@@ -719,8 +719,9 @@ fn weight_fingerprint_and_player_engine_replacement_are_checked() {
     let mut player = BookPlayer::new(&first, Some(book), compat_policy(), 1).unwrap();
     let mut bytes = Vec::new();
     PatternModel::zero().write_to(&mut bytes).unwrap();
+    // 末尾 4 バイトは `ZERO` タグのため、直前のフェーズ 59 の bias (i16) を書き換えて別重みモデルを作る。
     let n = bytes.len();
-    bytes[n - 2..].copy_from_slice(&128i16.to_le_bytes());
+    bytes[n - 6..n - 4].copy_from_slice(&128i16.to_le_bytes());
     let second = Engine::new(
         Model::from_bytes(&bytes).unwrap(),
         EngineOptions::default().tt_mib(1),

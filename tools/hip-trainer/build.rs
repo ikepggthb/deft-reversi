@@ -21,7 +21,6 @@ fn compile_hip(hipcc: &str, hip_arch: &str, src: &PathBuf, lib: &PathBuf) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=m3_hip.hip");
     println!("cargo:rerun-if-changed=pure_nnue.hip");
     println!("cargo:rerun-if-env-changed=HIP_ARCH");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
@@ -43,19 +42,12 @@ fn main() {
     compile_hip(
         &hipcc,
         &hip_arch,
-        &manifest_dir.join("m3_hip.hip"),
-        &out_dir.join("libm3_hip.so"),
-    );
-    compile_hip(
-        &hipcc,
-        &hip_arch,
         &manifest_dir.join("pure_nnue.hip"),
         &out_dir.join("libpure_nnue.so"),
     );
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-search=native={rocm_path}/lib");
-    println!("cargo:rustc-link-lib=dylib=m3_hip");
     println!("cargo:rustc-link-lib=dylib=pure_nnue");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out_dir.display());
     println!("cargo:rustc-link-arg=-Wl,-rpath,{rocm_path}/lib");

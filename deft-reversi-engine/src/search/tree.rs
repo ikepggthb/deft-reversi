@@ -49,8 +49,6 @@ impl Context {
             stats: SearchStats::default(),
             end_cache: EndgameCache::default(),
             abdada: abdada::AbdadaState::default(),
-            #[cfg(feature = "endgame-pattern-ordering")]
-            end_ordering: [None; 5],
         }
     }
     /// 現在のステージでスレッドローカル終盤ソルバが担当する最大空きマス数を返します。
@@ -286,7 +284,7 @@ impl Context {
         {
             let selective = self.is_selective();
             let direct_pre = !selective || leaf_max + 1 < self.active_endgame_probcut_min();
-            return !direct_pre || cfg!(feature = "endgame-pattern-ordering");
+            return !direct_pre;
         }
         true
     }

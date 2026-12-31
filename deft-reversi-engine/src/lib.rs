@@ -67,12 +67,8 @@ pub use worker::{EngineWorker, SearchHandle};
 pub use {
     evaluation::{
         FEATURE_COUNT, Features, MOBILITY_WEIGHT_COUNT, NN_FEATURE_COUNT, NN_PATTERN_COUNT,
-        NN_WEIGHT_COUNT, PATTERN_COUNT, PATTERN_WEIGHT_COUNT, PEN_DIM, PEN_GLOBALS, PEN_HIDDEN,
-        PEN_INPUTS, PHASE_COUNT, PatternModel, PatternPhase, PenPhase, global_inputs,
-        globals11::EndgameOrderingHead,
-        mirror_weights, nn_table_sizes,
-        oriented::{OrientedArchitecture, OrientedNetwork},
-        pattern_table_sizes,
+        NN_WEIGHT_COUNT, PATTERN_COUNT, PATTERN_WEIGHT_COUNT, PEN_GLOBALS, PHASE_COUNT,
+        PatternModel, global_inputs, mirror_weights, nn_table_sizes, pattern_table_sizes,
         pure_nnue::{
             EndgameOrd16, OPN4_ORD16_DIM, OPN4_ORD16_HEAD_LEN, OPN4_ORD16_PHASE_START,
             OPN4_ORD16_PHASES, OPN4_SECOND, OPN4_STATES, PureNnueConfig, PureNnueNetwork,

@@ -177,8 +177,6 @@ pub(super) struct Context {
     pub(super) node_limited: bool,
     /// ムーブオーダリング専用 MPC 探索中の一時的な選択率品質上書き（0 なら `runtime.quality` を使用）。
     pub(super) quality_override: u8,
-    #[cfg(feature = "endgame-pattern-ordering")]
-    pub(super) end_ordering: [Option<(Board, EvalState)>; 5],
 }
 impl Drop for Context {
     fn drop(&mut self) {

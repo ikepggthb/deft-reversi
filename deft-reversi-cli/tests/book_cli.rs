@@ -26,10 +26,10 @@ fn text(p: &Path) -> &str {
 #[test]
 fn cli_generation_resume_export_extend_and_retarget() {
     let version = success(&["--version"]);
-    assert!(String::from_utf8_lossy(&version.stdout).contains(&format!(
-        "endgame_pattern_ordering={}",
-        cfg!(feature = "endgame-pattern-ordering")
-    )));
+    assert!(
+        String::from_utf8_lossy(&version.stdout)
+            .contains(&format!("search_revision={}", SEARCH_SEMANTICS_REVISION))
+    );
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -295,8 +295,9 @@ fn cli_generation_resume_export_extend_and_retarget() {
         .status
         .success()
     );
+    // 末尾 4 バイトは `ZERO` タグのため、直前のフェーズ 59 の bias (i16) を書き換えて別重みモデルを作る。
     let n = bytes.len();
-    bytes[n - 2..].copy_from_slice(&128i16.to_le_bytes());
+    bytes[n - 6..n - 4].copy_from_slice(&128i16.to_le_bytes());
     std::fs::write(&model, &bytes).unwrap();
     success(&[
         "reanalyze",

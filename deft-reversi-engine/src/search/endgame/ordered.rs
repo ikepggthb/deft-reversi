@@ -5,15 +5,10 @@
 //! - `endgame_ordering` の重みと隅の確定石の数え方は、[Edax](https://github.com/abulmo/edax-reversi)（Richard Delorme・奥原俊彦、GPL-3.0）の `move.c`（高速な終盤の着手順序と `get_corner_stability`）に基づいています。
 //! - 生成・ETC・評価を分離した未初期化固定長リスト（`SmallMoveList`）と空き 12 マス限定の Deep キャッシュ ETC は、
 //!   [Neural Reversi](https://github.com/natsutteatsuiyone/neural-reversi)（GPL-3.0-or-later）の `search/endgame.rs`・`small_move_list.rs` に基づいています。
-#[cfg(feature = "endgame-pattern-ordering")]
-use super::EvalState;
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 use super::local_tt::EndgameCache;
 use super::local_tt::board_hash;
 use super::parity::Empties;
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 use super::parity::without_presorted;
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 use super::shallow::shallow_fast;
 use super::{Aborted, Board, Context, LOCAL_END_MAX, MAX_LOCAL_END};
 use crate::board::CORNERS;
@@ -47,7 +42,6 @@ impl E12EvalHints {
         }
     }
 
-    #[cfg(not(feature = "endgame-pattern-ordering"))]
     #[inline(always)]
     fn score_of(&self, sq: u8) -> Option<i32> {
         let len = usize::from(self.len);
@@ -60,19 +54,16 @@ impl E12EvalHints {
     }
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(always)]
 fn pack_alpha_empties(alpha: i32, n_empties: u8) -> u64 {
     u64::from(alpha as u32) | (u64::from(n_empties) << 32)
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(always)]
 fn unpack_alpha(alpha_n: u64) -> i32 {
     alpha_n as u32 as i32
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(always)]
 fn unpack_empties(alpha_n: u64) -> u8 {
     (alpha_n >> 32) as u8
@@ -80,7 +71,6 @@ fn unpack_empties(alpha_n: u64) -> u8 {
 
 /// `ordered_fast_high` のキャッシュ参照と停止検査を 1 本のポインタへ束ね、
 /// System V ABI の 6 整数レジスタ以内に収めるための環境構造体です。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 struct LeafEnv<'a, S> {
     cache: &'a mut EndgameCache,
     stop: &'a S,
@@ -88,7 +78,6 @@ struct LeafEnv<'a, S> {
 
 /// 空き 12 マスの選択的探索入口専用：`d=1` ProbCut で評価済みのスコアをオーダリングに再利用します。
 /// 子ノード（空き 11 マス以下）は既存の `ordered_fast` をそのまま呼ぶため、完全読みカーネルへの影響はゼロです。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::search) fn ordered_fast_with_hints<S: FastStop>(
     board: Board,
@@ -106,7 +95,6 @@ pub(in crate::search) fn ordered_fast_with_hints<S: FastStop>(
     score
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 fn ordered_fast_with_hints_inner<S: FastStop>(
     board: Board,
     alpha: i32,
@@ -240,15 +228,12 @@ fn ordered_fast_with_hints_inner<S: FastStop>(
 
 /// 並列探索でのエポック終了・停止要求を `ordered_fast` 内で軽量検査するためのトレイトです。
 /// 1 スレッド時（[`NeverStop`]）はコンパイル時に完全消去されます。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) trait FastStop {
     fn stopped(&self) -> bool;
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) struct NeverStop;
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 impl FastStop for NeverStop {
     #[inline(always)]
     fn stopped(&self) -> bool {
@@ -257,14 +242,12 @@ impl FastStop for NeverStop {
 }
 
 /// ABDADA 探索中の外部停止要求またはエポック終了を検知する共通 [`FastStop`] 実装です。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) struct AbdadaStop<'a> {
     pub(in crate::search) reason: &'a std::sync::atomic::AtomicU8,
     pub(in crate::search) epoch: &'a std::sync::atomic::AtomicU64,
     pub(in crate::search) bound: u64,
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 impl FastStop for AbdadaStop<'_> {
     #[inline(always)]
     fn stopped(&self) -> bool {
@@ -275,7 +258,6 @@ impl FastStop for AbdadaStop<'_> {
 
 /// ノード上限・分割カットなしの空き 7〜15 マス高速 Null-Window 探索です。
 /// `Result`・`Context` 参照・統計カウンタ更新を省き、直接 `i32` を返します。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) fn ordered_fast(
     board: Board,
     alpha: i32,
@@ -290,17 +272,14 @@ pub(in crate::search) fn ordered_fast(
 /// 高速終盤探索が中断（停止要求・エポック終了・YBWC カット）で早期終了したときに返すセンチネル値です。
 /// オセロの有効な石差（`-64..=64`）の範囲外であり、パス等による符号反転（`-ABORTED_SCORE = +127`）後も
 /// 範囲外のまま維持されるため、正当な引き分け（`0`）と誤認されません。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 const ABORTED_SCORE: i32 = -127;
 
 /// 高速終盤探索の戻り値が中断センチネルかどうかを返します。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(always)]
 pub(in crate::search) fn is_aborted_score(score: i32) -> bool {
     score.abs() > 64
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
     board: Board,
     alpha: i32,
@@ -339,7 +318,6 @@ pub(in crate::search) fn ordered_fast_stop<S: FastStop>(
 /// - 2 パス（`SmallMoveList::generate` → `get_moves` + オーダリング）を維持して AVX2 YMM スピルを防ぎます。
 /// - `FastStop` を排除して単一実体に保ち、`e >= 11` ETC や `e >= 12` 停止判定の分岐を省きます。
 /// - 引数を 6 整数レジスタ（`board(2), alpha_n, moves, presorted, cache`）に収め、再帰時のスタック退避をゼロにします。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(never)]
 fn ordered_fast_low(
     board: Board,
@@ -470,7 +448,6 @@ fn ordered_fast_low(
     best
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn search_ordered_child_low(
@@ -494,7 +471,6 @@ fn search_ordered_child_low(
 
 /// 空き 11〜15 マス専用の 6 整数レジスタ ABI カーネルです（ETC・停止検査付き）。
 /// 空き 10 マスへ降りた瞬間に非ジェネリックの [`ordered_fast_low`] へ切り替えます。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(never)]
 fn ordered_fast_high<S: FastStop>(
     board: Board,
@@ -658,7 +634,6 @@ fn ordered_fast_high<S: FastStop>(
 /// 共有 TT 境界ノード（空き 12〜15 マス）向けの高速 Null-Window 探索です。
 /// 共有 TT の最善手 `tt_move` があれば候補リスト生成前に最優先で試し、
 /// ベータカットを起こした手（なければ `64`）を `(score, best_sq)` で返します。
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
     board: Board,
@@ -677,7 +652,6 @@ pub(in crate::search) fn ordered_fast_boundary<S: FastStop>(
     res
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(never)]
 fn ordered_fast_boundary_inner<S: FastStop>(
     board: Board,
@@ -880,7 +854,6 @@ fn ordered_fast_boundary_inner<S: FastStop>(
     (best, best_sq)
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(always)]
 fn search_ordered_child_high<S: FastStop>(
     action: EndMove,
@@ -910,7 +883,6 @@ fn search_ordered_child_high<S: FastStop>(
     }
 }
 
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 #[inline(always)]
 fn search_child_dispatch<S: FastStop>(
     child: Board,
@@ -1040,47 +1012,16 @@ impl Context {
             }
         }
 
-        #[cfg(feature = "endgame-pattern-ordering")]
-        let ordering_state = if n_empties >= 11 {
-            Some(self.end_ordering_state(board))
-        } else {
-            None
-        };
-
         self.count_work(list.len as u64)?;
         for mv in list.as_mut_slice() {
             let next_moves = mv.child.get_moves();
             mv.next_moves = next_moves;
-            #[cfg(feature = "endgame-pattern-ordering")]
-            {
-                if let Some(state) = ordering_state {
-                    let bit = 1u64 << mv.square;
-                    let flips = board.flip_mask(bit);
-                    self.stats.evaluations += 1;
-                    let value = self
-                        .runtime
-                        .model
-                        .end_ordering_child_value(mv.child, &state, bit, flips);
-                    let mobility = next_moves.count_ones() + (next_moves & CORNERS).count_ones();
-                    mv.ordering = -(mobility as i32) * 40 - value * 12;
-                    continue;
-                }
-            }
             mv.ordering = endgame_ordering(mv.child, next_moves, 1u64 << mv.square);
         }
 
         let mut best = -65;
         for from in 0..list.len {
             let action = list.take_best(from);
-            #[cfg(feature = "endgame-pattern-ordering")]
-            if n_empties >= 12
-                && let Some(state) = ordering_state
-            {
-                let bit = 1u64 << action.square;
-                let flips = board.flip_mask(bit);
-                self.end_ordering[usize::from(n_empties - 12)] =
-                    Some((action.child, state.played(bit, flips)));
-            }
             let next_empties = empties.without(usize::from(action.square));
             self.enter()?;
             let score = if n_empties == 7 {
@@ -1102,19 +1043,6 @@ impl Context {
             .deep
             .store(slot, board, n_empties, alpha, best);
         Ok(best)
-    }
-
-    #[cfg(feature = "endgame-pattern-ordering")]
-    fn end_ordering_state(&mut self, board: Board) -> EvalState {
-        let slot = &mut self.end_ordering[usize::from(board.empty_count() - 11)];
-        if let Some((cached, state)) = *slot
-            && cached == board
-        {
-            return state;
-        }
-        let state = EvalState::from_board(board);
-        *slot = Some((board, state));
-        state
     }
 }
 
@@ -1221,7 +1149,6 @@ impl<const CAP: usize> SmallMoveList<CAP> {
     /// 全候補手の合法手マスクと高速終盤オーダリングスコアを計算し、評価した候補手数をノード数へ計上します。
     /// 同じ相手合法手数帯では孤立 1 空きマス（周囲 8 マスに他の空きがない手止まり確定マス）を
     /// `+4096`（合法手数 1 段階 `16384` 未満・隅確定辺石 2 段分）だけ優先します。
-    #[cfg(not(feature = "endgame-pattern-ordering"))]
     #[inline(always)]
     fn evaluate_moves(&mut self, empty: u64, nodes: &mut u64) {
         let isolated = super::shallow::isolated_empties(empty);

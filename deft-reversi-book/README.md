@@ -21,7 +21,7 @@ cargo test --locked -p deft_reversi_book
 cargo doc --locked -p deft_reversi_book --all-features --no-deps --document-private-items
 ```
 
-CLIがBook操作とCtrl-Cを扱う。`endgame-pattern-ordering` はエンジン側の同名featureを有効にする。
+CLIがBook操作とCtrl-Cを扱う。
 
 [実装API](docs/architecture.md) と [保存形式・互換性](docs/compatibility.md) を参照。分離前の `.dbook` / `.dbook-work` を読込可能。モデル・校正・探索仕様の識別情報が異なる推定は、明示的な再解析を必要とする。
 

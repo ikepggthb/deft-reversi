@@ -1,6 +1,6 @@
 use clap::{Parser, ValueEnum};
 use deft_reversi_engine::{
-    Board, EndgameOrd16, EndgameOrderingHead, MOBILITY_WEIGHT_COUNT, Model, OPN4_ORD16_DIM,
+    Board, EndgameOrd16, MOBILITY_WEIGHT_COUNT, Model, OPN4_ORD16_DIM,
     OPN4_ORD16_PHASE_START, OPN4_STATES, PHASE_COUNT, PatternModel, PureNnueConfig,
     PureNnueNetwork, opn4_ord16_head_len_ext,
 };
@@ -231,9 +231,6 @@ struct Args {
     /// Write an initialized dummy model.dpr2 for CPU NPS benchmarking without GPU training.
     #[arg(long)]
     export_dummy: bool,
-    /// Skip GPU training and only fit/export Ord-1/2/3 heads onto an existing model.dpr2.
-    #[arg(long)]
-    fit_ordering_only: Option<PathBuf>,
     /// Optional warm-start OPN4 `.dpr2` checkpoint (for Stage-2 fine-tuning after pretraining).
     #[arg(long)]
     init_from: Option<PathBuf>,
@@ -387,47 +384,6 @@ fn mobility_targets(weights: &[f32], seen: &[u32], shrink: f32) -> [f32; MOBILIT
     std::array::from_fn(|i| (intercept + slope * (i as f64 - 64.0)) as f32)
 }
 
-fn fit_ridge(x_rows: &[Vec<f64>], y: &[f64], lambda: f64) -> Vec<f64> {
-    let n = x_rows.len();
-    let d = x_rows[0].len() + 1;
-    let mut a = vec![vec![0.0f64; d + 1]; d];
-    for r in 0..n {
-        let xr = &x_rows[r];
-        let yr = y[r];
-        for i in 0..d {
-            let xi = if i + 1 < d { xr[i] } else { 1.0 };
-            a[i][d] += xi * yr;
-            for j in i..d {
-                let xj = if j + 1 < d { xr[j] } else { 1.0 };
-                a[i][j] += xi * xj;
-            }
-        }
-    }
-    for i in 0..d {
-        for j in 0..i { a[i][j] = a[j][i]; }
-        a[i][i] += if i + 1 < d { lambda } else { 1e-9 };
-    }
-    for col in 0..d {
-        let mut piv = col;
-        let mut mv = a[col][col].abs();
-        for r in (col + 1)..d {
-            if a[r][col].abs() > mv { mv = a[r][col].abs(); piv = r; }
-        }
-        a.swap(col, piv);
-        let diag = a[col][col];
-        if diag.abs() < 1e-12 { continue; }
-        for j in col..=d { a[col][j] /= diag; }
-        for r in 0..d {
-            if r == col { continue; }
-            let f = a[r][col];
-            if f != 0.0 {
-                for j in col..=d { a[r][j] -= f * a[col][j]; }
-            }
-        }
-    }
-    (0..d).map(|i| a[i][d]).collect()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_exported_model(
     cfg: PureNnueConfig,
@@ -493,7 +449,7 @@ fn build_exported_model(
     }
 
     let make_model = |emb: &[f32], hs: &[Vec<f32>], mob: &[[i16; 128]], bias: &[i16]| -> Model {
-        let net = PureNnueNetwork::from_f32(cfg, emb, hs, EndgameOrderingHead::default()).unwrap();
+        let net = PureNnueNetwork::from_f32(cfg, emb, hs).unwrap();
         let pm = PatternModel::from_pure_nnue(mob, bias, net).unwrap();
         Model::from_pattern(pm)
     };
@@ -665,91 +621,13 @@ fn eval_buckets(model: &Model, vb: &[Vec<(Board, i8)>]) -> Vec<(f64, f64, usize)
         .collect()
 }
 
-fn fit_and_write_ordering_variants(base_model: &Model, data: &Path, out_dir: &Path) {
-    let pat = base_model.pattern();
-    let net = pat.pure_nnue().expect("expected OPN4 model");
-    let cfg = net.config();
-    let mut buf = Vec::new();
-    let mut tr_boards: Vec<(Board, usize, f64)> = Vec::new();
-    let mut te_boards: Vec<(Board, usize, f64)> = Vec::new();
-    for stones in [50u8, 51u8] {
-        let tr_p = rd_path(data, stones, "train");
-        let te_p = rd_path(data, stones, "test");
-        if !tr_p.exists() || !te_p.exists() { continue; }
-        let phase = (stones - 4) as usize;
-        let mut f_tr = File::open(&tr_p).unwrap();
-        let mut f_te = File::open(&te_p).unwrap();
-        let n_tr = 25_000.min(rd_count(&tr_p) as usize);
-        let n_te = 15_000.min(rd_count(&te_p) as usize);
-        for r in rd_read_slice(&mut f_tr, 0, n_tr, &mut buf) {
-            if let Some(b) = Board::from_bits(r.player, r.opponent) {
-                tr_boards.push((b, phase, f64::from(r.value)));
-            }
-        }
-        for r in rd_read_slice(&mut f_te, 0, n_te, &mut buf) {
-            if let Some(b) = Board::from_bits(r.player, r.opponent) {
-                te_boards.push((b, phase, f64::from(r.value)));
-            }
-        }
-    }
-    if tr_boards.is_empty() || te_boards.is_empty() { return; }
-
-    let (_, mob_f32, bias_f32) = pat.export_linear_f32();
-    let base_of = |b: &Board, phase: usize| -> (u32, u32, f64) {
-        let my_m = b.legal_moves().len() as u32;
-        let opp_m = Board::from_bits(b.opponent_bits(), b.player_bits()).unwrap().legal_moves().len() as u32;
-        let mob_idx = 64 + my_m as usize - opp_m as usize;
-        let base = f64::from(bias_f32[phase]) + f64::from(mob_f32[phase * MOBILITY_WEIGHT_COUNT + mob_idx]);
-        (my_m, opp_m, base)
-    };
-    let full_mae = te_boards.iter().map(|&(b, _, t)| (f64::from(pat.evaluate_f32(&b)) - t).abs()).sum::<f64>()
-        / te_boards.len() as f64;
-    eprintln!("Endgame e13-14 (phases 46..=47) ordering head fitting (Full MAE = {full_mae:.4}):");
-
-    let modes: &[u8] = if cfg.skip_dim == 8 { &[1, 2, 3] } else { &[2, 3] };
-    for &mode in modes {
-        let mut x_tr = Vec::with_capacity(tr_boards.len());
-        let mut y_tr = Vec::with_capacity(tr_boards.len());
-        for &(b, phase, t) in &tr_boards {
-            let (_, _, base) = base_of(&b, phase);
-            x_tr.push(net.extract_ord_features(phase, &b, mode));
-            y_tr.push(t - base);
-        }
-        let w = fit_ridge(&x_tr, &y_tr, 10.0);
-        let d = w.len() - 1;
-        let w_f32: Vec<f32> = w[..d].iter().map(|&v| v as f32).collect();
-        let oh = EndgameOrderingHead::from_f32(mode, &w_f32, w[d] as f32);
-        let pat_m = pat.clone().with_ordering_head(oh);
-
-        let mut mae_s = 0.0f64;
-        let sizes = deft_reversi_engine::pattern_table_sizes();
-        for &(b, phase, t) in &te_boards {
-            let (my_m, opp_m, base) = base_of(&b, phase);
-            let feats = deft_reversi_engine::Features::of(&b);
-            let mut idx = [0u16; 56];
-            let mut off = 0u32;
-            for p in 0..14 {
-                for r in 0..4 { idx[p * 4 + r] = (feats.patterns[p * 4 + r] - off) as u16; }
-                off += sizes[p] as u32;
-            }
-            let raw = pat_m.pure_nnue().unwrap().evaluate_ordering(phase, &b, &idx, my_m, opp_m);
-            let pred = (base + raw as f64 / 128.0).clamp(-64.0, 64.0);
-            mae_s += (pred - t).abs();
-        }
-        eprintln!("  Ord-{mode} (dim={d}) e13-14 test MAE = {:.4}", mae_s / te_boards.len() as f64);
-        let mut bytes = Vec::new();
-        Model::from_pattern(pat_m).write_to(&mut bytes).unwrap();
-        fs::write(out_dir.join(format!("model_ord{mode}.dpr2")), &bytes).unwrap();
-    }
-}
-
 fn train_ord16_mode(args: &Args, base_path: &Path) {
     let data_dir = args.data.as_ref().expect("--data is required for --train-ord16");
     let base_bytes = fs::read(base_path).expect("read --train-ord16 base model");
     let base_model = Model::from_bytes(&base_bytes).expect("parse --train-ord16 base model");
     let base_pat = base_model.pattern();
     assert!(base_pat.pure_nnue().is_some(), "--train-ord16 base model must be OPN4");
-    let (_, mob_f32, bias_f32) = base_pat.export_linear_f32();
+    let (mob_f32, bias_f32) = base_pat.export_phase_meta_f32();
 
     let ord_w2 = args.ord16_w2;
     let ord_pw = args.ord16_pairwise;
@@ -1273,21 +1151,13 @@ fn main() {
         .with_parity_buckets(args.parity_buckets);
     cfg.validate().expect("invalid OPN4 config");
 
-    if let Some(model_path) = &args.fit_ordering_only {
-        let data = args.data.as_ref().expect("--data required for --fit-ordering-only");
-        let bytes = fs::read(model_path).expect("read model");
-        let base_model = Model::from_bytes(&bytes).expect("parse model");
-        fit_and_write_ordering_variants(&base_model, data, &args.out_dir);
-        return;
-    }
-
     if args.export_dummy {
         let (emb, heads_flat) = init_weights(cfg, args.seed);
         let hlen = cfg.head_len();
         let heads: Vec<Vec<f32>> = (0..PHASE_COUNT).map(|p| heads_flat[p * hlen..(p + 1) * hlen].to_vec()).collect();
         let mob = vec![[0i16; 128]; PHASE_COUNT];
         let bias = vec![0i16; PHASE_COUNT];
-        let net = PureNnueNetwork::from_f32(cfg, &emb, &heads, EndgameOrderingHead::default()).unwrap();
+        let net = PureNnueNetwork::from_f32(cfg, &emb, &heads).unwrap();
         let model = Model::from_pattern(PatternModel::from_pure_nnue(&mob, &bias, net).unwrap());
         let mut bytes = Vec::new();
         model.write_to(&mut bytes).unwrap();
@@ -1579,7 +1449,7 @@ fn main() {
     for b in 0..args.buckets {
         m_emb.extend_from_slice(&best_emb[b]);
     }
-    let best_net = PureNnueNetwork::from_f32(cfg, &m_emb, &best_heads, EndgameOrderingHead::default()).unwrap();
+    let best_net = PureNnueNetwork::from_f32(cfg, &m_emb, &best_heads).unwrap();
     let best_model = Model::from_pattern(PatternModel::from_pure_nnue(&best_mob, &best_bias, best_net).unwrap());
     let mut bytes = Vec::new();
     best_model.write_to(&mut bytes).unwrap();
@@ -1591,6 +1461,5 @@ fn main() {
     );
     let reloaded = Model::from_bytes(&bytes).expect("OPN4 round-trip failed");
     assert_eq!(reloaded.pattern().evaluate(&Board::new()), best_model.pattern().evaluate(&Board::new()));
-    fit_and_write_ordering_variants(&best_model, data_dir, &best_dir);
     unsafe { pure_nnue_destroy(st); }
 }

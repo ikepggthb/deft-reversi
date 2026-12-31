@@ -40,8 +40,8 @@ fn engine(threads: usize) -> Engine {
 fn biased_engine() -> Engine {
     // A real, self-contained evaluator. Its tempo term makes different search
     // horizons disagree without invented evidence or an external model file.
-    let phase = PatternPhase::from_flat(vec![0; PATTERN_WEIGHT_COUNT], [0; 128], 128).unwrap();
-    let pattern = PatternModel::new(vec![phase; PHASE_COUNT]).unwrap();
+    let pattern =
+        PatternModel::from_phase_meta(&[[0; 128]; PHASE_COUNT], &[128; PHASE_COUNT]).unwrap();
     Engine::new(
         Model::from_pattern(pattern),
         EngineOptions::default().tt_mib(4),

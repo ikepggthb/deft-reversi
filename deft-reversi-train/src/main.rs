@@ -1,8 +1,8 @@
-//! リバーシエンジンの評価関数モデルおよび ProbCut（MPC）パラメータを学習・評価・変換する CLI バイナリ。
+//! リバーシエンジンのデータセット構築・評価・ProbCut（MPC）較正を行う CLI バイナリ。
 //!
 //! 棋譜や局面テキストから学習用データセット（`.rd`）を作成する `convert`、
-//! 盤面パターン重みや補助ニューラルネットを学習する `train`、
-//! チェックポイントからモデルを書き出す `export`、モデルの精度を比較する `eval`、
+//! 序盤展開・自己対局データ生成・データセット構築を行う `generate-opening` / `generate-selfplay` / `build-dataset`、
+//! モデルの精度を比較する `eval`、
 //! 枝刈り用の ProbCut パラメータを調整する `mpc`、
 //! 局面依存 MPC 倍率モデル（`.sm1`）の教師データを生成・学習する `sm-datagen` / `sm-train`、
 //! モデルと校正パラメータを 1 ファイルにまとめる `pack` の各サブコマンドを提供します。
@@ -10,14 +10,9 @@
 mod convert;
 mod datagen;
 mod eval;
-mod model;
 mod mpc;
-mod oriented;
-mod pen;
-mod phase;
 mod rd;
 mod sigma_mult;
-mod train;
 
 use clap::{Parser, Subcommand};
 use std::{error::Error, str::FromStr, sync::Mutex};
@@ -40,12 +35,6 @@ struct Cli {
 enum Command {
     /// 棋譜または局面テキストから `.rd` データセットを作成する。
     Convert(convert::ConvertArgs),
-    /// 全フェーズを学習してモデルファイルを書き出す。
-    Train(train::TrainArgs),
-    /// 全フェーズ共有の直接埋め込みと、方向共有 PEN ヘッドを共同学習する。
-    TrainOriented(oriented::TrainArgs),
-    /// 学習途中のチェックポイントからモデルファイルを書き出す。
-    Export(train::ExportArgs),
     /// データセットの評価誤差（MAE）を計測してモデル同士を比較する。
     Eval(eval::EvalArgs),
     /// モデルの枝刈り用 ProbCut（MPC）パラメータを調整（校正）する。
@@ -67,9 +56,6 @@ enum Command {
 fn main() {
     let result = match Cli::parse().command {
         Command::Convert(args) => convert::run(args),
-        Command::Train(args) => train::run(args),
-        Command::TrainOriented(args) => oriented::run(args),
-        Command::Export(args) => train::export(&args),
         Command::Eval(args) => eval::run(args),
         Command::Mpc(args) => mpc::run(args),
         Command::SmDatagen(args) => sigma_mult::run_datagen(args),
@@ -164,34 +150,6 @@ fn test_dir(name: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// Positions with `stones` discs from random games, labelled by a simple
-/// function of the board so training has something to fit.
-#[cfg(test)]
-fn test_records(random: &mut impl rand::Rng, stones: u8, n: usize) -> Vec<rd::Record> {
-    use deft_reversi_engine::{Action, Board};
-    let mut records = Vec::new();
-    while records.len() < n {
-        let mut board = Board::new();
-        while 64 - board.empty_count() < stones && !board.is_terminal() {
-            let moves: Vec<_> = board.legal_moves().into_iter().collect();
-            board = if moves.is_empty() {
-                board.play(Action::Pass).unwrap()
-            } else {
-                board
-                    .play(moves[random.gen_range(0..moves.len())].into())
-                    .unwrap()
-            };
-        }
-        if 64 - board.empty_count() == stones {
-            let corners = |b: u64| (b & 0x8100_0000_0000_0081).count_ones() as i8;
-            let value = 2 * (corners(board.player_bits()) - corners(board.opponent_bits()))
-                + board.legal_moves().len() as i8 / 2;
-            records.push(rd::Record { board, value });
-        }
-    }
-    records
 }
 
 #[cfg(test)]

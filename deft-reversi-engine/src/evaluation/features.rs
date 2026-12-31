@@ -73,6 +73,20 @@ pub(super) fn mobility_index(moves: u64, board: &Board) -> usize {
     64 + moves.count_ones() as usize - board.get_opponent_moves().count_ones() as usize
 }
 
+/// 盤面全体入力の個数（自合法手数・相手合法手数・手番側石数の 3 つ）です。
+pub const PEN_GLOBALS: usize = 3;
+
+/// `board` に対する盤面全体入力（0..=127）を `[自合法手数, 相手合法手数, 手番側石数]` 順で返します。
+pub fn global_inputs(board: &Board) -> [u8; PEN_GLOBALS] {
+    let my_moves = board.get_moves().count_ones();
+    let opp_moves = board.get_opponent_moves().count_ones();
+    [
+        (my_moves * 4).min(127) as u8,
+        (opp_moves * 4).min(127) as u8,
+        (board.player_bits().count_ones() * 2).min(127) as u8,
+    ]
+}
+
 /// [`Features`] が索引付けする順で各パターンテーブルのサイズを返します。
 pub fn pattern_table_sizes() -> [usize; PATTERN_COUNT] {
     PATTERN_TABLE_SIZES

@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::board::flip::BoardFlipCtx;
-#[cfg(not(feature = "endgame-pattern-ordering"))]
 use std::mem::MaybeUninit;
 
 impl Context {
@@ -112,7 +111,6 @@ impl Context {
     /// 共有 TT 境界（空き `leaf_max` = 13〜15 マス）の厳密 Null-Window 専用パスです。
     /// まずスレッドローカル Deep キャッシュを確認し、未ヒットなら共有 TT を参照して `tt_move` を
     /// `ordered_fast_boundary` へ引き継ぎます。64 ノード以上のサブツリーのみ共有 TT へ書き戻します。
-    #[cfg(not(feature = "endgame-pattern-ordering"))]
     #[inline(never)]
     pub(super) fn nws_leaf_boundary_exact(
         &mut self,
@@ -212,7 +210,6 @@ impl Context {
 
     /// 空き 13 マス（`LOCAL_END_MAX + 1`）の厳密 Null-Window 融合パスです。
     /// 子盤面生成・ローカル Deep キャッシュ ETC・`ordered_fast` への直接受け渡しを 1 パスで処理します。
-    #[cfg(not(feature = "endgame-pattern-ordering"))]
     #[inline(never)]
     pub(super) fn nws_pre_leaf_exact(
         &mut self,

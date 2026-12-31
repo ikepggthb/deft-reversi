@@ -1,20 +1,15 @@
-//! 局面の静的評価（パターン評価関数・差分特徴更新 [`EvalState`]・補助ニューラルネット）を統合するモジュールです。
+//! 局面の静的評価（パターン特徴量・差分特徴更新 [`EvalState`]・純 NNUE `OPN4` / 終盤軽量 `Ord16`）を統合するモジュールです。
 //!
-//! 盤面を辺や角・斜めなどの「パターン（決まった位置のマス群）」に分解し、各マスを
-//! 空き(0)・相手石(1)・自分石(2) の 3 値で表した 3 進数インデックスで重みテーブルを引きます。
-//! さらに合法手数の差（モビリティ）と、必要に応じて小型ニューラルネットワークの出力を加算して、
+//! 盤面を辺や角・斜めなどの 14 種（4 回転で 56 個）のパターンに分解し、各マスを
+//! 空き(0)・相手石(1)・自分石(2) の 3 値で表した 3 進数インデックスで埋め込み表を引きます。
+//! 60 フェーズごとのモビリティ重み・バイアスと、純 NNUE（`OPN4`、終盤オーダリング時は `EndgameOrd16`）の出力を加算し、
 //! 手番側から見た予想石差を算出します。
 
-#[cfg(feature = "endgame-pattern-ordering")]
-mod end_ordering;
 mod eval_state;
 mod features;
-pub mod globals11;
 mod huge_slice;
 pub mod ord16;
-pub mod oriented;
 mod pattern;
-mod pen;
 pub mod pure_nnue;
 mod simd;
 use crate::Board;
@@ -23,14 +18,12 @@ use pattern::definition::{
     TOTAL_PATTERN_WEIGHTS,
 };
 pub use pattern::definition::{NN_FEATURE_COUNT, NN_PATTERN_COUNT};
-#[allow(unused_imports)]
-pub use pen::{PEN_DIM, PEN_GLOBALS, PEN_HIDDEN, PEN_INPUTS, PenPhase, global_inputs};
 use std::{
     io::{self, Read, Write},
     sync::Arc,
 };
 
-/// 評価に使う線形パターンの種類数（14 種類）です。
+/// 評価に使うパターンの種類数（14 種類）です。
 pub const PATTERN_COUNT: usize = N_PATTERNS;
 /// ゲーム進行度を表すフェーズ数（60：空きマス 60..=1 に対応し、空き 0 マスもフェーズ 59 に丸めます）です。
 pub const PHASE_COUNT: usize = 60;
@@ -40,13 +33,18 @@ pub const PATTERN_WEIGHT_COUNT: usize = TOTAL_PATTERN_WEIGHTS;
 pub const NN_WEIGHT_COUNT: usize = TOTAL_NN_WEIGHTS;
 /// 1 フェーズあたりの着手可能数（モビリティ）重み数です（`64 + 自分の合法手数 - 相手の合法手数` で索引付けします）。
 pub const MOBILITY_WEIGHT_COUNT: usize = 128;
-/// 1 回の評価で参照する線形パターン特徴量の総数（14 パターン × 4 回転方向 = 56 個）です。
+/// 1 回の評価で参照するパターン特徴量の総数（14 パターン × 4 回転方向 = 56 個）です。
 pub const FEATURE_COUNT: usize = PATTERN_COUNT * 4;
+
+/// DPR2 v6 形式でニューラルネットを持たないテスト用ゼロ／メタのみモデルを示す 4 バイトタグです。
+pub(crate) const ZERO_TAG: &[u8; 4] = b"ZERO";
 
 pub(crate) use eval_state::EvalState;
 use eval_state::LANES;
 use features::phase_of;
-pub use features::{Features, mirror_weights, nn_table_sizes, pattern_table_sizes};
+pub use features::{
+    Features, PEN_GLOBALS, global_inputs, mirror_weights, nn_table_sizes, pattern_table_sizes,
+};
 use huge_slice::HugeSlice;
 
 struct PhaseMeta {
@@ -54,224 +52,18 @@ struct PhaseMeta {
     bias: i16,
 }
 
-struct FusedPen {
-    tables: HugeSlice<pen::FusedWeight>,
-    phases: Box<[pen::PenMeta]>,
-}
-
-/// [`PatternModel`] が保持する排他的な補助ニューラルネット実装です。
-/// 単一の enum にまとめることで、複数バックエンドの同時設定や差し替え時のクリア漏れを型レベルで防ぎます。
-#[derive(Clone)]
-enum NeuralBackend {
-    /// DPR2 v3/v4 (`PEN1`/`PEN2`)：線形重みと埋め込みを同一キャッシュラインへ統合したスラブ。
-    Pen(Arc<FusedPen>),
-    /// DPR2 v5 (`OPN2`/`OPN3`)：方向共有ニューラルネット。
-    Oriented(Arc<oriented::OrientedNetwork>),
-    /// DPR2 v6 (`OPN4`)：純 NNUE（＋任意の終盤オーダリング `Ord16`）。
-    PureNnue(Arc<pure_nnue::PureNnueNetwork>),
-}
-
-/// 実行時に使う評価モデルです（パターン順の重みテーブルを持ち、4 回転方向で重みを共有します）。
+/// 実行時に使う評価モデルです（60 フェーズのモビリティ・バイアスと、純 NNUE `OPN4` ネットワークを保持します）。
 #[derive(Clone)]
 pub struct PatternModel {
-    flat_weights: Arc<HugeSlice<i16>>,
     phase_meta: Arc<[PhaseMeta]>,
-    /// True when any phase has a non-zero linear pattern/mobility weight or bias.
-    has_linear: bool,
-    backend: Option<NeuralBackend>,
+    network: Option<Arc<pure_nnue::PureNnueNetwork>>,
 }
-/// 1 フェーズ分の線形評価パラメータ（パターン重み・モビリティ重み・バイアス）です。
-#[derive(Clone)]
-pub struct PatternPhase {
-    weights: Box<[i16]>,
-    mobility: [i16; 128],
-    bias: i16,
-}
-impl PatternPhase {
-    /// パターン種別ごとの重み配列・モビリティ重み・バイアスから [`PatternPhase`] を構築します。
-    pub fn new(
-        patterns: Vec<Vec<i16>>,
-        mobility: [i16; 128],
-        bias: i16,
-    ) -> Result<Self, &'static str> {
-        if patterns.len() != PATTERN_COUNT
-            || patterns
-                .iter()
-                .zip(PATTERN_TABLE_SIZES)
-                .any(|(p, n)| p.len() != n)
-        {
-            return Err("invalid pattern table dimensions");
-        }
-        Ok(Self {
-            weights: patterns.into_iter().flatten().collect(),
-            mobility,
-            bias,
-        })
-    }
-    /// [`Features`] が索引付けするのと同じ連結済みフラット配列から [`PatternPhase`] を構築します。
-    pub fn from_flat(
-        patterns: Vec<i16>,
-        mobility: [i16; 128],
-        bias: i16,
-    ) -> Result<Self, &'static str> {
-        if patterns.len() != TOTAL_PATTERN_WEIGHTS {
-            return Err("invalid pattern table dimensions");
-        }
-        Ok(Self {
-            weights: patterns.into_boxed_slice(),
-            mobility,
-            bias,
-        })
-    }
-}
+
 impl PatternModel {
-    #[inline(always)]
-    pub(super) fn phase_weights(&self, phase: usize) -> &[i16] {
-        let start = phase * TOTAL_PATTERN_WEIGHTS;
-        &self.flat_weights.as_slice()[start..start + TOTAL_PATTERN_WEIGHTS]
-    }
-
-    #[cfg(feature = "endgame-pattern-ordering")]
-    #[inline(always)]
-    pub(super) fn phase_bias(&self, phase: usize) -> i16 {
-        self.phase_meta[phase].bias
-    }
-
-    #[inline(always)]
-    fn fused_slab(&self) -> Option<&[oriented::FusedM3State]> {
-        if self.has_linear && self.flat_weights.is_empty() {
-            self.oriented()
-                .and_then(oriented::OrientedNetwork::fused_slab)
-        } else {
-            None
-        }
-    }
-
-    /// 60 フェーズ分の [`PatternPhase`] から [`PatternModel`] を構築します。
-    pub fn new(phases: Vec<PatternPhase>) -> Result<Self, &'static str> {
-        if phases.len() != PHASE_COUNT {
-            return Err("model requires 60 phases");
-        }
-        let has_linear = phases.iter().any(|p| {
-            p.bias != 0 || p.mobility.iter().any(|&x| x != 0) || p.weights.iter().any(|&x| x != 0)
-        });
-        let flat = if has_linear {
-            let mut flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
-            for (p, phase) in phases.iter().enumerate() {
-                let start = p * TOTAL_PATTERN_WEIGHTS;
-                flat.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS]
-                    .copy_from_slice(&phase.weights);
-            }
-            flat
-        } else {
-            HugeSlice::empty()
-        };
-        let meta: Vec<PhaseMeta> = phases
-            .into_iter()
-            .map(|phase| PhaseMeta {
-                mobility: phase.mobility,
-                bias: phase.bias,
-            })
-            .collect();
-        Ok(Self {
-            flat_weights: Arc::new(flat),
-            phase_meta: meta.into(),
-            has_linear,
-            backend: None,
-        })
-    }
-    /// 60 フェーズ分の補助ニューラルネットをモデルに付加します。
-    pub fn with_pen(mut self, pen: Vec<PenPhase>) -> Result<Self, &'static str> {
-        if pen.len() != PHASE_COUNT {
-            return Err("PEN requires 60 phases");
-        }
-        if self.has_linear && self.flat_weights.is_empty() {
-            let restored = self
-                .oriented()
-                .and_then(oriented::OrientedNetwork::extract_linear_weights)
-                .ok_or("missing linear weights for PEN")?;
-            self.flat_weights = Arc::new(restored);
-        }
-        let mut tables = HugeSlice::new_filled(
-            PHASE_COUNT * TOTAL_PATTERN_WEIGHTS,
-            pen::FusedWeight {
-                weight: 0,
-                emb: [0; PEN_DIM],
-            },
-        );
-        let mut metas = Vec::with_capacity(PHASE_COUNT);
-        for (p, phase) in pen.into_iter().enumerate() {
-            let (embeddings, meta) = phase.into_parts();
-            let start = p * TOTAL_PATTERN_WEIGHTS;
-            let dst = &mut tables.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
-            if self.flat_weights.is_empty() {
-                for (slot, &emb) in dst.iter_mut().zip(embeddings.iter()) {
-                    *slot = pen::FusedWeight { weight: 0, emb };
-                }
-            } else {
-                let linear = self.phase_weights(p);
-                for ((slot, &w), &emb) in dst.iter_mut().zip(linear.iter()).zip(embeddings.iter()) {
-                    *slot = pen::FusedWeight { weight: w, emb };
-                }
-            }
-            metas.push(meta);
-        }
-        self.backend = Some(NeuralBackend::Pen(Arc::new(FusedPen {
-            tables,
-            phases: metas.into_boxed_slice(),
-        })));
-        Ok(self)
-    }
-    /// 全フェーズ共有の状態埋め込みと、60 個の方向共有ヘッドを付加します。
-    pub fn with_oriented(
-        mut self,
-        mut network: oriented::OrientedNetwork,
-    ) -> Result<Self, &'static str> {
-        network.validate()?;
-        network.ensure_packed();
-        self.install_oriented(network);
-        Ok(self)
-    }
-    /// 線形重みありモデルでは 64B 融合スラブを構築し、元の重複テーブル（`flat_weights`・単独 `embeddings_i8`）を
-    /// 即座に解放して常駐メモリ増大を防ぎます。既存の融合済みモデルへ別のネットワークを差し替える場合も
-    /// 元の線形重みを引き継ぎます。
-    fn install_oriented(&mut self, mut network: oriented::OrientedNetwork) {
-        if self.has_linear {
-            if !self.flat_weights.is_empty() {
-                network.fuse_with_linear(oriented::LinearWeightSource::Flat(
-                    self.flat_weights.as_slice(),
-                ));
-                self.flat_weights = Arc::new(HugeSlice::empty());
-            } else if let Some(prev_slab) = self.fused_slab() {
-                network.fuse_with_linear(oriented::LinearWeightSource::Slab(prev_slab));
-            }
-        }
-        self.backend = Some(NeuralBackend::Oriented(Arc::new(network)));
-    }
-    /// 補助ニューラルネットを保持しているかを返します。
-    pub fn has_pen(&self) -> bool {
-        self.backend.is_some()
-    }
-    pub fn oriented(&self) -> Option<&oriented::OrientedNetwork> {
-        match &self.backend {
-            Some(NeuralBackend::Oriented(net)) => Some(net),
-            _ => None,
-        }
-    }
-    pub fn pure_nnue(&self) -> Option<&pure_nnue::PureNnueNetwork> {
-        match &self.backend {
-            Some(NeuralBackend::PureNnue(net)) => Some(net),
-            _ => None,
-        }
-    }
-    /// 基礎の純 NNUE (`OPN4`) モデルを構築します（60 フェーズ線形表なし・コンパクト v6）。
-    pub fn from_pure_nnue(
-        mobility: &[[i16; 128]],
-        bias: &[i16],
-        network: pure_nnue::PureNnueNetwork,
-    ) -> Result<Self, &'static str> {
+    /// 60 フェーズ分のモビリティ重みとバイアスのみを持つ軽量モデルを構築します（主にテスト用）。
+    pub fn from_phase_meta(mobility: &[[i16; 128]], bias: &[i16]) -> Result<Self, &'static str> {
         if mobility.len() != PHASE_COUNT || bias.len() != PHASE_COUNT {
-            return Err("PureNNUE requires 60 phases");
+            return Err("model requires 60 phases");
         }
         let meta: Vec<PhaseMeta> = (0..PHASE_COUNT)
             .map(|p| PhaseMeta {
@@ -280,43 +72,39 @@ impl PatternModel {
             })
             .collect();
         Ok(Self {
-            flat_weights: Arc::new(HugeSlice::empty()),
             phase_meta: meta.into(),
-            has_linear: false,
-            backend: Some(NeuralBackend::PureNnue(Arc::new(network))),
+            network: None,
         })
     }
-    pub fn with_ordering_head(mut self, head: globals11::EndgameOrderingHead) -> Self {
-        if let Some(NeuralBackend::PureNnue(pn)) = &mut self.backend {
-            Arc::make_mut(pn).set_ordering_head(head);
-        }
-        self
+
+    /// 純 NNUE（`OPN4`）モデルを構築します（DPR2 v6）。
+    pub fn from_pure_nnue(
+        mobility: &[[i16; 128]],
+        bias: &[i16],
+        network: pure_nnue::PureNnueNetwork,
+    ) -> Result<Self, &'static str> {
+        let mut model = Self::from_phase_meta(mobility, bias)?;
+        model.network = Some(Arc::new(network));
+        Ok(model)
     }
 
+    /// 保持している純 NNUE（`OPN4`）ネットワークへの参照を返します。
+    pub fn pure_nnue(&self) -> Option<&pure_nnue::PureNnueNetwork> {
+        self.network.as_deref()
+    }
+
+    /// 終盤軽量オーダリング専用 16ch ネット（`EndgameOrd16`）を差し替えます。
     pub fn with_ord16(mut self, ord16: Option<pure_nnue::EndgameOrd16>) -> Self {
-        if let Some(NeuralBackend::PureNnue(pn)) = &mut self.backend {
+        if let Some(pn) = &mut self.network {
             Arc::make_mut(pn).set_ord16(ord16);
         }
         self
     }
-    /// 線形テーブル（パターン重み・モビリティ重み・バイアス）を学習用 `f32`（石差単位）へ復元します。
+
+    /// 60 フェーズ分のモビリティ重み・バイアスを学習用 `f32`（石差単位）へ復元します。
     #[cfg(feature = "tuning")]
-    pub fn export_linear_f32(&self) -> (Vec<f32>, Vec<f32>, [f32; PHASE_COUNT]) {
+    pub fn export_phase_meta_f32(&self) -> (Vec<f32>, [f32; PHASE_COUNT]) {
         let inv = 1.0 / 128.0f32;
-        let restored;
-        let flat_slice: &[i16] = if self.flat_weights.is_empty() {
-            restored = self
-                .oriented()
-                .and_then(oriented::OrientedNetwork::extract_linear_weights);
-            restored.as_ref().map_or(&[], HugeSlice::as_slice)
-        } else {
-            self.flat_weights.as_slice()
-        };
-        let lin_w: Vec<f32> = if flat_slice.is_empty() {
-            vec![0.0f32; PHASE_COUNT * TOTAL_PATTERN_WEIGHTS]
-        } else {
-            flat_slice.iter().map(|&v| f32::from(v) * inv).collect()
-        };
         let mut mob_w = Vec::with_capacity(PHASE_COUNT * MOBILITY_WEIGHT_COUNT);
         let mut bias_w = [0.0f32; PHASE_COUNT];
         for (p, meta) in self.phase_meta.iter().enumerate() {
@@ -325,8 +113,9 @@ impl PatternModel {
             }
             bias_w[p] = f32::from(meta.bias) * inv;
         }
-        (lin_w, mob_w, bias_w)
+        (mob_w, bias_w)
     }
+
     /// 全重みが 0 のダミーモデルを返します（ルール検証や探索テスト用であり、学習済み AI ではありません）。
     pub fn zero() -> Self {
         let meta: Vec<PhaseMeta> = (0..PHASE_COUNT)
@@ -336,23 +125,24 @@ impl PatternModel {
             })
             .collect();
         Self {
-            flat_weights: Arc::new(HugeSlice::empty()),
             phase_meta: meta.into(),
-            has_linear: false,
-            backend: None,
+            network: None,
         }
     }
+
     /// 手番側から見た `board` の静的評価値（石差単位、-64..=64）を返します。
     /// 終局局面でも通常と同じ評価式を適用します（探索の末端では終局スコアを別途使います）。
     pub fn evaluate(&self, board: &Board) -> i32 {
         self.evaluate_state(board, &EvalState::from_board(*board))
     }
+
     /// 丸め前の静的評価値（1/128 石精度の `f32`、`-64.0..=64.0`）を返します（蒸留・解析用）。
     pub fn evaluate_f32(&self, board: &Board) -> f32 {
         let (raw, _) = self.evaluate_raw(board, &EvalState::from_board(*board), true);
         (raw.clamp(-64 * 128, 64 * 128) as f32) / 128.0
     }
-    /// 親の `swapped` 配列から着手後の子局面の手番側視点インデックスを計算します。
+
+    /// 親の `swapped` 配列から着手後の子局面の手番側視点インデックスを計算して評価します。
     #[inline(always)]
     pub(crate) fn evaluate_raw_from_swapped(
         &self,
@@ -365,6 +155,7 @@ impl PatternModel {
         let indices = EvalState::played_current_from_swapped(parent_swapped, bit, flips);
         self.evaluate_raw_indices_and_moves(child, &indices, use_pen)
     }
+
     /// 親の `EvalState` から着手後の子局面を 1/128 石単位で評価します。
     #[inline(always)]
     pub(crate) fn evaluate_raw_child(
@@ -378,31 +169,42 @@ impl PatternModel {
         let indices = parent.played_current(bit, flips);
         self.evaluate_raw_indices_and_moves(child, &indices, use_pen)
     }
+
     #[cfg(test)]
     pub(crate) fn nonzero_for_tests() -> Self {
-        let phases = (0..PHASE_COUNT)
-            .map(|phase| {
-                let mut weights = vec![0i16; TOTAL_PATTERN_WEIGHTS].into_boxed_slice();
-                for (i, weight) in weights.iter_mut().enumerate() {
-                    *weight = ((i * 37 + phase * 19) % 257) as i16 - 128;
-                }
-                let mut mobility = [0i16; 128];
-                for (i, weight) in mobility.iter_mut().enumerate() {
-                    *weight = (i as i16 - 64) * 3;
-                }
-                PatternPhase {
-                    weights,
-                    mobility,
-                    bias: phase as i16 - 30,
-                }
+        let cfg = pure_nnue::PureNnueConfig::new(24, 0, 1, false);
+        let stride = cfg.stride();
+        let mut emb = vec![0.0f32; cfg.n_buckets * pure_nnue::OPN4_STATES * stride];
+        for s in (0..pure_nnue::OPN4_STATES).step_by(31) {
+            for k in 0..stride {
+                emb[s * stride + k] = (((s * 17 + k * 29) % 101) as f32 - 50.0) * 0.004;
+            }
+        }
+        let hlen = cfg.head_len();
+        let heads: Vec<Vec<f32>> = (0..PHASE_COUNT)
+            .map(|p| {
+                (0..hlen)
+                    .map(|i| (((p * 13 + i * 7) % 97) as f32 - 48.0) * 0.01)
+                    .collect()
             })
             .collect();
-        Self::new(phases).unwrap()
+        let net = pure_nnue::PureNnueNetwork::from_f32(cfg, &emb, &heads).unwrap();
+        let mut mobility = [[0i16; 128]; PHASE_COUNT];
+        let mut bias = [0i16; PHASE_COUNT];
+        for p in 0..PHASE_COUNT {
+            for (i, weight) in mobility[p].iter_mut().enumerate() {
+                *weight = (i as i16 - 64) * 3;
+            }
+            bias[p] = p as i16 - 30;
+        }
+        Self::from_pure_nnue(&mobility, &bias, net).unwrap()
     }
+
     pub(crate) fn evaluate_state(&self, board: &Board, state: &EvalState) -> i32 {
         let (raw, _) = self.evaluate_raw(board, state, true);
         ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
     }
+
     /// 片側視点インデックスのみを用いて丸める前の評価値（1/128 石単位）と合法手マスクを返します。
     #[inline(always)]
     pub(crate) fn evaluate_raw_indices_and_moves(
@@ -415,6 +217,7 @@ impl PatternModel {
         let raw = self.evaluate_raw_indices_with_moves(board, indices, moves, use_pen);
         (raw, moves)
     }
+
     /// 計算済みの合法手マスク `moves` を再利用して丸める前の評価値（1/128 石単位）を返します。
     #[inline(always)]
     pub(crate) fn evaluate_raw_indices_with_moves(
@@ -427,6 +230,7 @@ impl PatternModel {
         self.evaluate_raw_indices_inner(board, indices, moves, use_pen)
             .clamp(-64 * 128, 64 * 128)
     }
+
     #[inline(always)]
     fn evaluate_raw(&self, board: &Board, state: &EvalState, use_pen: bool) -> (i32, u64) {
         let moves = board.get_moves();
@@ -435,6 +239,7 @@ impl PatternModel {
             moves,
         )
     }
+
     #[inline(always)]
     pub(crate) fn has_ord16(&self) -> bool {
         self.pure_nnue().is_some_and(|n| n.ord16().is_some())
@@ -457,117 +262,39 @@ impl PatternModel {
         // SAFETY: 直前で `min(127)` しているため `mob_idx < 128` が保証されます。
         let mob_and_bias =
             i32::from(meta.bias) + i32::from(unsafe { *meta.mobility.get_unchecked(mob_idx) });
-        if let Some(NeuralBackend::PureNnue(net)) = &self.backend {
-            let idx: &[u16; FEATURE_COUNT] = indices[..FEATURE_COUNT].try_into().unwrap();
-            return mob_and_bias
-                + if use_pen {
-                    net.evaluate(phase, board, idx, my_m, opp_m)
-                } else {
-                    net.evaluate_ordering(phase, board, idx, my_m, opp_m)
-                };
-        }
-        let mut raw = if self.has_linear { mob_and_bias } else { 0 };
-        if use_pen
-            && self.has_linear
-            && let Some(NeuralBackend::Oriented(network)) = &self.backend
-        {
-            let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
-            if let Some(slab) = self.fused_slab() {
-                raw +=
-                    network.evaluate_m3_fused_slab(phase, slab, &indices[..FEATURE_COUNT], globals);
-            } else {
-                raw += network.evaluate_m3_fused_linear(
-                    phase,
-                    self.phase_weights(phase),
-                    &indices[..FEATURE_COUNT],
-                    globals,
-                );
-            }
-            return raw;
-        }
-        if use_pen && let Some(NeuralBackend::Pen(pen)) = &self.backend {
-            let start = phase * TOTAL_PATTERN_WEIGHTS;
-            let table = &pen.tables.as_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
-            let (linear, pen_out) =
-                pen.phases[phase].evaluate_fused(table, board, indices, my_m, opp_m);
-            raw += linear + pen_out;
-            return raw;
-        }
-        if self.has_linear {
-            if let (Some(slab), Some(network)) = (self.fused_slab(), self.oriented()) {
-                raw += network.sum_linear_from_slab(phase, slab, &indices[..FEATURE_COUNT]);
-            } else {
-                let weights = self.phase_weights(phase);
-                for (p, &offset) in PATTERN_OFFSETS.iter().enumerate() {
-                    let base = p * 4;
-                    debug_assert!(
-                        (0..4).all(|r| usize::from(indices[base + r]) < PATTERN_TABLE_SIZES[p]),
-                        "EvalState pattern index out of bounds at pattern {p}"
-                    );
-                    // SAFETY: `indices[p * 4 + r] < PATTERN_TABLE_SIZES[p]` かつ `weights.len() == TOTAL_PATTERN_WEIGHTS` です。
-                    unsafe {
-                        let i0 = offset + usize::from(*indices.get_unchecked(base));
-                        let i1 = offset + usize::from(*indices.get_unchecked(base + 1));
-                        let i2 = offset + usize::from(*indices.get_unchecked(base + 2));
-                        let i3 = offset + usize::from(*indices.get_unchecked(base + 3));
-                        raw += i32::from(*weights.get_unchecked(i0))
-                            + i32::from(*weights.get_unchecked(i1))
-                            + i32::from(*weights.get_unchecked(i2))
-                            + i32::from(*weights.get_unchecked(i3));
+        match &self.network {
+            Some(net) => {
+                let idx: &[u16; FEATURE_COUNT] = indices[..FEATURE_COUNT].try_into().unwrap();
+                mob_and_bias
+                    + if use_pen {
+                        net.evaluate(phase, board, idx, my_m, opp_m)
+                    } else {
+                        net.evaluate_ordering(phase, board, idx, my_m, opp_m)
                     }
-                }
             }
-        }
-        if use_pen && let Some(NeuralBackend::Oriented(network)) = &self.backend {
-            let globals = pen::global_inputs_with_moves(board, my_m, opp_m);
-            raw += network.evaluate_m3(phase, &indices[..FEATURE_COUNT], globals);
-        }
-        raw
-    }
-    /// この評価重みが対応する DPR2 バージョンを返します。
-    /// 純 NNUE（`OPN4`）を持つ場合は 6、方向共有ネットワーク（`OPN2`/`OPN3`）を持つ場合は 5、
-    /// 石数入力を読むネットワーク（`PEN2`）を持つ場合は 4、それ以外のネットワーク（`PEN1`）を持つ場合は 3、
-    /// ネットワークを持たない場合は 1 です。[`Model::write_to`](crate::Model::write_to) で較正データを末尾に書くと
-    /// バージョン 1 はバージョン 2 になります。
-    pub(crate) fn version(&self) -> u32 {
-        match &self.backend {
-            Some(NeuralBackend::PureNnue(_)) => 6,
-            Some(NeuralBackend::Oriented(_)) => 5,
-            Some(NeuralBackend::Pen(pen)) if pen.phases.iter().any(pen::PenMeta::needs_pen2) => 4,
-            Some(NeuralBackend::Pen(_)) => 3,
-            None => 1,
+            None => mob_and_bias,
         }
     }
-    /// 較正データを除いた評価モデル全体を書き出します（補助ニューラルネットを持つ場合は DPR2 バージョン 6・5・4・3、なければバージョン 1）。
-    /// 較正データも含めた書き出しは [`Model::write_to`](crate::Model::write_to) を使用してください（レイアウトは `model.rs` 参照）。
+
+    /// 較正データを除いた評価モデル全体を DPR2 v6 形式で書き出します。
+    /// 較正データも含めた書き出しは [`Model::write_to`](crate::Model::write_to) を使用してください。
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
-        let version = self.version();
-        if version == 6 {
-            out.write_all(b"DPR2")?;
-            out.write_all(&version.to_le_bytes())?;
-            self.write_phase_meta_only(&mut out)?;
-            self.write_pen(&mut out)
-        } else if version >= 3 {
-            out.write_all(b"DPR2")?;
-            out.write_all(&version.to_le_bytes())?;
-            self.write_phases(&mut out)?;
-            self.write_pen(&mut out)
-        } else {
-            out.write_all(b"DPR2\x01\x00\x00\x00")?;
-            self.write_phases(&mut out)
-        }
+        out.write_all(b"DPR2\x06\x00\x00\x00")?;
+        self.write_phase_meta(&mut out)?;
+        self.write_network(&mut out)
     }
-    /// DPR2 バージョン 1 を読み込みます。全バージョンを読み込むには [`Model::from_file`](crate::Model::from_file) を使ってください。
+
+    /// 較正データを含まない DPR2 v6 モデルを読み込みます。較正付きモデルの読み込みには [`Model::from_file`](crate::Model::from_file) を使ってください。
     pub fn read_from(mut input: impl Read) -> io::Result<Self> {
         let mut magic = [0; 8];
         input.read_exact(&mut magic)?;
-        if &magic != b"DPR2\x01\x00\x00\x00" {
+        if &magic != b"DPR2\x06\x00\x00\x00" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "unsupported pattern model/schema",
+                "unsupported pattern model/schema (expected DPR2 v6)",
             ));
         }
-        let model = Self::read_phases(&mut input)?;
+        let model = Self::read_phase_meta(&mut input)?.read_network(&mut input)?;
         let mut extra = [0];
         if input.read(&mut extra)? != 0 {
             return Err(io::Error::new(
@@ -577,39 +304,12 @@ impl PatternModel {
         }
         Ok(model)
     }
-    /// 60 フェーズ分の重み（リトルエンディアン `i16` のパターンテーブル、モビリティ、バイアス）を書き出します。
-    pub(crate) fn write_phases(&self, mut out: impl Write) -> io::Result<()> {
-        let mut bytes = Vec::with_capacity((TOTAL_PATTERN_WEIGHTS + 129) * 2);
-        for p in 0..PHASE_COUNT {
-            bytes.clear();
-            let meta = &self.phase_meta[p];
-            if let Some(slab) = self.fused_slab() {
-                let bucket = p / 10;
-                let sub = p - bucket * 10;
-                let bucket_slab = &slab[bucket * NN_WEIGHT_COUNT..][..NN_WEIGHT_COUNT];
-                for s in bucket_slab {
-                    bytes.extend_from_slice(&s.linear[sub].to_le_bytes());
-                }
-            } else if self.flat_weights.is_empty() {
-                bytes.resize(TOTAL_PATTERN_WEIGHTS * 2, 0);
-            } else {
-                for &value in self.phase_weights(p) {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-            }
-            for &value in meta.mobility.iter().chain(std::iter::once(&meta.bias)) {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            out.write_all(&bytes)?;
-        }
-        Ok(())
-    }
-    /// DPR2 v6 用: 60 フェーズ分のモビリティ（128）とバイアス（1）だけを書き出します（15.5 KiB）。
-    pub(crate) fn write_phase_meta_only(&self, mut out: impl Write) -> io::Result<()> {
+
+    /// 60 フェーズ分のモビリティ（128）とバイアス（1）を書き出します（15.5 KiB）。
+    pub(crate) fn write_phase_meta(&self, mut out: impl Write) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(129 * 2);
-        for p in 0..PHASE_COUNT {
+        for meta in self.phase_meta.iter() {
             bytes.clear();
-            let meta = &self.phase_meta[p];
             for &value in meta.mobility.iter().chain(std::iter::once(&meta.bias)) {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
@@ -617,8 +317,9 @@ impl PatternModel {
         }
         Ok(())
     }
-    /// DPR2 v6 用: 60 フェーズ分のモビリティ（128）とバイアス（1）だけを読み込みます。
-    pub(crate) fn read_phase_meta_only(mut input: impl Read) -> io::Result<Self> {
+
+    /// 60 フェーズ分のモビリティ（128）とバイアス（1）を読み込みます。
+    pub(crate) fn read_phase_meta(mut input: impl Read) -> io::Result<Self> {
         let mut meta = Vec::with_capacity(PHASE_COUNT);
         let mut bytes = [0u8; 129 * 2];
         for _ in 0..PHASE_COUNT {
@@ -633,134 +334,35 @@ impl PatternModel {
             meta.push(PhaseMeta { mobility, bias });
         }
         Ok(Self {
-            flat_weights: Arc::new(HugeSlice::empty()),
             phase_meta: meta.into(),
-            has_linear: false,
-            backend: None,
+            network: None,
         })
     }
-    /// ネットワーク形式のタグ（バージョン 3 では `PEN1`、バージョン 4 では `PEN2`、5 では `OPN2`/`OPN3`、6 では `OPN4`）とネットワークを書き出します。
-    pub(crate) fn write_pen(&self, mut out: impl Write) -> io::Result<()> {
-        match &self.backend {
-            Some(NeuralBackend::PureNnue(net)) => net.write(&mut out),
-            Some(NeuralBackend::Oriented(network)) => network.write(&mut out),
-            Some(NeuralBackend::Pen(pen)) => {
-                let (tag, inputs) = if self.version() == 4 {
-                    (b"PEN2", PEN_INPUTS)
-                } else {
-                    (b"PEN1", pen::PEN1_INPUTS)
-                };
-                out.write_all(tag)?;
-                for (p, phase) in pen.phases.iter().enumerate() {
-                    let start = p * TOTAL_PATTERN_WEIGHTS;
-                    let table = &pen.tables.as_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
-                    phase.write(table, &mut out, inputs)?;
-                }
-                Ok(())
-            }
-            None => {
-                out.write_all(b"PEN1")?;
-                Ok(())
-            }
+
+    /// ネットワーク部（`OPN4` またはテスト用 `ZERO`）を書き出します。
+    pub(crate) fn write_network(&self, mut out: impl Write) -> io::Result<()> {
+        match &self.network {
+            Some(net) => net.write(&mut out),
+            None => out.write_all(ZERO_TAG),
         }
     }
-    /// タグに続く 60 フェーズ分のネットワークを読み込みます（DPR2 v3: `PEN1`, v4: `PEN2`, v5: `OPN2/OPN3`, v6: `OPN4`）。
-    pub(crate) fn read_pen(mut self, mut input: impl Read, version: u32) -> io::Result<Self> {
-        if version == 6 {
-            let mut tag = [0u8; 4];
-            input.read_exact(&mut tag)?;
-            if &tag == pure_nnue::OPN4_TAG {
-                self.backend = Some(NeuralBackend::PureNnue(Arc::new(
-                    pure_nnue::PureNnueNetwork::read(&mut input)?,
-                )));
-                return Ok(self);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported DPR2 v6 neural network tag (expected OPN4)",
-            ));
-        }
-        if version == 5 {
-            let network = oriented::OrientedNetwork::read(&mut input)?;
-            self.install_oriented(network);
+
+    /// ネットワーク部（`OPN4` またはテスト用 `ZERO`）を読み込みます。
+    pub(crate) fn read_network(mut self, mut input: impl Read) -> io::Result<Self> {
+        let mut tag = [0u8; 4];
+        input.read_exact(&mut tag)?;
+        if &tag == pure_nnue::OPN4_TAG {
+            self.network = Some(Arc::new(pure_nnue::PureNnueNetwork::read(&mut input)?));
             return Ok(self);
         }
-        let (expected, inputs) = if version == 4 {
-            (b"PEN2", PEN_INPUTS)
-        } else {
-            (b"PEN1", pen::PEN1_INPUTS)
-        };
-        let mut tag = [0; 4];
-        input.read_exact(&mut tag)?;
-        if &tag != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing pattern embedding network",
-            ));
+        if &tag == ZERO_TAG {
+            self.network = None;
+            return Ok(self);
         }
-        let mut tables = HugeSlice::new_filled(
-            PHASE_COUNT * TOTAL_PATTERN_WEIGHTS,
-            pen::FusedWeight {
-                weight: 0,
-                emb: [0; PEN_DIM],
-            },
-        );
-        let mut metas = Vec::with_capacity(PHASE_COUNT);
-        let zero_linear = if self.flat_weights.is_empty() {
-            vec![0i16; TOTAL_PATTERN_WEIGHTS]
-        } else {
-            Vec::new()
-        };
-        for p in 0..PHASE_COUNT {
-            let start = p * TOTAL_PATTERN_WEIGHTS;
-            let linear = if self.flat_weights.is_empty() {
-                &zero_linear[..]
-            } else {
-                self.phase_weights(p)
-            };
-            let dst = &mut tables.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS];
-            metas.push(pen::PenMeta::read_into(&mut input, inputs, linear, dst)?);
-        }
-        self.backend = Some(NeuralBackend::Pen(Arc::new(FusedPen {
-            tables,
-            phases: metas.into_boxed_slice(),
-        })));
-        Ok(self)
-    }
-    pub(crate) fn read_phases(mut input: impl Read) -> io::Result<Self> {
-        let mut flat = HugeSlice::new_filled(PHASE_COUNT * TOTAL_PATTERN_WEIGHTS, 0i16);
-        let mut meta = Vec::with_capacity(PHASE_COUNT);
-        let mut bytes = vec![0; (TOTAL_PATTERN_WEIGHTS + 129) * 2];
-        let mut has_linear = false;
-        for p in 0..PHASE_COUNT {
-            input.read_exact(&mut bytes)?;
-            let mut values = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| i16::from_le_bytes([b[0], b[1]]));
-            let start = p * TOTAL_PATTERN_WEIGHTS;
-            for dst in &mut flat.as_mut_slice()[start..start + TOTAL_PATTERN_WEIGHTS] {
-                let v = values.next().unwrap();
-                if v != 0 {
-                    has_linear = true;
-                }
-                *dst = v;
-            }
-            let mobility = std::array::from_fn(|_| values.next().unwrap());
-            let bias = values.next().unwrap();
-            if bias != 0 || mobility.iter().any(|&x| x != 0) {
-                has_linear = true;
-            }
-            meta.push(PhaseMeta { mobility, bias });
-        }
-        let flat = if has_linear { flat } else { HugeSlice::empty() };
-        Ok(Self {
-            flat_weights: Arc::new(flat),
-            phase_meta: meta.into(),
-            has_linear,
-            backend: None,
-        })
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported DPR2 v6 neural network tag (expected OPN4 or ZERO)",
+        ))
     }
 }
 
@@ -786,11 +388,6 @@ mod tests {
                 }
                 let bit = crate::test_util::random_move(moves, &mut random);
                 let flips = board.flip_mask(bit);
-                #[cfg(feature = "endgame-pattern-ordering")]
-                assert_eq!(
-                    state.ordering_child_indices(bit, flips),
-                    EvalState::from_board(board.after_known_move(bit, flips)).current,
-                );
                 state = state.played(bit, flips);
                 board = board.after_known_move(bit, flips);
             }
@@ -853,20 +450,30 @@ mod tests {
 mod score_tests {
     use super::*;
     #[test]
-    fn features_read_the_weights_evaluate_reads() {
-        let model = PatternModel::nonzero_for_tests();
+    fn features_match_eval_state_and_phase_meta() {
+        let mut mobility = [[0i16; 128]; PHASE_COUNT];
+        let mut bias = [0i16; PHASE_COUNT];
+        for p in 0..PHASE_COUNT {
+            for (i, w) in mobility[p].iter_mut().enumerate() {
+                *w = (i as i16 - 64) * 3;
+            }
+            bias[p] = p as i16 - 30;
+        }
+        let model = PatternModel::from_phase_meta(&mobility, &bias).unwrap();
         let mut random = 11u64;
         let mut board = Board::new();
         while !board.is_terminal() {
             let f = Features::of(&board);
-            let weights = model.phase_weights(f.phase);
-            let meta = &model.phase_meta[f.phase];
-            let raw = i32::from(meta.bias)
-                + f.patterns
-                    .iter()
-                    .map(|&i| i32::from(weights[i as usize]))
-                    .sum::<i32>()
-                + i32::from(meta.mobility[f.mobility]);
+            let st = EvalState::from_board(board);
+            for (p, &off) in PATTERN_OFFSETS.iter().enumerate() {
+                for r in 0..4 {
+                    assert_eq!(
+                        f.patterns[p * 4 + r] as usize,
+                        off + usize::from(st.current_indices()[p * 4 + r])
+                    );
+                }
+            }
+            let raw = i32::from(bias[f.phase]) + i32::from(mobility[f.phase][f.mobility]);
             assert_eq!(
                 model.evaluate(&board),
                 ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
@@ -878,24 +485,16 @@ mod score_tests {
                 board.board_after_move(crate::test_util::random_move(moves, &mut random))
             };
         }
-        let flat = PatternPhase::from_flat(vec![1; TOTAL_PATTERN_WEIGHTS], [0; 128], 0).unwrap();
-        assert_eq!(flat.weights.len(), TOTAL_PATTERN_WEIGHTS);
-        assert!(PatternPhase::from_flat(vec![], [0; 128], 0).is_err());
     }
     #[test]
     fn phase_mobility_and_signed_rounding() {
-        let phases = (0..60)
-            .map(|phase| {
-                let mut mobility = [0; 128];
-                mobility[64] = 64;
-                PatternPhase {
-                    weights: vec![0; TOTAL_PATTERN_WEIGHTS].into_boxed_slice(),
-                    mobility,
-                    bias: phase as i16 * 128,
-                }
-            })
-            .collect();
-        let model = PatternModel::new(phases).unwrap();
+        let mut mobility = [[0i16; 128]; PHASE_COUNT];
+        let mut bias = [0i16; PHASE_COUNT];
+        for p in 0..PHASE_COUNT {
+            mobility[p][64] = 64;
+            bias[p] = p as i16 * 128;
+        }
+        let model = PatternModel::from_phase_meta(&mobility, &bias).unwrap();
         assert_eq!(model.evaluate(&Board::new()), 1);
         let board = Board::new();
         let bit = board.get_moves() & board.get_moves().wrapping_neg();
@@ -908,16 +507,8 @@ mod score_tests {
                 1
             }
         );
-        let negative = PatternModel::new(
-            (0..60)
-                .map(|_| PatternPhase {
-                    weights: vec![0; TOTAL_PATTERN_WEIGHTS].into_boxed_slice(),
-                    mobility: [0; 128],
-                    bias: -64,
-                })
-                .collect(),
-        )
-        .unwrap();
+        let negative =
+            PatternModel::from_phase_meta(&[[0; 128]; PHASE_COUNT], &[-64; PHASE_COUNT]).unwrap();
         assert_eq!(negative.evaluate(&Board::new()), -1);
     }
 }

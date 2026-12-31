@@ -419,7 +419,6 @@ pub struct SearchStats {
     pub beta_cuts: u64,
     pub splits: u64,
     pub helper_jobs: u64,
-    pub ancestor_handoffs: u64,
     pub worker_dispatches: u64,
     /// 各マスターの合流待ち時間の合計です（待機中に子孫ジョブを手伝った時間も含みます）。
     pub join_time: Duration,
@@ -440,7 +439,6 @@ impl SearchStats {
         self.beta_cuts += other.beta_cuts;
         self.splits += other.splits;
         self.helper_jobs += other.helper_jobs;
-        self.ancestor_handoffs += other.ancestor_handoffs;
         self.worker_dispatches += other.worker_dispatches;
         self.join_time += other.join_time;
         self.probcut_tries += other.probcut_tries;
