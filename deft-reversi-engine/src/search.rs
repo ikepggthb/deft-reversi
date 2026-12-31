@@ -3,7 +3,7 @@
 use crate::{
     Action, Board, Model, Square,
     evaluation::{EvalState, PatternModel},
-    parallel::{self, Helper, Padded, Pool, Workers},
+    parallel::{self, Padded, Pool, Workers},
     transposition::{Entry, Table},
 };
 use std::{
@@ -28,7 +28,6 @@ mod ordering;
 mod pv;
 mod root;
 mod tree;
-mod ybwc;
 
 /// ワーカースレッドプールと ABDADA 用の探索中テーブルを対で管理し、
 /// `threads > 1` のとき必ず `in_flight` が存在する不変条件を型レベルで保証します。
@@ -465,7 +464,7 @@ impl Engine {
         let state = EvalState::from_board(board);
         let mut root = root::RootSearch::new(Position { board, state });
         root.restrict(mask, job.preferred_move);
-        let mut context = Context::new(runtime.clone(), Vec::new(), Vec::new());
+        let mut context = Context::new(runtime.clone());
         // 探索中はこのコンテキストが `end_cache` を所有し、リクエスト終了後に Engine へ戻します。
         context.end_cache = std::mem::take(&mut self.end_cache);
         context.end_cache.sync_history_epoch(runtime.history_epoch);
@@ -500,7 +499,6 @@ impl Engine {
         let mut abdada_session: Option<(Arc<abdada::AbdadaSession>, abdada::AbdadaSessionGuard)> =
             None;
         for (index, &iteration) in plan.iter().enumerate().skip(skip) {
-            runtime.drain();
             runtime.set_stage(iteration.selectivity);
             let iter_uses_abdada = can_use_abdada
                 && if iteration.exact {
@@ -549,8 +547,6 @@ impl Engine {
             }
             prediction = line.score;
             last = Some(iteration);
-            // ヘルパースレッドは完了時に自身のカウンタを合算します。
-            runtime.drain();
             // 稼働中の ABDADA ヘルパーが報告済みのノード数も合算して進捗へ通知します。
             let active_helper_nodes = abdada_session.as_ref().map_or(0, |(s, _)| s.helper_nodes());
             on_progress(&Progress {
@@ -567,7 +563,6 @@ impl Engine {
             });
         }
         drop(abdada_session);
-        runtime.drain();
         // 置換表で枝刈り（カットオフ）が起きたときは再帰によって PV が構築されないため、
         // 確定スコアと一致する手を置換表や再探索から個別に辿って PV を復元します。
         if !job.skip_pv_recovery
@@ -595,7 +590,6 @@ impl Engine {
                 result.pv = pv;
             }
         }
-        runtime.drain();
         let score_mask = if job.all_moves {
             mask
         } else if let (Some(played), Some(Action::Place(best))) =
@@ -644,7 +638,6 @@ impl Engine {
                 }
             }
         }
-        runtime.drain();
         if runtime.control.reason() != StopReason::WorkerFailed {
             self.end_cache = std::mem::take(&mut context.end_cache);
         }
@@ -708,9 +701,6 @@ impl Engine {
             },
             generation: self.generation,
             stats: Padded(Mutex::new(SearchStats::default())),
-            pending: Padded(AtomicUsize::new(0)),
-            pending_lock: Mutex::new(()),
-            pending_ready: Padded(std::sync::Condvar::new()),
             parallel: self.options.threads > 1,
             threads: self.options.threads,
             cache_threads: self.options.cache_threads.max(self.options.threads),
@@ -720,10 +710,6 @@ impl Engine {
                 25..=28 => endgame::LOCAL_END_MAX + 1,
                 _ => endgame::LOCAL_END_MAX,
             },
-            split_empties: tree::split_empties_for_root(
-                self.options.threads,
-                job.board.empty_count(),
-            ),
             // 各イテレーションが開始前に自身の選択率ステージを設定します。
             quality: AtomicU8::new(0),
             rules: self.calibration.clone(),
@@ -1093,14 +1079,8 @@ fn midgame_probcut_min(rules: &[Option<ProbCutRule>]) -> u8 {
     u8::MAX
 }
 
-fn aspiration_window(pivot: i32, left: i32, right: i32, exact: bool) -> (i32, i32) {
-    let mut alpha = pivot - left;
-    let mut beta = pivot + right;
-    if exact {
-        alpha -= alpha.rem_euclid(2);
-        beta += (-beta).rem_euclid(2);
-    }
-    (alpha.max(-65), beta.min(65))
+fn aspiration_window(pivot: i32, left: i32, right: i32) -> (i32, i32) {
+    ((pivot - left).max(-64), (pivot + right).min(64))
 }
 
 fn indexed_rules(rules: Vec<ProbCutRule>) -> Arc<[Option<ProbCutRule>]> {

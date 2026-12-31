@@ -228,8 +228,7 @@ impl RootSearch {
             let width = retry.max(1) * radius;
             let (mut left, mut right) = (width, width);
             loop {
-                let (alpha, beta) = aspiration_window(score, left, right, false);
-                let (alpha, beta) = (alpha.max(-64), beta.min(64));
+                let (alpha, beta) = aspiration_window(score, left, right);
                 if alpha >= beta {
                     break;
                 }
@@ -321,38 +320,6 @@ impl RootSearch {
             return Ok(best);
         }
         alpha = alpha.max(best.score);
-        // ルートノードでも YBWC による並列分割を行います（各ワーカーはスコア専用の置換表ルールを共有します）。
-        let split = context.runtime.parallel
-            && self.candidates.len() >= 3
-            && if spec.exact {
-                self.position.board.empty_count() >= context.exact_split_empties()
-            } else {
-                spec.depth >= tree::SPLIT_DEPTH
-            };
-        if split {
-            let bounds = reuse.then(|| Arc::new(Mutex::new(self.bounds)));
-            let line = context.split(
-                self.position,
-                self.candidates[1..].to_vec(),
-                (alpha, beta),
-                SearchSpec {
-                    depth: spec.depth - 1,
-                    ..spec
-                },
-                best,
-                bounds.clone(),
-                false,
-            )?;
-            if let Some(bounds) = bounds {
-                self.bounds = *parallel::lock(&bounds);
-            }
-            if let Some(action) = line.actions[0]
-                && let Some(index) = self.candidates.iter().position(|c| c.action() == action)
-            {
-                self.candidates.swap(0, index);
-            }
-            return Ok(line);
-        }
         let mut best_index = 0;
         for index in 1..self.candidates.len() {
             if context.aborted() {
@@ -816,13 +783,16 @@ fn score_parallel(
         results: Mutex::new(vec![None; count]),
     });
     let runtime = context.runtime.clone();
-    for _ in 1..count {
+    let worker_count = (count - 1).min(runtime.threads.saturating_sub(1));
+    let done = Arc::new((Mutex::new(worker_count), std::sync::Condvar::new()));
+    let mut jobs = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
         let batch = batch.clone();
         let worker = runtime.clone();
-        runtime.pending.fetch_add(1, Ordering::AcqRel);
-        let job = Box::new(move || {
+        let done = done.clone();
+        jobs.push(Box::new(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = Context::new(worker.clone(), Vec::new(), Vec::new());
+                let mut context = Context::new(worker.clone());
                 let epoch = worker.cache_epoch;
                 context.end_cache = EndgameCache::take_thread(epoch);
                 context.end_cache.sync_history_epoch(worker.history_epoch);
@@ -833,21 +803,35 @@ fn score_parallel(
             if outcome.is_err() {
                 worker.control.fail();
             }
-            worker.finish_pending();
-        });
-        if runtime.pool.offer(job, &[]).is_err() {
-            runtime.finish_pending();
-            break;
-        }
-        context.stats.worker_dispatches += 1;
+            let mut rem = parallel::lock(&done.0);
+            *rem -= 1;
+            if *rem == 0 {
+                done.1.notify_all();
+            }
+        }) as parallel::Job);
     }
+    let leftover = runtime.pool.dispatch_batch(jobs);
+    let dispatched = worker_count - leftover.len();
+    if !leftover.is_empty() {
+        let mut rem = parallel::lock(&done.0);
+        *rem -= leftover.len();
+        if *rem == 0 {
+            done.1.notify_all();
+        }
+    }
+    context.stats.worker_dispatches += dispatched as u64;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         batch.run(context, Some(on_move))
     }));
     if outcome.is_err() {
         runtime.control.fail();
     }
-    runtime.drain();
+    {
+        let mut rem = parallel::lock(&done.0);
+        while *rem != 0 {
+            rem = done.1.wait(rem).unwrap_or_else(|p| p.into_inner());
+        }
+    }
     outcome.map_err(|_| Aborted)??;
     if context.aborted() {
         return Err(Aborted);

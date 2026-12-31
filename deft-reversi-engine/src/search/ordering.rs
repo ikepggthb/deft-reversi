@@ -86,7 +86,7 @@ impl Context {
         Ok(-value * value_weight + mobility * mobility_weight + presence)
     }
 
-    /// 広域窓・PV ノード向け統合終盤オーダリング（1/128 石単位、NR7 `evaluate_moves::<PV>` 相当）。
+    /// 広域窓・PV ノード（空き 28〜31 マス）向け統合終盤オーダリング（1/128 石単位）。
     pub(super) fn pv_endgame_ordering_unified(
         &mut self,
         parent_state: &EvalState,
@@ -97,53 +97,18 @@ impl Context {
     ) -> Result<i32, Aborted> {
         const MOBILITY_SELECTIVE: i32 = 160;
         const MOBILITY_EXACT_SEARCH: i32 = 320;
-        const MOBILITY_EXACT_STATIC: i32 = 400;
         const POTENTIAL: i32 = 128;
         const CORNER: i32 = 128;
+        debug_assert!(empties >= 20);
         let selective = self.is_selective();
-        let d1_min = 20u8;
-        let (value, moves) = if empties < d1_min {
-            self.count_work(1)?;
-            let ord_thr: u8 = if self.runtime.model.has_ord16() {
-                ORD16_EXACT_EMPTIES_THRESHOLD
-            } else {
-                15
-            };
-            let use_pen = selective || empties >= ord_thr;
-            self.stats.evaluations += 1;
-            if !use_pen {
-                self.runtime
-                    .model
-                    .evaluate_raw_child(parent_state, &child, bit, flips, false)
-            } else {
-                let (slot, cached) = self.end_cache.eval.probe(child, true);
-                if let Some(raw) = cached {
-                    (raw, child.get_moves())
-                } else {
-                    let (raw, moves) = self.runtime.model.evaluate_raw_child(
-                        parent_state,
-                        &child,
-                        bit,
-                        flips,
-                        true,
-                    );
-                    self.end_cache.eval.store(slot, child, raw, true);
-                    (raw, moves)
-                }
-            }
-        } else {
-            let moves = child.get_moves();
-            let value =
-                self.evaluate_depth1_from_parent(parent_state, child, bit, flips, moves, 65 * 128)?;
-            (value, moves)
-        };
+        let moves = child.get_moves();
+        let value =
+            self.evaluate_depth1_from_parent(parent_state, child, bit, flips, moves, 65 * 128)?;
         let mover = child.opponent_bits();
         let empty = !(mover | child.player_bits());
         let weighted = |m: u64| (m.count_ones() + (m & CORNERS).count_ones()) as i32;
         let mobility_scale = if selective {
             MOBILITY_SELECTIVE
-        } else if empties < d1_min {
-            MOBILITY_EXACT_STATIC
         } else {
             MOBILITY_EXACT_SEARCH
         };
@@ -155,10 +120,10 @@ impl Context {
 
     /// Null-Window ノードの終盤オーダリングスコアを 1/128 石単位で計算します。
     ///
-    /// 子局面の評価値（丸める前の値）から、相手の隅重み付きモビリティ（1 手あたり 2 石）と
-    /// 潜在モビリティ（1 マスあたり 1 石）を引き、着手側の隅の確定石（1 個あたり 1 石）を足します。
-    /// 選択的終盤では 16〜26 空きで 1 手先・27 空き以上で 2 手先を用い、
-    /// 完全読みではビットボード探索の高 NPS を維持するため 22〜28 空きで 1 手先・14 空きは線形のみとします。
+    /// 子局面の評価値（丸める前の値）から、相手の隅重み付きモビリティと
+    /// 潜在モビリティを引き、着手側の隅の確定石を足します。
+    /// 単独選択終盤では空き 15 マスから段階的に深い浅探索（d1〜d6）を使い、
+    /// 完全読みでは空き 20〜31 マスで 1 手先、空き 19 マス未満は静的評価（`Ord16` 含む）を用います。
     pub(super) fn narrow_endgame_ordering(
         &mut self,
         parent_state: &EvalState,
@@ -733,7 +698,7 @@ impl Context {
                 return Ok(64);
             }
             let child = board.after_known_move(bit, flips);
-            let ordering = fast_endgame_ordering(child, child.get_moves(), bit, 0)
+            let ordering = fast_endgame_ordering(child, child.get_moves(), bit)
                 + self.end_cache.history_score(hist_side, sq as u8);
             // SAFETY: 合法手数は最大 64 です。
             unsafe {

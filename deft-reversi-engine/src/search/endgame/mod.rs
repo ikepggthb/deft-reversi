@@ -19,7 +19,7 @@ pub(in crate::search) use ordered::E12EvalHints;
 pub(super) use ordered::endgame_ordering;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) use ordered::{
-    AbdadaStop, FastStop, NeverStop, endgame_ordering_sq, is_aborted_score, ordered_fast,
+    AbdadaStop, NeverStop, endgame_ordering_sq, is_aborted_score, ordered_fast,
     ordered_fast_boundary,
 };
 use parity::{Empties, odd_quadrants, odd_regions, sort_last4};

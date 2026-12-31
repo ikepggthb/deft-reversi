@@ -10,9 +10,9 @@ use super::EvalState;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 use super::local_tt::EndgameCache;
 use super::local_tt::board_hash;
+use super::parity::Empties;
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 use super::parity::without_presorted;
-use super::parity::{Empties, odd_quadrants};
 #[cfg(not(feature = "endgame-pattern-ordering"))]
 use super::shallow::shallow_fast;
 use super::{Aborted, Board, Context, LOCAL_END_MAX, MAX_LOCAL_END};
@@ -1040,7 +1040,6 @@ impl Context {
             }
         }
 
-        let odd = odd_quadrants(!(board.player_bits() | board.opponent_bits()));
         #[cfg(feature = "endgame-pattern-ordering")]
         let ordering_state = if n_empties >= 11 {
             Some(self.end_ordering_state(board))
@@ -1067,7 +1066,7 @@ impl Context {
                     continue;
                 }
             }
-            mv.ordering = endgame_ordering(mv.child, next_moves, 1u64 << mv.square, odd);
+            mv.ordering = endgame_ordering(mv.child, next_moves, 1u64 << mv.square);
         }
 
         let mut best = -65;
@@ -1121,9 +1120,9 @@ impl Context {
 
 /// Edax 由来の高速な終盤ムーブオーダリングスコアを計算します。
 /// 相手の隅重み付き合法手数（少ないほど良い）を最も重視し、次いで自石の隅および隅に隣接する確定辺石、
-/// 同点時のタイブレークとしてマス価値と象限パリティ（奇数個空き領域の優先）を用います。
+/// 同点時のタイブレークとしてマス価値を用います。
 #[inline(always)]
-pub(in crate::search) fn endgame_ordering(child: Board, legal: u64, bit: u64, _odd: u64) -> i32 {
+pub(in crate::search) fn endgame_ordering(child: Board, legal: u64, bit: u64) -> i32 {
     endgame_ordering_sq(child, legal, bit.trailing_zeros() as usize)
 }
 

@@ -245,11 +245,9 @@ fn parallel_matches_serial_at_fixed_depth() {
 }
 #[test]
 #[ignore = "stress suite: run after the resource hold ends"]
-fn ybwc_exact_repetition_and_thread_counts() {
+fn parallel_exact_repetition_and_thread_counts() {
     for threads in [1, 2, 4, 8, 20] {
         let mut engine = engine(threads);
-        let mut splits = 0;
-        let mut helper_jobs = 0;
         for seed in 1..=5 {
             let board = position(seed, 10);
             let expected = reference(board);
@@ -257,18 +255,7 @@ fn ybwc_exact_repetition_and_thread_counts() {
                 let result = engine.search(board, &exact()).unwrap();
                 assert_eq!(result.score, Some(expected));
                 assert_eq!(result.stop_reason, StopReason::Completed);
-                splits += result.stats.splits;
-                helper_jobs += result.stats.helper_jobs;
             }
-        }
-        // TT reuse may finish a search without splitting. An offer can also
-        // miss a worker still releasing its mailbox from the preceding stage.
-        // Require real parallel execution across the repeated workload, while
-        // checking the score and completion of every individual search above.
-        // With 8 or more threads exact nodes split only from 15-17 empties.
-        if (2..8).contains(&threads) {
-            assert!(splits > 0, "no split with {threads} threads");
-            assert!(helper_jobs > 0, "no helper executed with {threads} threads");
         }
     }
     // Too many empties for the brute-force reference: one thread is it.

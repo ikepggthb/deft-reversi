@@ -60,15 +60,10 @@ pub(super) struct Runtime {
     pub(super) control: Control,
     pub(super) generation: u8,
     pub(super) stats: Padded<Mutex<SearchStats>>,
-    pub(super) pending: Padded<AtomicUsize>,
-    pub(super) pending_lock: Mutex<()>,
-    pub(super) pending_ready: Padded<std::sync::Condvar>,
     pub(super) parallel: bool,
     pub(super) threads: usize,
     /// スレッドローカルキャッシュ容量の算出に使う実効並列数（`options.cache_threads.max(options.threads)`）。
     pub(super) cache_threads: usize,
-    /// 終盤完全読みにおいてノード分割（YBWC による並列化）を許可する最小空きマス数（`tree::split_empties`）です。
-    pub(super) split_empties: u8,
     /// 完全読みステージでスレッドローカル終盤ソルバが担当する最大空きマス数（ルート空き数に応じて 12〜15）です。
     pub(super) exact_leaf_max: u8,
     /// 実行中イテレーションの選択率タグ（`Selectivity::quality`）です。0 なら ProbCut なしの全幅探索を行います。
@@ -107,27 +102,6 @@ impl Runtime {
     /// イテレーションの選択率を設定します。前イテレーションの全ワーカー完了後にのみ呼び出してください。
     pub(super) fn set_stage(&self, selectivity: Selectivity) {
         self.quality.store(selectivity.quality(), Ordering::Relaxed);
-    }
-
-    /// `pending` に計上されたヘルパージョブを 1 つ完了させます。
-    /// 最後の 1 つが完了したときは、`drain` が状態確認と待機の間で保持するロック下で通知することで
-    /// 通知の取りこぼし（lost wakeup）を防ぎます。
-    pub(super) fn finish_pending(&self) {
-        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _guard = parallel::lock(&self.pending_lock);
-            self.pending_ready.notify_all();
-        }
-    }
-    /// 投入済みのすべてのヘルパージョブが完了するまで待機します。
-    pub(super) fn drain(&self) {
-        let mut guard = parallel::lock(&self.pending_lock);
-        while self.pending.load(Ordering::Acquire) != 0 {
-            let (next, _) = self
-                .pending_ready
-                .wait_timeout(guard, Duration::from_millis(5))
-                .unwrap_or_else(|p| p.into_inner());
-            guard = next;
-        }
     }
 }
 /// 停止要求・制限到達・ワーカー失敗・祖先分割でのベータカット（より良い手が既に確定したことによる枝刈り）により
@@ -197,8 +171,6 @@ impl Candidate {
 pub(super) struct Context {
     pub(super) runtime: Arc<Runtime>,
     pub(super) stats: SearchStats,
-    pub(super) ancestors: Vec<Arc<Helper>>,
-    pub(super) cuts: Vec<Arc<Padded<AtomicBool>>>,
     pub(super) end_cache: EndgameCache,
     pub(super) abdada: abdada::AbdadaState,
     /// ノード数上限が設定されているか（`enter` の高速経路用）。
@@ -242,13 +214,9 @@ pub(super) fn test_context() -> Context {
         },
         generation: 1,
         stats: Padded(Mutex::new(SearchStats::default())),
-        pending: Padded(AtomicUsize::new(0)),
-        pending_lock: Mutex::new(()),
-        pending_ready: Padded(std::sync::Condvar::new()),
         parallel: false,
         threads: 1,
         cache_threads: 1,
-        split_empties: u8::MAX,
         exact_leaf_max: super::endgame::LOCAL_END_MAX,
         quality: AtomicU8::new(0),
         rules: Arc::from([]),
@@ -263,5 +231,5 @@ pub(super) fn test_context() -> Context {
         cache_epoch: 0,
         history_epoch: 0,
     });
-    Context::new(runtime, Vec::new(), Vec::new())
+    Context::new(runtime)
 }

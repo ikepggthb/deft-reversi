@@ -1007,7 +1007,7 @@ impl AbdadaSession {
     fn run_helper(&self, thread_id: u8) {
         let _live = LiveHelperGuard(&self.live_helpers);
         let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut context = Context::new(self.runtime.clone(), Vec::new(), Vec::new());
+            let mut context = Context::new(self.runtime.clone());
             let cache_epoch = self.runtime.cache_epoch;
             context.end_cache = EndgameCache::take_thread(cache_epoch);
             context
@@ -1468,12 +1468,12 @@ impl Context {
                     FreshClaim::Busy => in_flight.enter(child_hash),
                 };
                 claimed = Some((c, false));
-            } else if (exact && empties <= self.abdada.defer_depth)
-                || (!exact && spec.depth >= MIDGAME_DEEP_ELDEST_CLAIM_DEPTH)
-            {
+            } else if exact && empties <= self.abdada.defer_depth {
                 let contended = in_flight.active_count(child_hash) != 0;
                 claimed = Some((in_flight.enter(child_hash), contended));
-            } else if exact && empties >= DEEP_ELDEST_CLAIM_DEPTH {
+            } else if (exact && empties >= DEEP_ELDEST_CLAIM_DEPTH)
+                || (!exact && spec.depth >= MIDGAME_DEEP_ELDEST_CLAIM_DEPTH)
+            {
                 claimed = Some((in_flight.enter(child_hash), false));
             } else {
                 claimed = Some((Claim::untracked(), false));
@@ -1760,12 +1760,12 @@ impl Context {
                     FreshClaim::Busy => in_flight.enter(child_hash),
                 };
                 (c, false)
-            } else if (exact && empties <= self.abdada.defer_depth)
-                || (!exact && spec.depth >= MIDGAME_DEEP_ELDEST_CLAIM_DEPTH)
-            {
+            } else if exact && empties <= self.abdada.defer_depth {
                 let contended = in_flight.active_count(child_hash) != 0;
                 (in_flight.enter(child_hash), contended)
-            } else if exact && empties >= DEEP_ELDEST_CLAIM_DEPTH {
+            } else if (exact && empties >= DEEP_ELDEST_CLAIM_DEPTH)
+                || (!exact && spec.depth >= MIDGAME_DEEP_ELDEST_CLAIM_DEPTH)
+            {
                 (in_flight.enter(child_hash), false)
             } else {
                 (Claim::untracked(), false)
@@ -1957,13 +1957,10 @@ impl Context {
                     }
                 }
 
-                let contended = if exact {
-                    child_key < self.abdada.defer_depth
-                        && child_key > self.abdada.leaf_depth
-                        && in_flight.active_count(child_hash) != 0
-                } else {
-                    child_key >= self.abdada.defer_depth && in_flight.active_count(child_hash) != 0
-                };
+                let contended = exact
+                    && child_key < self.abdada.defer_depth
+                    && child_key > self.abdada.leaf_depth
+                    && in_flight.active_count(child_hash) != 0;
                 let _claim = in_flight.enter(child_hash);
                 let child_state = if update_child_eval {
                     Some(ensure_st!().played(cand.square.bit(), cand.flips))

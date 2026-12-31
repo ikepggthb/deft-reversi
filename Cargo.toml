@@ -16,7 +16,7 @@ publish = false
 [profile.release]
 lto = "fat"
 opt-level = 3
-# YBWC jobs drain their children and report worker failures on unwind.
+# Search worker threads unwind cleanly and report worker failures via catch_unwind.
 panic = 'unwind'
 codegen-units = 1
 
