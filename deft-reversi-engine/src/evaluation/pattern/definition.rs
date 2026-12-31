@@ -92,7 +92,7 @@ pub const NN_OFFSETS: [usize; NN_PATTERN_COUNT] = {
     out
 };
 
-/// NN 埋め込み表の総状態数（147,582）です。
+/// NN 埋め込み表の総状態数（586,116）です。
 pub const TOTAL_NN_WEIGHTS: usize = {
     let mut total = 0;
     let mut i = 0;

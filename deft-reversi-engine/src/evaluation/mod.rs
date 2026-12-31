@@ -8,10 +8,12 @@
 #[cfg(feature = "endgame-pattern-ordering")]
 mod end_ordering;
 pub mod globals11;
+pub mod ord16;
 pub mod oriented;
 mod pattern;
 mod pen;
 pub mod pure_nnue;
+mod simd;
 use crate::Board;
 use pattern::definition::{
     FEATURE_COORD, N_PATTERNS, NN_OFFSETS, NN_PATTERN_MAP, NN_TABLE_SIZES, PATTERN_OFFSETS,

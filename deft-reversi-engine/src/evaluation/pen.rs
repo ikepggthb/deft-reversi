@@ -71,7 +71,7 @@ impl PenMeta {
         std::array::from_fn(|k| self.hidden[k / 4][4 * j + k % 4])
     }
 
-    /// 線形重み和と PEN 出力を 1 パスのテーブル参照（44 回のランダムロードのみ）で同時に計算します。
+    /// 線形重み和と PEN 出力を 1 パスのテーブル参照（56 回のランダムロードのみ）で同時に計算します。
     #[inline]
     pub(super) fn evaluate_fused(
         &self,
@@ -200,7 +200,7 @@ impl PenMeta {
             i32s[PEN_HIDDEN..2 * PEN_HIDDEN].try_into().unwrap(),
             i32s[2 * PEN_HIDDEN],
         )
-        .map_err(io::Error::other)?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(phase)
     }
 }
@@ -226,7 +226,6 @@ fn count_input(discs: u32) -> u8 {
 }
 
 /// `board` に対する盤面全体入力（0..=127）を `PEN_GLOBALS` 順で返します。トレーナもここから参照します。
-#[cfg_attr(not(feature = "tuning"), allow(dead_code))]
 pub fn global_inputs(board: &Board) -> [u8; PEN_GLOBALS] {
     global_inputs_with_moves(
         board,

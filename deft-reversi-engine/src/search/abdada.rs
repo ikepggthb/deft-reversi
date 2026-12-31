@@ -1249,7 +1249,7 @@ fn with_contended_split<R>(
 impl Context {
     /// 親ノード自身に対する TT カットが他スレッドによって書き込まれていないか再確認します。
     #[inline(always)]
-    fn parent_tt_cutoff_exact(
+    fn parent_tt_cutoff(
         &mut self,
         tt_idx: usize,
         tt_sig: u64,
@@ -1303,7 +1303,7 @@ impl Context {
                 if self.aborted() {
                     return Err(Aborted);
                 }
-                if let Some(score) = self.parent_tt_cutoff_exact(
+                if let Some(score) = self.parent_tt_cutoff(
                     parent_idx,
                     parent_sig,
                     parent_alpha,
@@ -1319,7 +1319,7 @@ impl Context {
             }
             std::hint::spin_loop();
         }
-        if let Some(score) = self.parent_tt_cutoff_exact(
+        if let Some(score) = self.parent_tt_cutoff(
             parent_idx,
             parent_sig,
             parent_alpha,
@@ -1622,7 +1622,7 @@ impl Context {
                                 self.abdada.ancestors.pop(saved_anc);
                                 return Err(Aborted);
                             }
-                            if let Some(score) = self.parent_tt_cutoff_exact(
+                            if let Some(score) = self.parent_tt_cutoff(
                                 tt_idx,
                                 tt_sig,
                                 alpha,
@@ -1690,7 +1690,7 @@ impl Context {
         };
         if depth_key >= post_order_min
             && let Some(score) =
-                self.parent_tt_cutoff_exact(tt_idx, tt_sig, alpha, beta, spec, store_quality)
+                self.parent_tt_cutoff(tt_idx, tt_sig, alpha, beta, spec, store_quality)
         {
             self.abdada.ancestors.pop(saved_anc);
             return Ok(score);
@@ -1853,7 +1853,7 @@ impl Context {
         // 4. 第 2 パス：後回しにした候補手を探索者数が少ない順に探索（TT 再照会つき）
         if !cut_found && !deferred.is_empty() {
             if let Some(score) =
-                self.parent_tt_cutoff_exact(tt_idx, tt_sig, alpha, beta, spec, store_quality)
+                self.parent_tt_cutoff(tt_idx, tt_sig, alpha, beta, spec, store_quality)
             {
                 self.abdada.ancestors.pop(saved_anc);
                 return Ok(score);
@@ -1887,7 +1887,7 @@ impl Context {
                                 self.abdada.ancestors.pop(saved_anc);
                                 return Err(Aborted);
                             }
-                            if let Some(score) = self.parent_tt_cutoff_exact(
+                            if let Some(score) = self.parent_tt_cutoff(
                                 tt_idx,
                                 tt_sig,
                                 alpha,

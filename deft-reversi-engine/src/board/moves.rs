@@ -21,6 +21,7 @@ mod avx2 {
     /// Kogge-Stone 法（倍々シフトで連続する相手石を一気に伝播させる手法）で合法手を求めます。
     #[inline(always)]
     pub fn get_moves(p: u64, o: u64) -> u64 {
+        // SAFETY: `cfg(all(target_arch = "x86_64", target_feature = "avx2"))` により AVX2 はコンパイル時有効。
         unsafe {
             let shift1897 = _mm256_set_epi64x(7, 9, 8, 1);
             let mfliph = _mm256_set_epi64x(

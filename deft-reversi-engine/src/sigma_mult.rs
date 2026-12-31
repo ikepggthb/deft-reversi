@@ -387,6 +387,7 @@ impl SigmaMultModel {
     ) -> f64 {
         let hd = self.head_index(exact, depth, shallow);
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        // SAFETY: AVX2 はコンパイル時有効。`hd < self.head_w.len()` かつ `indices` は有効範囲内。
         let m = unsafe { self.eval_avx2(empties, mob1, mob2, eval, indices, hd) };
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         let m = self.eval_scalar(empties, mob1, mob2, eval, indices, hd);
@@ -449,6 +450,9 @@ impl SigmaMultModel {
         (1.0 + s).clamp(MIN_MULT, MAX_MULT)
     }
 
+    /// # Safety
+    /// AVX2 が利用可能であり、`hd < self.head_w.len()` かつ `indices` の各パターンインデックスが
+    /// `self.emb` の確保範囲内であることを呼び出し側が保証する必要があります。
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[inline]
     unsafe fn eval_avx2(
