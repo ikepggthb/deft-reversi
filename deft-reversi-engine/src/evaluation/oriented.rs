@@ -140,14 +140,26 @@ struct PackedHead {
     /// Global input weights `[3][32]` (`i16` at `ORIENTED_Q_SCALE`).
     w1_glob: [i16; 3 * M3_BLOCK],
     /// Interleaved `(w0[j], w1[j])` pairs for `_mm256_madd_epi16` (`g0*w0 + g1*w1`).
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "avx2")),
+        allow(dead_code)
+    )]
     w1_glob_01: [i16; 2 * M3_BLOCK],
     /// Interleaved `(w2[j], 0)` pairs for `_mm256_madd_epi16` (`g2*w2`).
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "avx2")),
+        allow(dead_code)
+    )]
     w1_glob_20: [i16; 2 * M3_BLOCK],
     /// Layer 1 bias (`i32` at `ORIENTED_Q_SCALE`).
     b1: [i32; M3_BLOCK],
     /// Layer 2 bias (`i32` at `ORIENTED_Q_SCALE`).
     b2: [i32; M3_SECOND],
     /// Output weights permuted into `_mm256_packs_epi32(lo, hi)` lane order `[0..4, 8..12, 4..8, 12..16]`.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "avx2")),
+        allow(dead_code)
+    )]
     output_i16_pack16: [i16; M3_SECOND],
     /// Output weights as `i16` for scalar fallback.
     #[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2"), allow(dead_code))]
