@@ -1417,6 +1417,13 @@ fn save_sm1_binary(
                 w.write_all(&scaled.to_le_bytes())?;
             }
         }
+        if let Some(l2) = &params.layer2 {
+            // 実験用の 2 層目（エンジンの `SL2\0` 拡張ブロック）。入力は `acc / 512`。
+            w.write_all(b"SL2\0")?;
+            for v in l2.v.iter().flatten().chain(&l2.c) {
+                w.write_all(&v.to_le_bytes())?;
+            }
+        }
         w.flush()?;
         drop(w);
 
@@ -1494,7 +1501,10 @@ fn load_sm1_for_eval(
         .into());
     }
     let expected_len = 96 + total_rows_f * HIDDEN * 2 + n_heads_f * HIDDEN * 4;
-    if raw.len() != expected_len {
+    let layer2_len = 4 + (HIDDEN * HIDDEN + HIDDEN) * 4;
+    let has_layer2 =
+        raw.len() == expected_len + layer2_len && &raw[expected_len..expected_len + 4] == b"SL2\0";
+    if raw.len() != expected_len && !has_layer2 {
         return Err(format!(
             "{}: byte length {} != expected {expected_len}",
             path.display(),
@@ -1517,6 +1527,27 @@ fn load_sm1_for_eval(
             params.head_w[hd][k] = v * SCALE_I16;
             off += 4;
         }
+    }
+    if has_layer2 {
+        off += 4;
+        let mut next = || {
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            off += 4;
+            v
+        };
+        let mut l2 = Layer2 {
+            v: [[0.0; HIDDEN]; HIDDEN],
+            c: [0.0; HIDDEN],
+        };
+        for row in &mut l2.v {
+            for v in row.iter_mut() {
+                *v = next();
+            }
+        }
+        for v in &mut l2.c {
+            *v = next();
+        }
+        params.layer2 = Some(l2);
     }
     Ok(params)
 }
@@ -1970,9 +2001,6 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         t0.elapsed().as_secs_f64()
     );
 
-    if args.head2 && args.out.is_some() {
-        return Err("--head2 is experimental and cannot be exported with --out".into());
-    }
     let mut params = ModelParams::new(spec.total_rows, n_heads, args.seed);
     if args.head2 {
         let mut rng = StdRng::seed_from_u64(args.seed ^ 0x7777);

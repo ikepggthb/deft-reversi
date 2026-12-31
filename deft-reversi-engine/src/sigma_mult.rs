@@ -33,6 +33,26 @@ struct Head16([f32; HIDDEN]);
 
 type PatternSpec = (usize, u16, usize);
 
+/// 実験用の 2 層目（`SL2\0` 拡張ブロック）を示すタグです。`.sm1` の末尾に置きます。
+const LAYER2_TAG: &[u8; 4] = b"SL2\0";
+
+/// 実験用: ReLU 後の隠れ層（`acc / 512`）に掛ける 16 → 16 の全結合層（ReLU 付き）です。
+#[derive(Clone, Debug)]
+struct Layer2 {
+    v: [[f32; HIDDEN]; HIDDEN],
+    c: [f32; HIDDEN],
+}
+
+impl Layer2 {
+    fn is_valid(&self) -> bool {
+        self.v
+            .iter()
+            .flatten()
+            .chain(&self.c)
+            .all(|&w| w.is_finite() && w.abs() <= MAX_HEAD_WEIGHT)
+    }
+}
+
 /// 局面依存 MPC 倍率モデル。
 #[derive(Clone, Debug)]
 pub struct SigmaMultModel {
@@ -43,6 +63,8 @@ pub struct SigmaMultModel {
     patterns: Vec<PatternSpec>,
     emb: Vec<Row16>,
     head_w: Vec<Head16>,
+    /// 実験用の 2 層目（なければ従来の 1 層）。
+    layer2: Option<Box<Layer2>>,
     /// 局面倍率適用後に再校正された各選択率ステージの σ 倍率。
     pub sigmas: ProbCutSigmas,
     /// 中盤 ProbCut に適用するか。
@@ -278,6 +300,34 @@ impl SigmaMultModel {
             }
             head_w.push(Head16(row));
         }
+        let layer2 = if bytes.starts_with(LAYER2_TAG) {
+            bytes = &bytes[4..];
+            let mut read_f32 = |bytes: &mut &[u8]| -> io::Result<f32> {
+                bytes.read_exact(&mut f32_buf)?;
+                Ok(f32::from_le_bytes(f32_buf))
+            };
+            let mut l2 = Layer2 {
+                v: [[0.0; HIDDEN]; HIDDEN],
+                c: [0.0; HIDDEN],
+            };
+            for row in &mut l2.v {
+                for v in row.iter_mut() {
+                    *v = read_f32(&mut bytes)?;
+                }
+            }
+            for v in &mut l2.c {
+                *v = read_f32(&mut bytes)?;
+            }
+            if !l2.is_valid() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid layer2 weight in SM1 (non-finite or exceeds safe bound)",
+                ));
+            }
+            Some(Box::new(l2))
+        } else {
+            None
+        };
         if !bytes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -292,6 +342,7 @@ impl SigmaMultModel {
             patterns,
             emb,
             head_w,
+            layer2,
             sigmas,
             apply_midgame: true,
             apply_exact: true,
@@ -309,6 +360,7 @@ impl SigmaMultModel {
                 h.0.iter()
                     .all(|&w| w.is_finite() && w.abs() <= MAX_HEAD_WEIGHT)
             })
+            && self.layer2.as_ref().is_none_or(|l2| l2.is_valid())
     }
 
     /// 実行時オーバーライド（適用対象・再校正 σ 利用・追加スケール）が `.sm1` 既定値のままかを返します。
@@ -349,6 +401,12 @@ impl SigmaMultModel {
         }
         for head in &self.head_w {
             for v in head.0 {
+                out.write_all(&v.to_le_bytes())?;
+            }
+        }
+        if let Some(l2) = &self.layer2 {
+            out.write_all(LAYER2_TAG)?;
+            for v in l2.v.iter().flatten().chain(&l2.c) {
                 out.write_all(&v.to_le_bytes())?;
             }
         }
@@ -429,11 +487,62 @@ impl SigmaMultModel {
         shallow: u8,
     ) -> f64 {
         let hd = self.head_index(exact, depth, shallow, empties);
+        if let Some(l2) = &self.layer2 {
+            return f64::from(self.eval_layer2(l2, empties, mob1, mob2, eval, indices, hd));
+        }
         #[cfg(target_feature = "avx2")]
         let m = unsafe { self.eval_avx2(empties, mob1, mob2, eval, indices, hd) };
         #[cfg(not(target_feature = "avx2"))]
         let m = self.eval_scalar(empties, mob1, mob2, eval, indices, hd);
         f64::from(m)
+    }
+
+    /// 実験用の 2 層目つきの倍率を求めます（埋め込みの和は [`Self::eval_scalar`] と同じ飽和加算）。
+    #[allow(clippy::too_many_arguments)]
+    fn eval_layer2(
+        &self,
+        l2: &Layer2,
+        empties: u8,
+        mob1: usize,
+        mob2: usize,
+        eval: i32,
+        indices: &[u16; 64],
+        hd: usize,
+    ) -> f32 {
+        let mut acc = [0i16; HIDDEN];
+        let mut add = |row: &[i16; HIDDEN]| {
+            for k in 0..HIDDEN {
+                acc[k] = acc[k].saturating_add(row[k]);
+            }
+        };
+        add(&self.emb[OFF_EMPTIES + usize::from(empties).min(60)].0);
+        add(&self.emb[OFF_MOB1 + mob1.min(21)].0);
+        add(&self.emb[OFF_MOB2 + mob2.min(21)].0);
+        if self.use_eval {
+            let eb = (eval.unsigned_abs() as usize).min(63) / 2;
+            add(&self.emb[OFF_EVAL + eb].0);
+        }
+        for &(p, div, off) in &self.patterns {
+            for r in 0..4 {
+                let idx = off + usize::from(indices[p * 4 + r] / div);
+                add(&self.emb[idx].0);
+            }
+        }
+        let mut h = [0.0f32; HIDDEN];
+        for k in 0..HIDDEN {
+            h[k] = f32::from(acc[k].max(0)) / 512.0;
+        }
+        // ヘッド重みは 1 層の形式に合わせて `w / 512` で保存しているので、512 を掛け戻す。
+        let hw = &self.head_w[hd].0;
+        let mut s = 0.0f32;
+        for (j, row) in l2.v.iter().enumerate() {
+            let mut z = l2.c[j];
+            for k in 0..HIDDEN {
+                z += row[k] * h[k];
+            }
+            s += z.max(0.0) * hw[j] * 512.0;
+        }
+        (1.0 + s).clamp(MIN_MULT, MAX_MULT)
     }
 
     #[cfg(any(not(target_feature = "avx2"), test))]
@@ -637,6 +746,7 @@ mod tests {
             patterns,
             emb,
             head_w,
+            layer2: None,
             sigmas: ProbCutSigmas::NORMAL,
             apply_midgame: true,
             apply_exact: true,
@@ -659,6 +769,58 @@ mod tests {
     }
 
     #[test]
+    fn identity_layer2_matches_one_layer_and_round_trips() {
+        let (patterns, total_rows) = patterns_for_set(4).unwrap();
+        let emb: Vec<Row16> = (0..total_rows)
+            .map(|i| {
+                let mut row = [0i16; HIDDEN];
+                for (k, v) in row.iter_mut().enumerate() {
+                    *v = (((i * 17 + k * 31) % 401) as i16) - 200;
+                }
+                Row16(row)
+            })
+            .collect();
+        let head_w = vec![Head16([0.0005; HIDDEN]); 4];
+        let mut v = [[0.0f32; HIDDEN]; HIDDEN];
+        for (j, row) in v.iter_mut().enumerate() {
+            row[j] = 1.0;
+        }
+        let mut model = SigmaMultModel {
+            feature_set: 4,
+            head_mode: 1,
+            use_eval: true,
+            patterns,
+            emb,
+            head_w,
+            layer2: None,
+            sigmas: ProbCutSigmas::NORMAL,
+            apply_midgame: true,
+            apply_exact: true,
+            use_recal_sigmas: true,
+            scale: 1.0,
+        };
+        let mut indices = [0u16; 64];
+        for (i, x) in indices.iter_mut().enumerate() {
+            *x = ((i * 733) % 6000) as u16;
+        }
+        let one = model.multiplier(28, 9, 11, -14, &indices, false, 6, 2);
+        model.layer2 = Some(Box::new(Layer2 {
+            v,
+            c: [0.0; HIDDEN],
+        }));
+        let two = model.multiplier(28, 9, 11, -14, &indices, false, 6, 2);
+        assert!((one - two).abs() < 1e-5, "one={one} two={two}");
+
+        let mut bytes = Vec::new();
+        model.write_to(&mut bytes).unwrap();
+        let loaded = SigmaMultModel::from_bytes(&bytes).unwrap();
+        assert!(loaded.layer2.is_some());
+        let mut again = Vec::new();
+        loaded.write_to(&mut again).unwrap();
+        assert_eq!(bytes, again);
+    }
+
+    #[test]
     fn per_depth_preserves_parity_for_deep_depths() {
         let model = SigmaMultModel {
             feature_set: 0,
@@ -667,6 +829,7 @@ mod tests {
             patterns: Vec::new(),
             emb: vec![Row16([0; HIDDEN]); GLOBALS_ROWS],
             head_w: vec![Head16([0.0; HIDDEN]); 9],
+            layer2: None,
             sigmas: ProbCutSigmas::NORMAL,
             apply_midgame: true,
             apply_exact: true,
