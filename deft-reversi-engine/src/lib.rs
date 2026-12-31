@@ -56,7 +56,9 @@ pub use search::{
     SEARCH_SEMANTICS_REVISION, SearchPlan, SearchRequest, SearchResult, SearchStats, Selectivity,
     StopHandle, StopReason, level_reading,
 };
-pub use sigma_mult::SigmaMultModel;
+pub use sigma_mult::{
+    SigmaMultModel, head_count as sigma_mult_head_count, head_index as sigma_mult_head_index,
+};
 pub use types::{Action, Moves, Square};
 pub use worker::{EngineWorker, SearchHandle};
 

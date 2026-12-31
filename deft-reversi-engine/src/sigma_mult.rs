@@ -101,6 +101,75 @@ fn patterns_for_set(feature_set: u8) -> io::Result<(Vec<PatternSpec>, usize)> {
     Ok((out, off))
 }
 
+/// `head_mode` ID ごとのヘッド数を返します（未知の ID は `None`）。
+///
+/// - `0`: 中盤 1 ＋ 終盤 1、`1`: 中盤偶奇 2 ＋ 終盤偶奇 2、`2`: 中盤 `d=4..=10` の 7 ＋ 終盤偶奇 2、
+///   `3`: 共有 1、`4`: 浅探索偶奇 2、`5`: `2` の各ヘッドを空きマス数 3 段階に分けた 27。
+pub fn head_count(head_mode: u8) -> Option<usize> {
+    match head_mode {
+        0 => Some(2),
+        1 => Some(4),
+        2 => Some(9),
+        3 => Some(1),
+        4 => Some(2),
+        5 => Some(PHASE_BUCKETS * 9),
+        _ => None,
+    }
+}
+
+/// `head_mode = 5` の空きマス数の段階数です。
+const PHASE_BUCKETS: usize = 3;
+
+/// `head_mode = 5` で使う空きマス数の段階（`0..PHASE_BUCKETS`）です。
+///
+/// 中盤は `e <= 25` / `26..=38` / `e >= 39`、終盤完全読みは `e <= 14` / `15..=17` / `e >= 18` で分けます
+/// （学習データの空きマス数がほぼ均等に分かれる境目です）。
+#[inline(always)]
+fn phase_bucket(exact: bool, empties: u8) -> usize {
+    let (lo, hi) = if exact { (14, 17) } else { (25, 38) };
+    usize::from(empties > lo) + usize::from(empties > hi)
+}
+
+/// 学習器とエンジンで共有するヘッド番号の計算です。
+///
+/// `depth` は中盤なら深い探索の深さ、終盤完全読みなら空きマス数、`shallow` は浅い探索の深さです。
+#[inline(always)]
+pub fn head_index(head_mode: u8, exact: bool, depth: u8, shallow: u8, empties: u8) -> usize {
+    let per_depth = || {
+        if exact {
+            7 + usize::from(shallow & 1)
+        } else if depth <= 10 {
+            usize::from(depth.saturating_sub(4))
+        } else {
+            // d=9 (odd) is head 5, d=10 (even) is head 6.
+            6 - usize::from(depth & 1)
+        }
+    };
+    match head_mode {
+        0 => usize::from(exact),
+        1 => {
+            if exact {
+                2 + usize::from(shallow & 1)
+            } else {
+                usize::from(depth & 1)
+            }
+        }
+        2 => per_depth(),
+        3 => 0,
+        4 => usize::from(shallow & 1),
+        5 => {
+            // 中盤 7 ヘッド × 3 段階（0..21）、終盤偶奇 2 ヘッド × 3 段階（21..27）。
+            let bucket = phase_bucket(exact, empties);
+            if exact {
+                7 * PHASE_BUCKETS + bucket * 2 + usize::from(shallow & 1)
+            } else {
+                bucket * 7 + per_depth()
+            }
+        }
+        _ => 0,
+    }
+}
+
 impl SigmaMultModel {
     /// `.sm1` バイナリファイルから局面依存 MPC 倍率モデルを読み込みます。
     pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -121,12 +190,12 @@ impl SigmaMultModel {
         let mut meta = [0u8; 4];
         bytes.read_exact(&mut meta)?;
         let [feature_set, head_mode, use_eval, hidden] = meta;
-        if head_mode > 4 {
+        let Some(expected_heads) = head_count(head_mode) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown sigma_mult head_mode {head_mode}"),
             ));
-        }
+        };
         if use_eval > 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -152,14 +221,6 @@ impl SigmaMultModel {
                 format!("row count mismatch: got {total_rows}, expected {expected_rows}"),
             ));
         }
-        let expected_heads = match head_mode {
-            0 => 2,
-            1 => 4,
-            2 => 9,
-            3 => 1,
-            4 => 2,
-            _ => unreachable!(),
-        };
         if n_heads != expected_heads {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -349,31 +410,8 @@ impl SigmaMultModel {
     }
 
     #[inline(always)]
-    fn head_index(&self, exact: bool, depth: u8, shallow: u8) -> usize {
-        let idx = match self.head_mode {
-            0 => usize::from(exact),
-            1 => {
-                if exact {
-                    2 + usize::from(shallow & 1)
-                } else {
-                    usize::from(depth & 1)
-                }
-            }
-            2 => {
-                if exact {
-                    7 + usize::from(shallow & 1)
-                } else if depth <= 10 {
-                    usize::from(depth.saturating_sub(4))
-                } else {
-                    // d=9 (odd) is head 5, d=10 (even) is head 6.
-                    6 - usize::from(depth & 1)
-                }
-            }
-            3 => 0,
-            4 => usize::from(shallow & 1),
-            _ => 0,
-        };
-        idx.min(self.head_w.len() - 1)
+    fn head_index(&self, exact: bool, depth: u8, shallow: u8, empties: u8) -> usize {
+        head_index(self.head_mode, exact, depth, shallow, empties).min(self.head_w.len() - 1)
     }
 
     /// 指定局面の標準偏差倍率（`0.15..=5.0`）を返します。
@@ -390,7 +428,7 @@ impl SigmaMultModel {
         depth: u8,
         shallow: u8,
     ) -> f64 {
-        let hd = self.head_index(exact, depth, shallow);
+        let hd = self.head_index(exact, depth, shallow, empties);
         #[cfg(target_feature = "avx2")]
         let m = unsafe { self.eval_avx2(empties, mob1, mob2, eval, indices, hd) };
         #[cfg(not(target_feature = "avx2"))]
@@ -611,7 +649,7 @@ mod tests {
         }
         for exact in [false, true] {
             for depth in [4u8, 5, 12, 20] {
-                let hd = model.head_index(exact, depth, depth / 3);
+                let hd = model.head_index(exact, depth, depth / 3, 28);
                 let sc = model.eval_scalar(28, 9, 11, -14, &indices, hd);
                 let fast =
                     model.multiplier(28, 9, 11, -14, &indices, exact, depth, depth / 3) as f32;
@@ -635,15 +673,50 @@ mod tests {
             use_recal_sigmas: true,
             scale: 1.0,
         };
-        assert_eq!(model.head_index(false, 4, 0), 0);
-        assert_eq!(model.head_index(false, 9, 3), 5);
-        assert_eq!(model.head_index(false, 10, 2), 6);
-        assert_eq!(model.head_index(false, 11, 3), 5);
-        assert_eq!(model.head_index(false, 12, 4), 6);
-        assert_eq!(model.head_index(false, 15, 5), 5);
-        assert_eq!(model.head_index(false, 16, 4), 6);
-        assert_eq!(model.head_index(true, 18, 4), 7);
-        assert_eq!(model.head_index(true, 19, 5), 8);
+        assert_eq!(model.head_index(false, 4, 0, 30), 0);
+        assert_eq!(model.head_index(false, 9, 3, 30), 5);
+        assert_eq!(model.head_index(false, 10, 2, 30), 6);
+        assert_eq!(model.head_index(false, 11, 3, 30), 5);
+        assert_eq!(model.head_index(false, 12, 4, 30), 6);
+        assert_eq!(model.head_index(false, 15, 5, 30), 5);
+        assert_eq!(model.head_index(false, 16, 4, 30), 6);
+        assert_eq!(model.head_index(true, 18, 4, 30), 7);
+        assert_eq!(model.head_index(true, 19, 5, 30), 8);
+    }
+
+    #[test]
+    fn per_depth_phase_splits_each_per_depth_head_into_three_buckets() {
+        assert_eq!(head_count(5), Some(27));
+        for (exact, depth, shallow) in [
+            (false, 4, 0),
+            (false, 9, 3),
+            (false, 12, 4),
+            (true, 18, 4),
+            (true, 19, 5),
+        ] {
+            let base = head_index(2, exact, depth, shallow, 30);
+            let mut seen = Vec::new();
+            for empties in [12u8, 14, 15, 17, 18, 25, 26, 38, 39, 52] {
+                let hd = head_index(5, exact, depth, shallow, empties);
+                assert!(hd < 27);
+                if exact {
+                    assert_eq!(hd, 21 + phase_bucket(true, empties) * 2 + (base - 7));
+                } else {
+                    assert_eq!(hd, phase_bucket(false, empties) * 7 + base);
+                }
+                seen.push(hd);
+            }
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), 3);
+        }
+        assert_eq!(phase_bucket(false, 25), 0);
+        assert_eq!(phase_bucket(false, 26), 1);
+        assert_eq!(phase_bucket(false, 38), 1);
+        assert_eq!(phase_bucket(false, 39), 2);
+        assert_eq!(phase_bucket(true, 14), 0);
+        assert_eq!(phase_bucket(true, 15), 1);
+        assert_eq!(phase_bucket(true, 18), 2);
     }
 
     #[test]

@@ -704,6 +704,9 @@ pub enum HeadMode {
     Parity,
     /// 推奨既定: 中盤 `d=4..=10`（7 ヘッド、`d>10` は偶奇折返し）＋終盤偶奇 2 ヘッド（9 ヘッド）。
     PerDepth,
+    /// `per-depth` の各ヘッドを空きマス数 3 段階に分けた 27 ヘッド
+    /// （中盤 `e<=25` / `26..=38` / `e>=39`、終盤 `e<=14` / `15..=17` / `e>=18`）。
+    PerDepthPhase,
 }
 
 /// `sm-train` サブコマンドの CLI 引数。
@@ -947,37 +950,13 @@ struct SamplePos {
 }
 
 fn head_count(mode: HeadMode) -> usize {
-    match mode {
-        HeadMode::Unified1 => 1,
-        HeadMode::UnifiedParity => 2,
-        HeadMode::Shared1 => 2,
-        HeadMode::Parity => 4,
-        HeadMode::PerDepth => 9,
-    }
+    deft_reversi_engine::sigma_mult_head_count(head_mode_id(mode)).expect("known head mode")
 }
 
-fn head_index(mode: HeadMode, exact: bool, depth: u8, shallow: u8) -> u8 {
-    match mode {
-        HeadMode::Unified1 => 0,
-        HeadMode::UnifiedParity => shallow & 1,
-        HeadMode::Shared1 => u8::from(exact),
-        HeadMode::Parity => {
-            if exact {
-                2 + (shallow & 1)
-            } else {
-                depth & 1
-            }
-        }
-        HeadMode::PerDepth => {
-            if exact {
-                7 + (shallow & 1)
-            } else if depth <= 10 {
-                depth.saturating_sub(4)
-            } else {
-                6 - (depth & 1)
-            }
-        }
-    }
+/// エンジンと同じ規則でヘッド番号を求めます（`depth` は中盤なら深い探索の深さ、終盤なら空きマス数）。
+fn head_index(mode: HeadMode, exact: bool, depth: u8, shallow: u8, empties: u8) -> u8 {
+    deft_reversi_engine::sigma_mult_head_index(head_mode_id(mode), exact, depth, shallow, empties)
+        as u8
 }
 
 fn read_tsv_model_sha256(path: &Path) -> Result<Option<String>> {
@@ -1057,7 +1036,7 @@ fn load_positions(
                 let pred = rule.slope * f64::from(vals[usize::from(s)]) + rule.intercept;
                 let u = ((f64::from(vals[d]) - pred) / rule.deviation) as f32;
                 targets.push(Target {
-                    head: head_index(head_mode, false, depth, s),
+                    head: head_index(head_mode, false, depth, s, empties),
                     exact: false,
                     depth,
                     empties,
@@ -1075,7 +1054,7 @@ fn load_positions(
                     let pred = rule.slope * f64::from(vals[usize::from(s)]) + rule.intercept;
                     let u = ((f64::from(exact_val) - pred) / rule.deviation) as f32;
                     targets.push(Target {
-                        head: head_index(head_mode, true, empties, s),
+                        head: head_index(head_mode, true, empties, s, empties),
                         exact: true,
                         depth: empties,
                         empties,
@@ -1327,6 +1306,7 @@ fn head_mode_id(mode: HeadMode) -> u8 {
         HeadMode::PerDepth => 2,
         HeadMode::Unified1 => 3,
         HeadMode::UnifiedParity => 4,
+        HeadMode::PerDepthPhase => 5,
     }
 }
 
@@ -2046,9 +2026,13 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                                     let sh = f64::from(rec.values[0]);
                                     let pred = rule.slope * sh + rule.intercept;
                                     let u = ((f64::from(rec.exact) - pred) / rule.deviation) as f32;
-                                    let hd =
-                                        head_index(head_mode, true, empties, rule.shallow_depth)
-                                            as usize;
+                                    let hd = head_index(
+                                        head_mode,
+                                        true,
+                                        empties,
+                                        rule.shallow_depth,
+                                        empties,
+                                    ) as usize;
                                     apply_target(hd, u, exact_weight);
                                 }
                             } else if rec.kind == KIND_MID_FULL {
@@ -2062,7 +2046,8 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                                         let pred = rule.slope * sh + rule.intercept;
                                         let u = ((f64::from(rec.values[d]) - pred) / rule.deviation)
                                             as f32;
-                                        let hd = head_index(head_mode, false, d as u8, s) as usize;
+                                        let hd = head_index(head_mode, false, d as u8, s, empties)
+                                            as usize;
                                         apply_target(hd, u, 1.0);
                                     }
                                 }
@@ -2074,7 +2059,8 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                                     let sh = f64::from(rec.values[usize::from(s)]);
                                     let pred = rule.slope * sh + rule.intercept;
                                     let u = ((f64::from(rec.exact) - pred) / rule.deviation) as f32;
-                                    let hd = head_index(head_mode, true, empties, s) as usize;
+                                    let hd =
+                                        head_index(head_mode, true, empties, s, empties) as usize;
                                     apply_target(hd, u, exact_weight);
                                 }
                             }
@@ -2256,6 +2242,7 @@ mod tests {
             (FeatureSet::Core6, HeadMode::PerDepth),
             (FeatureSet::Lines8, HeadMode::Parity),
             (FeatureSet::Globals, HeadMode::Unified1),
+            (FeatureSet::Globals, HeadMode::PerDepthPhase),
         ] {
             let spec = FeatureSpec::new(fset, true);
             let n_heads = head_count(hmode);
