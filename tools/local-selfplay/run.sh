@@ -22,7 +22,7 @@ TT_MIB="${TT_MIB:-8}"
 MID_DEPTH="${MID_DEPTH:-12}"
 EXACT_EMPTIES="${EXACT_EMPTIES:-20}"
 SELECTIVITY="${SELECTIVITY:-83}"
-BALANCED_RATIO="${BALANCED_RATIO:-0.35}"
+BALANCED_RATIO="${BALANCED_RATIO:-0.0}"
 BALANCED_MAX_ABS="${BALANCED_MAX_ABS:-4}"
 K_WEIGHTS="${K_WEIGHTS:-11:1.4,16:1.0,22:0.8,30:0.6,38:0.45,46:0.25}"
 
@@ -50,7 +50,7 @@ echo "=== local-selfplay ==="
 echo "  out_dir         : $OUT_DIR"
 echo "  model           : $MODEL"
 echo "  seeds           : $SEEDS"
-echo "  xot             : $XOT"
+echo "  xot             : ${XOT:-<disabled (pure random 8-ply seeds)>}"
 echo "  threads / tt    : $THREADS / ${TT_MIB} MiB"
 echo "  depth / exact   : d=${MID_DEPTH} (${MID_DEPTH}-1/${MID_DEPTH}) @ ${SELECTIVITY}%, exact=${EXACT_EMPTIES}"
 echo "  k_weights       : $K_WEIGHTS (pure random + skip perturbed search)"
@@ -65,10 +65,14 @@ for ((c = 0; c < CHUNKS; c++)); do
   seed=$((BASE_SEED + c))
   gid_off=$((BASE_GAME_ID_OFFSET + c * GAMES_PER_CHUNK))
   echo "[chunk $((c + 1))/$CHUNKS] starting: seed=$seed game_id_offset=$gid_off games=$GAMES_PER_CHUNK"
+  XOT_ARGS=()
+  if [[ "$BALANCED_RATIO" != "0" && "$BALANCED_RATIO" != "0.0" && -n "$XOT" && -f "$XOT" ]]; then
+    XOT_ARGS=(--xot "$XOT")
+  fi
   "$BIN" generate-selfplay \
     --model "$MODEL" \
     --seeds "$SEEDS" \
-    --xot "$XOT" \
+    "${XOT_ARGS[@]}" \
     --out-dir "$OUT_DIR" \
     --games "$GAMES_PER_CHUNK" \
     --seed "$seed" \
