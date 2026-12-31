@@ -258,23 +258,29 @@ impl Context {
         self.stats.nodes += count;
         Ok(())
     }
-    /// 差分評価状態を用いて静的評価値を計算します（スレッドローカル評価キャッシュを使用）。
+    /// 差分評価状態と指定評価モード（`use_pen`: フル評価 / `false`: 終盤軽量オーダリング）で
+    /// 静的評価値を計算します（スレッドローカル評価キャッシュを使用）。
     #[inline(never)]
-    pub(super) fn evaluate(&mut self, board: Board, state: &EvalState) -> i32 {
+    pub(super) fn evaluate_mode(&mut self, board: Board, state: &EvalState, use_pen: bool) -> i32 {
         self.stats.evaluations += 1;
-        let (slot, cached) = self.end_cache.eval.probe(board, true);
+        let (slot, cached) = self.end_cache.eval.probe(board, use_pen);
         let raw = if let Some(raw) = cached {
             raw
         } else {
             let (raw, _) = self.runtime.model.evaluate_raw_indices_and_moves(
                 &board,
                 state.current_indices(),
-                true,
+                use_pen,
             );
-            self.end_cache.eval.store(slot, board, raw, true);
+            self.end_cache.eval.store(slot, board, raw, use_pen);
             raw
         };
-        ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
+        round_raw(raw)
+    }
+    /// 差分評価状態を用いて静的評価値を計算します（スレッドローカル評価キャッシュを使用）。
+    #[inline(always)]
+    pub(super) fn evaluate(&mut self, board: Board, state: &EvalState) -> i32 {
+        self.evaluate_mode(board, state, true)
     }
     /// 計算済みの合法手マスク `moves` を再利用して静的評価値を計算します（スレッドローカル評価キャッシュを使用）。
     #[inline(never)]
@@ -298,7 +304,7 @@ impl Context {
             self.end_cache.eval.store(slot, board, raw, true);
             raw
         };
-        ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
+        round_raw(raw)
     }
     /// 静的評価値と、そのモビリティ計算で副産物として得られた合法手ビットマスクを返します。
     #[inline(never)]
@@ -316,7 +322,7 @@ impl Context {
             self.end_cache.eval.store(slot, board, raw, true);
             (raw, moves)
         };
-        (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
+        (round_raw(raw), moves)
     }
     /// Null-Window 子ノードで `EvalState` の差分更新が必要かを判定します。
     /// 広域窓の `node()` へ渡す `Position` には常に最新の `EvalState` が必要なため、この判定は
@@ -832,18 +838,19 @@ impl Context {
             && !skip_contended_pc
         {
             let st = ensure_state!();
-            if let Some(score) = self.probcut_ex(
+            if let Some(score) = self.probcut(ProbCutQuery {
                 board,
-                st,
+                state: st,
                 depth,
                 alpha,
                 beta,
                 exact,
                 moves,
                 strict_probcut,
+                hints: None,
                 cut_node,
-                skip_fh_by_tt,
-            )? {
+                skip_fail_high: skip_fh_by_tt,
+            })? {
                 if self.abdada.active && store_quality != 0 && !self.abdada_aborted() {
                     let keep_best = cached.map_or(64, |e| e.best);
                     self.store_nws_at(
@@ -889,15 +896,17 @@ impl Context {
                     if in_flight.active_count(child_hash) != 0
                         && let Some(cut_score) = self.wait_busy_leaf_nws(
                             in_flight,
-                            tt_idx,
-                            tt_sig,
-                            alpha,
-                            beta,
-                            spec,
+                            abdada::ParentTt {
+                                idx: tt_idx,
+                                sig: tt_sig,
+                                alpha,
+                                beta,
+                                spec,
+                                store_quality,
+                            },
                             child_board,
                             child_hash,
                             child_spec,
-                            store_quality,
                         )?
                     {
                         return Ok(cut_score);
@@ -983,11 +992,12 @@ impl Context {
         };
 
         if use_abdada_here {
-            return self.nws_search_moves_abdada(
+            return self.nws_search_moves_abdada(abdada::NwsAbdadaArgs {
                 board,
                 state,
-                &mut owned_state,
+                owned_state: &mut owned_state,
                 candidates,
+                raw_count,
                 alpha,
                 beta,
                 spec,
@@ -1005,7 +1015,7 @@ impl Context {
                 store_quality,
                 update_child_eval,
                 selective,
-            );
+            });
         }
 
         let mut best_score = -65;
@@ -1113,24 +1123,7 @@ impl Context {
                         let use_pen = selective
                             || !self.runtime.model.has_ord16()
                             || empties >= super::ordering::ORD16_EXACT_EMPTIES_THRESHOLD;
-                        let eval = if use_pen {
-                            self.evaluate(board, st)
-                        } else {
-                            self.stats.evaluations += 1;
-                            let (slot, cached) = self.end_cache.eval.probe(board, false);
-                            let raw = if let Some(raw) = cached {
-                                raw
-                            } else {
-                                let (raw, _) = self.runtime.model.evaluate_raw_indices_and_moves(
-                                    &board,
-                                    st.current_indices(),
-                                    false,
-                                );
-                                self.end_cache.eval.store(slot, board, raw, false);
-                                raw
-                            };
-                            ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
-                        };
+                        let eval = self.evaluate_mode(board, st, use_pen);
                         eval + 10 < alpha
                     });
                 if skip_eval_ordering {
@@ -1332,17 +1325,19 @@ impl Context {
                     &owned
                 }
             };
-            if let Some(score) = self.probcut_with_hints(
+            if let Some(score) = self.probcut(ProbCutQuery {
                 board,
-                st,
-                spec.depth,
+                state: st,
+                depth: spec.depth,
                 alpha,
                 beta,
-                true,
+                exact: true,
                 moves,
-                false,
-                Some(&mut hints),
-            )? {
+                strict_probcut: false,
+                hints: Some(&mut hints),
+                cut_node: true,
+                skip_fail_high: false,
+            })? {
                 return Ok(score);
             }
         }
@@ -1941,16 +1936,19 @@ impl Context {
         if self.quality_override != 0
             && allow_probcut
             && (!exact || board.empty_count() >= self.active_endgame_probcut_min())
-            && let Some(score) = self.probcut(
+            && let Some(score) = self.probcut(ProbCutQuery {
                 board,
-                &state,
+                state: &state,
                 depth,
                 alpha,
                 beta,
                 exact,
                 moves,
                 strict_probcut,
-            )?
+                hints: None,
+                cut_node: true,
+                skip_fail_high: false,
+            })?
         {
             return Ok(Line::leaf(score));
         }
@@ -1996,7 +1994,7 @@ impl Context {
             };
         if use_abdada_pv {
             let candidates = &mut candidates[..count];
-            return self.node_search_moves_abdada(
+            return self.node_search_moves_abdada(abdada::NodePvAbdadaArgs {
                 position,
                 candidates,
                 window,
@@ -2010,7 +2008,7 @@ impl Context {
                 quality,
                 tt_move,
                 second,
-            );
+            });
         }
         let preferred =
             if let Some(index) = (0..count).find(|&i| candidates[i].square.index() == tt_move) {
@@ -2226,7 +2224,7 @@ impl Context {
         let mut index = start;
         while index < count {
             pick_best(candidates, index);
-            let (line, _) = self.sibling(
+            let line = self.sibling(
                 position,
                 candidates[index],
                 (alpha, beta),
@@ -2300,17 +2298,16 @@ impl Context {
     }
 
     /// 2 番目以降の手を Null-Window で探索し、窓内（`alpha < score < beta`）に入った場合だけフルウィンドウで再探索します。
-    /// 戻り値は探索結果と、実際に使用した実効 `alpha`（共有 `alpha` が途中で引き上げられた場合は更新後の値、
-    /// すでに `beta` に達して打ち切った場合は `beta`）のペアです。
+    /// ABDADA から呼ばれる場合は、高コストなフルウィンドウ再探索に入る前に `claim` を解放して他スレッドの協力を許します。
     pub(super) fn sibling(
         &mut self,
         position: Position,
         candidate: Candidate,
-        (mut alpha, beta): (i32, i32),
+        (alpha, beta): (i32, i32),
         spec: SearchSpec,
         child_cut_node: bool,
-        shared_alpha: Option<&std::sync::atomic::AtomicI32>,
-    ) -> Result<(Line, i32), Aborted> {
+        mut claim: Option<abdada::Claim<'_>>,
+    ) -> Result<Line, Aborted> {
         let bit = candidate.square.bit();
         let child_board = position.board.after_known_move(bit, candidate.flips);
         let update_eval = self.child_needs_eval_nws(position.board, spec.exact);
@@ -2319,42 +2316,17 @@ impl Context {
         } else {
             None
         };
-        let mut score = -self.nws_node(
+        let score = -self.nws_node(
             child_board,
             child_state.as_ref(),
             -alpha - 1,
             spec,
             child_cut_node,
         )?;
+        if self.abdada_aborted() {
+            return Err(Aborted);
+        }
         if score > alpha && score < beta {
-            // 並列分割点では、NWS 探索中に他スレッドが `alpha` を引き上げている場合があるため
-            // 高価なフルウィンドウ再探索に入る前に最新の `alpha` を再確認します。
-            // fail-high スコアは下界に過ぎないため、`latest < beta` の間は必ず最新 `alpha` で NWS 再検証します。
-            if let Some(sa) = shared_alpha {
-                let latest = sa.load(Ordering::Acquire);
-                if latest >= beta {
-                    let mut line = Line::leaf(score);
-                    line.actions[0] = Some(candidate.action());
-                    line.len = 1;
-                    return Ok((line, beta));
-                }
-                if latest > alpha {
-                    alpha = latest;
-                    score = -self.nws_node(
-                        child_board,
-                        child_state.as_ref(),
-                        -alpha - 1,
-                        spec,
-                        child_cut_node,
-                    )?;
-                    if score <= alpha || score >= beta {
-                        let mut line = Line::leaf(score);
-                        line.actions[0] = Some(candidate.action());
-                        line.len = 1;
-                        return Ok((line, alpha));
-                    }
-                }
-            }
             if spec.exact && self.is_selective() && beta - alpha == 2 && (alpha & 1) != 0 {
                 let score2 = -self.nws_node(
                     child_board,
@@ -2363,12 +2335,18 @@ impl Context {
                     spec,
                     child_cut_node,
                 )?;
+                if self.abdada_aborted() {
+                    return Err(Aborted);
+                }
                 if score2 >= beta {
                     let mut line = Line::leaf(score2);
                     line.actions[0] = Some(candidate.action());
                     line.len = 1;
-                    return Ok((line, alpha));
+                    return Ok(line);
                 }
+            }
+            if let Some(c) = claim.take() {
+                drop(c);
             }
             let next_state = match child_state {
                 Some(s) => s,
@@ -2383,28 +2361,17 @@ impl Context {
                 -alpha,
                 spec,
             )?;
-            return Ok((Line::prepend(candidate.action(), &child), alpha));
+            return Ok(Line::prepend(candidate.action(), &child));
         }
         let mut line = Line::leaf(score);
         line.actions[0] = Some(candidate.action());
         line.len = 1;
-        Ok((line, alpha))
+        Ok(line)
     }
 
     /// Multi-ProbCut（MPC）：浅い探索結果と回帰モデルを用いて、高い確率でベータカットまたはアルファカットを判定します。
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn probcut(
-        &mut self,
-        board: Board,
-        state: &EvalState,
-        depth: u8,
-        alpha: i32,
-        beta: i32,
-        exact: bool,
-        moves: u64,
-        strict_probcut: bool,
-    ) -> Result<Option<i32>, Aborted> {
-        self.probcut_with_hints_ex(
+    pub(super) fn probcut(&mut self, query: ProbCutQuery<'_>) -> Result<Option<i32>, Aborted> {
+        let ProbCutQuery {
             board,
             state,
             depth,
@@ -2413,84 +2380,10 @@ impl Context {
             exact,
             moves,
             strict_probcut,
-            None,
-            true,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn probcut_ex(
-        &mut self,
-        board: Board,
-        state: &EvalState,
-        depth: u8,
-        alpha: i32,
-        beta: i32,
-        exact: bool,
-        moves: u64,
-        strict_probcut: bool,
-        cut_node: bool,
-        skip_fail_high: bool,
-    ) -> Result<Option<i32>, Aborted> {
-        self.probcut_with_hints_ex(
-            board,
-            state,
-            depth,
-            alpha,
-            beta,
-            exact,
-            moves,
-            strict_probcut,
-            None,
+            mut hints,
             cut_node,
             skip_fail_high,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn probcut_with_hints(
-        &mut self,
-        board: Board,
-        state: &EvalState,
-        depth: u8,
-        alpha: i32,
-        beta: i32,
-        exact: bool,
-        moves: u64,
-        strict_probcut: bool,
-        hints: Option<&mut super::endgame::E12EvalHints>,
-    ) -> Result<Option<i32>, Aborted> {
-        self.probcut_with_hints_ex(
-            board,
-            state,
-            depth,
-            alpha,
-            beta,
-            exact,
-            moves,
-            strict_probcut,
-            hints,
-            true,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn probcut_with_hints_ex(
-        &mut self,
-        board: Board,
-        state: &EvalState,
-        depth: u8,
-        alpha: i32,
-        beta: i32,
-        exact: bool,
-        moves: u64,
-        strict_probcut: bool,
-        mut hints: Option<&mut super::endgame::E12EvalHints>,
-        cut_node: bool,
-        skip_fail_high: bool,
-    ) -> Result<Option<i32>, Aborted> {
+        } = query;
         let quality = self.active_quality(strict_probcut);
         if quality == 0 {
             return Ok(None);
@@ -2829,16 +2722,19 @@ impl Context {
             && (self.quality_override != 0 || self.is_selective())
             && depth >= self.runtime.midgame_probcut_min;
         if can_probcut
-            && let Some(score) = self.probcut(
+            && let Some(score) = self.probcut(ProbCutQuery {
                 board,
                 state,
                 depth,
                 alpha,
                 beta,
-                false,
+                exact: false,
                 moves,
                 strict_probcut,
-            )?
+                hints: None,
+                cut_node: true,
+                skip_fail_high: false,
+            })?
         {
             return Ok(score);
         }
@@ -3087,6 +2983,27 @@ impl Context {
     }
 }
 
+/// 1/128 石単位の生評価値を `[-64, 64]` の整数石差へ四捨五入します。
+#[inline(always)]
+pub(super) fn round_raw(raw: i32) -> i32 {
+    ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
+}
+
+/// Multi-ProbCut 照会の入力パラメータです。
+pub(super) struct ProbCutQuery<'a> {
+    pub board: Board,
+    pub state: &'a EvalState,
+    pub depth: u8,
+    pub alpha: i32,
+    pub beta: i32,
+    pub exact: bool,
+    pub moves: u64,
+    pub strict_probcut: bool,
+    pub hints: Option<&'a mut super::endgame::E12EvalHints>,
+    pub cut_node: bool,
+    pub skip_fail_high: bool,
+}
+
 /// `candidates[index..]` の中で最もオーダリングスコアが高い要素を `index` 位置へスワップします。
 #[inline(always)]
 pub(super) fn pick_best(candidates: &mut [Candidate], index: usize) {
@@ -3190,7 +3107,7 @@ mod tt_tests {
             let reference = eager.node(next, -beta, -alpha, spec).unwrap();
 
             let mut lazy = make_context();
-            let (actual, _) = lazy
+            let actual = lazy
                 .sibling(position, candidate, (alpha, beta), spec, true, None)
                 .unwrap();
             assert_eq!(actual.score, -reference.score);

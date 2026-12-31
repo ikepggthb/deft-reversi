@@ -147,36 +147,18 @@ impl DeepBuffer {
         let bytes = count
             .checked_mul(std::mem::size_of::<RawEntry>())
             .expect("DeepCache size overflow");
-        const HUGE_PAGE: usize = 2 * 1024 * 1024;
-        let alloc_bytes = if cfg!(target_arch = "x86_64")
-            && cfg!(target_os = "linux")
-            && bytes >= HUGE_PAGE / 2
-        {
-            (bytes + HUGE_PAGE - 1) & !(HUGE_PAGE - 1)
-        } else {
-            bytes
-        };
-        let align = if cfg!(target_os = "linux") && alloc_bytes >= HUGE_PAGE {
-            HUGE_PAGE
-        } else {
-            64
-        };
-        let layout = std::alloc::Layout::from_size_align(alloc_bytes, align)
-            .expect("valid DeepCache layout");
-        // SAFETY: `alloc_bytes > 0` です。直後に全要素を `RawEntry::EMPTY` で初期化します。
+        let (layout, use_huge) =
+            crate::memory::hugepage_layout(bytes, 64, crate::memory::HUGE_PAGE_BYTES / 2, true)
+                .expect("valid DeepCache layout");
+        // SAFETY: `layout.size() > 0` です。直後に全要素を `RawEntry::EMPTY` で初期化します。
         let raw = unsafe { std::alloc::alloc(layout) };
         let Some(ptr) = std::ptr::NonNull::new(raw.cast::<RawEntry>()) else {
             std::alloc::handle_alloc_error(layout);
         };
-        #[cfg(target_os = "linux")]
-        if alloc_bytes >= HUGE_PAGE {
-            const MADV_HUGEPAGE: i32 = 14;
-            unsafe extern "C" {
-                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
-            }
-            // SAFETY: `ptr` は `alloc_bytes` バイトの有効な領域を指します。
+        if use_huge {
+            // SAFETY: `ptr` は `layout.size()` バイトの有効な領域を指します。
             unsafe {
-                let _ = madvise(ptr.as_ptr().cast(), alloc_bytes, MADV_HUGEPAGE);
+                crate::memory::advise_hugepage(ptr.as_ptr().cast(), layout.size());
             }
         }
         // SAFETY: `ptr` は `count` 個以上の `RawEntry` を格納できる有効な領域です。`MaybeUninit` 経由で初期化します。
@@ -596,19 +578,23 @@ impl MidCache {
         let bucket = unsafe { self.table.get_unchecked(slot) };
         let mut hint = 64u8;
         for i in 0..3 {
-            let ptr = unsafe { bucket.entries.as_ptr().add(i) };
-            let ep = unsafe { std::ptr::addr_of!((*ptr).player).read_unaligned() };
-            if ep == p {
-                let eo = unsafe { std::ptr::addr_of!((*ptr).opponent).read_unaligned() };
-                let ed = unsafe { std::ptr::addr_of!((*ptr).depth).read_unaligned() };
-                if ed != 0 && eo == o {
-                    let eb = unsafe { std::ptr::addr_of!((*ptr).best).read_unaligned() };
-                    if ed == depth {
-                        let el = unsafe { std::ptr::addr_of!((*ptr).lower).read_unaligned() };
-                        let eu = unsafe { std::ptr::addr_of!((*ptr).upper).read_unaligned() };
-                        return (slot, Some((i32::from(el), i32::from(eu))), eb);
+            // SAFETY: `i < 3 == bucket.entries.len()` であり、`MidEntry` は `#[repr(C, packed)]` のため
+            // `read_unaligned` で各フィールドを読み出します。
+            unsafe {
+                let ptr = bucket.entries.as_ptr().add(i);
+                let ep = std::ptr::addr_of!((*ptr).player).read_unaligned();
+                if ep == p {
+                    let eo = std::ptr::addr_of!((*ptr).opponent).read_unaligned();
+                    let ed = std::ptr::addr_of!((*ptr).depth).read_unaligned();
+                    if ed != 0 && eo == o {
+                        let eb = std::ptr::addr_of!((*ptr).best).read_unaligned();
+                        if ed == depth {
+                            let el = std::ptr::addr_of!((*ptr).lower).read_unaligned();
+                            let eu = std::ptr::addr_of!((*ptr).upper).read_unaligned();
+                            return (slot, Some((i32::from(el), i32::from(eu))), eb);
+                        }
+                        hint = eb;
                     }
-                    hint = eb;
                 }
             }
         }
@@ -627,14 +613,17 @@ impl MidCache {
         // SAFETY: `!self.table.is_empty()` より `slot < self.table.len()` です。
         let bucket = unsafe { self.table.get_unchecked(slot) };
         for i in 0..3 {
-            let ptr = unsafe { bucket.entries.as_ptr().add(i) };
-            if unsafe { std::ptr::addr_of!((*ptr).player).read_unaligned() } == p
-                && unsafe { std::ptr::addr_of!((*ptr).opponent).read_unaligned() } == o
-                && unsafe { std::ptr::addr_of!((*ptr).depth).read_unaligned() } == depth
-            {
-                let el = unsafe { std::ptr::addr_of!((*ptr).lower).read_unaligned() };
-                let eu = unsafe { std::ptr::addr_of!((*ptr).upper).read_unaligned() };
-                return Some((i32::from(el), i32::from(eu)));
+            // SAFETY: `i < 3 == bucket.entries.len()`。packed 構造体フィールドを `read_unaligned` で参照します。
+            unsafe {
+                let ptr = bucket.entries.as_ptr().add(i);
+                if std::ptr::addr_of!((*ptr).player).read_unaligned() == p
+                    && std::ptr::addr_of!((*ptr).opponent).read_unaligned() == o
+                    && std::ptr::addr_of!((*ptr).depth).read_unaligned() == depth
+                {
+                    let el = std::ptr::addr_of!((*ptr).lower).read_unaligned();
+                    let eu = std::ptr::addr_of!((*ptr).upper).read_unaligned();
+                    return Some((i32::from(el), i32::from(eu)));
+                }
             }
         }
         None
@@ -671,6 +660,7 @@ impl MidCache {
         let mut match_idx: Option<usize> = None;
         let mut empty_idx: Option<usize> = None;
         for i in 0..3 {
+            // SAFETY: `i < 3 == bucket.entries.len()`。
             let e = unsafe { *bucket.entries.get_unchecked(i) };
             if e.depth == 0 {
                 if empty_idx.is_none() {
@@ -682,6 +672,7 @@ impl MidCache {
             }
         }
         let target = if let Some(i) = match_idx {
+            // SAFETY: `match_idx` は `0..3` の有効なウェイ番号です。
             let old = unsafe { *bucket.entries.get_unchecked(i) };
             if old.depth > depth {
                 return;
@@ -699,6 +690,7 @@ impl MidCache {
                 let b = if best < 64 { best } else { old.best };
                 (new_lower, new_upper, b)
             };
+            // SAFETY: `i < 3 == bucket.entries.len()`。
             unsafe {
                 *bucket.entries.get_unchecked_mut(i) = MidEntry {
                     player: p,
@@ -714,10 +706,13 @@ impl MidCache {
             i
         } else {
             let c = usize::from(bucket.cursor);
+            debug_assert!(c < 3);
             let mut pick = c;
             // カーソル位置がより深いエントリなら、浅いウェイを優先して置き換えます。
+            // SAFETY: `bucket.cursor` は常に `0..3` の範囲で更新されます。
             if unsafe { bucket.entries.get_unchecked(c).depth } > depth {
                 for j in 0..3 {
+                    // SAFETY: `j < 3 == bucket.entries.len()`。
                     if unsafe { bucket.entries.get_unchecked(j).depth } <= depth {
                         pick = j;
                         break;
@@ -727,6 +722,7 @@ impl MidCache {
             bucket.cursor = if pick == 2 { 0 } else { (pick + 1) as u8 };
             pick
         };
+        // SAFETY: `target` は `0..3` の有効なウェイ番号です。
         unsafe {
             *bucket.entries.get_unchecked_mut(target) = MidEntry {
                 player: p,

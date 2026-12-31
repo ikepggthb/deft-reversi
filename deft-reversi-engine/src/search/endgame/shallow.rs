@@ -250,27 +250,29 @@ impl Context {
             return Ok(score);
         }
 
-        let odd_moves = rest & node.odd;
-        let even_moves = rest & !node.odd;
+        if let Some(score) =
+            self.shallow_move_group::<EMPTIES>(board, rest & CORNERS, slot, node, &mut best)?
+        {
+            return Ok(score);
+        }
 
-        if let Some(score) =
-            self.shallow_move_group::<EMPTIES>(board, odd_moves & CORNERS, slot, node, &mut best)?
-        {
+        let non_corners = rest & !CORNERS;
+        if let Some(score) = self.shallow_move_group::<EMPTIES>(
+            board,
+            non_corners & node.odd,
+            slot,
+            node,
+            &mut best,
+        )? {
             return Ok(score);
         }
-        if let Some(score) =
-            self.shallow_move_group::<EMPTIES>(board, odd_moves & !CORNERS, slot, node, &mut best)?
-        {
-            return Ok(score);
-        }
-        if let Some(score) =
-            self.shallow_move_group::<EMPTIES>(board, even_moves & CORNERS, slot, node, &mut best)?
-        {
-            return Ok(score);
-        }
-        if let Some(score) =
-            self.shallow_move_group::<EMPTIES>(board, even_moves & !CORNERS, slot, node, &mut best)?
-        {
+        if let Some(score) = self.shallow_move_group::<EMPTIES>(
+            board,
+            non_corners & !node.odd,
+            slot,
+            node,
+            &mut best,
+        )? {
             return Ok(score);
         }
 

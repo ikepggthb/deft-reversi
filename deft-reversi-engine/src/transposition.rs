@@ -147,27 +147,22 @@ impl ClusterBuffer {
         let bytes = count
             .checked_mul(std::mem::size_of::<Cluster>())
             .ok_or("TT size overflow")?;
-        const HUGE_PAGE: usize = 2 * 1024 * 1024;
-        let align = if cfg!(target_os = "linux") && bytes >= HUGE_PAGE {
-            HUGE_PAGE
-        } else {
-            std::mem::align_of::<Cluster>()
-        };
-        let layout = Layout::from_size_align(bytes, align).map_err(|_| "invalid TT layout")?;
+        let (layout, use_huge) = crate::memory::hugepage_layout(
+            bytes,
+            std::mem::align_of::<Cluster>(),
+            crate::memory::HUGE_PAGE_BYTES,
+            false,
+        )
+        .map_err(|_| "invalid TT layout")?;
         // SAFETY: `bytes >= 64 > 0` かつ `Cluster` の全フィールドは 0 ビット表現が妥当な初期状態（空スロット）です。
         let raw = unsafe { alloc_zeroed(layout) };
         let Some(ptr) = NonNull::new(raw.cast::<Cluster>()) else {
             return Err("TT allocation failed");
         };
-        #[cfg(target_os = "linux")]
-        if bytes >= HUGE_PAGE {
-            const MADV_HUGEPAGE: i32 = 14;
-            unsafe extern "C" {
-                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
-            }
-            // SAFETY: `ptr` は `bytes` バイトの有効なメモリ領域を指し、`MADV_HUGEPAGE` の失敗は無視して安全です。
+        if use_huge {
+            // SAFETY: `ptr` は `layout.size()` バイトの有効なメモリ領域を指します。
             unsafe {
-                let _ = madvise(ptr.as_ptr().cast(), bytes, MADV_HUGEPAGE);
+                crate::memory::advise_hugepage(ptr.as_ptr().cast(), layout.size());
             }
         }
         Ok(Self {

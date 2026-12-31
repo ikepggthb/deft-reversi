@@ -72,7 +72,7 @@ impl Context {
                 self.runtime
                     .model
                     .evaluate_raw_child(&parent.state, &child, bit, flips, true);
-            (((raw + raw.signum() * 64) / 128).clamp(-64, 64), moves)
+            (tree::round_raw(raw), moves)
         } else {
             let state = parent.state.played(bit, flips);
             let value = if depth >= 5 && has_cal {
@@ -437,7 +437,7 @@ impl Context {
                     self.end_cache.eval.store(slot, child, val, true);
                     val
                 };
-                let child_val = ((val + val.signum() * 64) / 128).clamp(-64, 64);
+                let child_val = tree::round_raw(val);
                 let raw_player = (-val).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 if record {
                     hints.push(sq as u8, raw_player);
@@ -482,7 +482,7 @@ impl Context {
             self.end_cache.eval.store(slot, board, val, true);
             val
         };
-        let eval = ((raw + raw.signum() * 64) / 128).clamp(-64, 64);
+        let eval = tree::round_raw(raw);
         if eval >= beta + margin {
             Some(beta)
         } else if eval <= alpha - margin {
@@ -576,7 +576,7 @@ impl Context {
                         self.end_cache.eval.store(slot, child, val, true);
                         val
                     };
-                    let child_val = ((val + val.signum() * 64) / 128).clamp(-64, 64);
+                    let child_val = tree::round_raw(val);
                     let score = -child_val;
                     best = best.max(score);
                     if score >= beta {

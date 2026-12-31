@@ -35,6 +35,7 @@ mod board;
 mod diagnostics;
 #[cfg_attr(not(feature = "tuning"), allow(dead_code))]
 mod evaluation;
+mod memory;
 mod model;
 #[cfg_attr(not(feature = "tuning"), allow(dead_code))]
 mod mpc;

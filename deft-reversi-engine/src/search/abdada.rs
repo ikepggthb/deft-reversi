@@ -1246,71 +1246,145 @@ fn with_contended_split<R>(
     result
 }
 
+/// 親ノードの共有置換表（TT）照会に必要な情報を束ねた構造体です。
+#[derive(Clone, Copy)]
+pub(super) struct ParentTt {
+    pub idx: usize,
+    pub sig: u64,
+    pub alpha: i32,
+    pub beta: i32,
+    pub spec: SearchSpec,
+    pub store_quality: u8,
+}
+
+/// NWS ABDADA 探索ループ（[`Context::nws_search_moves_abdada`]）の入力パラメータです。
+pub(super) struct NwsAbdadaArgs<'a> {
+    pub board: Board,
+    pub state: Option<&'a EvalState>,
+    pub owned_state: &'a mut Option<EvalState>,
+    pub candidates: &'a mut [Candidate],
+    pub raw_count: usize,
+    pub alpha: i32,
+    pub beta: i32,
+    pub spec: SearchSpec,
+    pub child_spec: SearchSpec,
+    pub cut_node: bool,
+    pub empties: u8,
+    pub mid_slot: Option<usize>,
+    pub tt_idx: usize,
+    pub tt_sig: u64,
+    pub tt_move: u8,
+    pub second: u8,
+    pub tt_move_etc_failed_low: bool,
+    pub skipped_upper: i32,
+    pub known_lower: i32,
+    pub store_quality: u8,
+    pub update_child_eval: bool,
+    pub selective: bool,
+}
+
+/// ABDADA NWS の第 1・第 2 パスで共有する子ノード探索パラメータです。
+struct NwsChildSearch<'a> {
+    board: Board,
+    state: Option<&'a EvalState>,
+    beta: i32,
+    spec: SearchSpec,
+    cut_node: bool,
+    lmr_r: u8,
+    do_split: bool,
+    child_key: u8,
+}
+
+/// PV（広域窓）ノードでの TT 書き戻し情報です（ルート探索では `None`）。
+#[derive(Clone, Copy)]
+pub(super) struct PvTtStore {
+    pub window: (i32, i32),
+    pub search_alpha: i32,
+    pub known_lower: i32,
+    pub skipped_upper: i32,
+}
+
+/// 統一 PV（広域窓）ABDADA 探索ループの入力パラメータです。
+pub(super) struct PvAbdadaArgs<'a> {
+    pub position: Position,
+    pub candidates: &'a [Candidate],
+    pub alpha: i32,
+    pub beta: i32,
+    pub spec: SearchSpec,
+    pub child_spec: SearchSpec,
+    pub quality: u8,
+    pub tt_store: Option<PvTtStore>,
+}
+
+/// 内部 PV ノード向け ABDADA 探索の入力パラメータです。
+pub(super) struct NodePvAbdadaArgs<'a> {
+    pub position: Position,
+    pub candidates: &'a mut [Candidate],
+    pub window: (i32, i32),
+    pub alpha: i32,
+    pub beta: i32,
+    pub search_alpha: i32,
+    pub known_lower: i32,
+    pub skipped_upper: i32,
+    pub spec: SearchSpec,
+    pub child_spec: SearchSpec,
+    pub quality: u8,
+    pub tt_move: u8,
+    pub second: u8,
+}
+
+#[inline(always)]
+fn single_move_line(action: Action, score: i32) -> Line {
+    let mut line = Line::leaf(score);
+    line.actions[0] = Some(action);
+    line.len = 1;
+    line
+}
+
 impl Context {
     /// 親ノード自身に対する TT カットが他スレッドによって書き込まれていないか再確認します。
     #[inline(always)]
-    fn parent_tt_cutoff(
-        &mut self,
-        tt_idx: usize,
-        tt_sig: u64,
-        alpha: i32,
-        beta: i32,
-        spec: SearchSpec,
-        store_quality: u8,
-    ) -> Option<i32> {
-        let entry = self.runtime.table.get_slot(tt_idx, tt_sig)?;
-        if !tree::entry_fits(entry, spec, store_quality) {
+    fn parent_tt_cutoff(&mut self, parent: ParentTt) -> Option<i32> {
+        let entry = self.runtime.table.get_slot(parent.idx, parent.sig)?;
+        if !tree::entry_fits(entry, parent.spec, parent.store_quality) {
             return None;
         }
         let lower = i32::from(entry.lower);
         let upper = i32::from(entry.upper);
-        if upper <= alpha {
+        if upper <= parent.alpha {
             self.stats.tt_cuts += 1;
             return Some(upper);
         }
-        if lower >= beta || lower == upper {
+        if lower >= parent.beta || lower == upper {
             self.stats.tt_cuts += 1;
             return Some(lower);
         }
         None
     }
 
-    /// 葉ノードを他スレッドが探索中の場合に最大 10 µs 待機し、完了していれば TT カットを返します。
+    /// 葉ノードを他スレッドが探索中の場合に待機（終盤 10 µs・中盤 30 µs）し、完了していれば TT カットを返します。
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn wait_busy_leaf_nws(
         &mut self,
         in_flight: &InFlightTable,
-        parent_idx: usize,
-        parent_sig: u64,
-        parent_alpha: i32,
-        parent_beta: i32,
-        parent_spec: SearchSpec,
+        parent: ParentTt,
         child_board: Board,
         child_hash: u64,
         child_spec: SearchSpec,
-        store_quality: u8,
     ) -> Result<Option<i32>, Aborted> {
         let mut waiter = LeafWaiter::new();
-        let wait_limit = if parent_spec.exact {
+        let wait_limit = if parent.spec.exact {
             LEAF_WAIT_LIMIT
         } else {
             MIDGAME_LEAF_WAIT_LIMIT
         };
         while in_flight.active_count(child_hash) != 0 {
             if waiter.should_poll() {
-                if self.aborted() {
+                if self.abdada_aborted() {
                     return Err(Aborted);
                 }
-                if let Some(score) = self.parent_tt_cutoff(
-                    parent_idx,
-                    parent_sig,
-                    parent_alpha,
-                    parent_beta,
-                    parent_spec,
-                    store_quality,
-                ) {
+                if let Some(score) = self.parent_tt_cutoff(parent) {
                     return Ok(Some(score));
                 }
                 if waiter.is_expired_limit(wait_limit) {
@@ -1319,21 +1393,14 @@ impl Context {
             }
             std::hint::spin_loop();
         }
-        if let Some(score) = self.parent_tt_cutoff(
-            parent_idx,
-            parent_sig,
-            parent_alpha,
-            parent_beta,
-            parent_spec,
-            store_quality,
-        ) {
+        if let Some(score) = self.parent_tt_cutoff(parent) {
             return Ok(Some(score));
         }
         if let Some(entry) = self.runtime.table.get(child_board)
-            && tree::entry_fits(entry, child_spec, store_quality)
+            && tree::entry_fits(entry, child_spec, parent.store_quality)
         {
             let score_lo = -i32::from(entry.upper);
-            if score_lo >= parent_beta {
+            if score_lo >= parent.beta {
                 self.stats.tt_cuts += 1;
                 return Ok(Some(score_lo));
             }
@@ -1341,32 +1408,78 @@ impl Context {
         Ok(None)
     }
 
-    /// 終盤 Null-Window ノードの Simplified ABDADA 候補手探索ループです。
-    #[allow(clippy::too_many_arguments)]
+    /// ABDADA NWS の第 1・第 2 パス共通の子手探索（LMR 縮小探索＋必要時の全深さ再探索＋競合分割）です。
+    #[inline(always)]
+    fn search_nws_child_abdada(&mut self, args: NwsChildSearch<'_>) -> Result<i32, Aborted> {
+        let mut score = if args.lmr_r > 0 {
+            let reduced_spec = SearchSpec {
+                depth: args.spec.depth.saturating_sub(args.lmr_r),
+                ..args.spec
+            };
+            self.nws_node(
+                args.board,
+                args.state,
+                -args.beta,
+                reduced_spec,
+                !args.cut_node,
+            )?
+            .wrapping_neg()
+        } else {
+            with_contended_split(self, args.do_split, args.child_key, |ctx| {
+                ctx.nws_node(
+                    args.board,
+                    args.state,
+                    -args.beta,
+                    args.spec,
+                    !args.cut_node,
+                )
+            })?
+            .wrapping_neg()
+        };
+        if args.lmr_r > 0 && score >= args.beta && !self.abdada.ancestors.is_unwinding() {
+            score = self
+                .nws_node(
+                    args.board,
+                    args.state,
+                    -args.beta,
+                    args.spec,
+                    !args.cut_node,
+                )?
+                .wrapping_neg();
+        }
+        Ok(score)
+    }
+
+    /// 中盤・終盤 Null-Window ノードの Simplified ABDADA 候補手探索ループです。
     pub(super) fn nws_search_moves_abdada(
         &mut self,
-        board: Board,
-        state: Option<&EvalState>,
-        owned_state: &mut Option<EvalState>,
-        candidates: &mut [Candidate],
-        alpha: i32,
-        beta: i32,
-        spec: SearchSpec,
-        child_spec: SearchSpec,
-        cut_node: bool,
-        empties: u8,
-        mid_slot: Option<usize>,
-        tt_idx: usize,
-        tt_sig: u64,
-        tt_move: u8,
-        second: u8,
-        tt_move_etc_failed_low: bool,
-        skipped_upper: i32,
-        known_lower: i32,
-        store_quality: u8,
-        update_child_eval: bool,
-        selective: bool,
+        args: NwsAbdadaArgs<'_>,
     ) -> Result<i32, Aborted> {
+        let NwsAbdadaArgs {
+            board,
+            state,
+            owned_state,
+            candidates,
+            raw_count,
+            alpha,
+            beta,
+            spec,
+            child_spec,
+            cut_node,
+            empties,
+            mid_slot,
+            tt_idx,
+            tt_sig,
+            tt_move,
+            second,
+            tt_move_etc_failed_low,
+            skipped_upper,
+            known_lower,
+            store_quality,
+            update_child_eval,
+            selective,
+        } = args;
+
         macro_rules! ensure_st {
             () => {{
                 match state {
@@ -1375,6 +1488,15 @@ impl Context {
                 }
             }};
         }
+
+        let parent_tt = ParentTt {
+            idx: tt_idx,
+            sig: tt_sig,
+            alpha,
+            beta,
+            spec,
+            store_quality,
+        };
 
         // SAFETY: `self.abdada.active` の間は `self.runtime.in_flight` が不変に生存し続けるため、
         // `Arc::clone` による共有参照カウントのキャッシュライン競合を完全に回避して直接借用できる。
@@ -1419,8 +1541,7 @@ impl Context {
             };
         }
 
-        let total_moves = candidates.len();
-        let mut remaining_count = total_moves;
+        let mut remaining_count = candidates.len();
         let mut best_score = -65;
         let mut best_sq = 64u8;
         let mut tt_move_tried = tt_move_etc_failed_low;
@@ -1449,15 +1570,10 @@ impl Context {
                 if in_flight.active_count(child_hash) != 0
                     && let Some(cut_score) = self.wait_busy_leaf_nws(
                         in_flight,
-                        tt_idx,
-                        tt_sig,
-                        alpha,
-                        beta,
-                        spec,
+                        parent_tt,
                         child_board,
                         child_hash,
                         child_spec,
-                        store_quality,
                     )?
                 {
                     self.abdada.ancestors.pop(saved_anc);
@@ -1579,17 +1695,7 @@ impl Context {
                         let use_pen = selective
                             || !self.runtime.model.has_ord16()
                             || empties >= super::ordering::ORD16_EXACT_EMPTIES_THRESHOLD;
-                        let eval = if use_pen {
-                            self.evaluate(board, st)
-                        } else {
-                            self.stats.evaluations += 1;
-                            let (raw, _) = self.runtime.model.evaluate_raw_indices_and_moves(
-                                &board,
-                                st.current_indices(),
-                                false,
-                            );
-                            ((raw + raw.signum() * 64) / 128).clamp(-64, 64)
-                        };
+                        let eval = self.evaluate_mode(board, st, use_pen);
                         eval + 10 < alpha
                     });
                 if skip_eval_ordering {
@@ -1622,14 +1728,7 @@ impl Context {
                                 self.abdada.ancestors.pop(saved_anc);
                                 return Err(Aborted);
                             }
-                            if let Some(score) = self.parent_tt_cutoff(
-                                tt_idx,
-                                tt_sig,
-                                alpha,
-                                beta,
-                                spec,
-                                store_quality,
-                            ) {
+                            if let Some(score) = self.parent_tt_cutoff(parent_tt) {
                                 self.abdada.ancestors.pop(saved_anc);
                                 return Ok(score);
                             }
@@ -1689,8 +1788,7 @@ impl Context {
             MIDGAME_ANCESTOR_MIN_DEPTH
         };
         if depth_key >= post_order_min
-            && let Some(score) =
-                self.parent_tt_cutoff(tt_idx, tt_sig, alpha, beta, spec, store_quality)
+            && let Some(score) = self.parent_tt_cutoff(parent_tt)
         {
             self.abdada.ancestors.pop(saved_anc);
             return Ok(score);
@@ -1706,6 +1804,8 @@ impl Context {
         let cut_speculation =
             cut_node && selective && exact && empties <= SELECTIVE_CUT_DEFER_MAX_DEPTH;
         let reverse_contended = joined_contended && remaining_count > 1;
+        let base_move_index = raw_count - remaining_count;
+        let child_key = depth_key - 1;
         let mut cut_found = false;
 
         for step in 0..remaining_count {
@@ -1741,15 +1841,10 @@ impl Context {
                 if in_flight.active_count(child_hash) != 0
                     && let Some(cut_score) = self.wait_busy_leaf_nws(
                         in_flight,
-                        tt_idx,
-                        tt_sig,
-                        alpha,
-                        beta,
-                        spec,
+                        parent_tt,
                         child_board,
                         child_hash,
                         child_spec,
-                        store_quality,
                     )?
                 {
                     self.abdada.ancestors.pop(saved_anc);
@@ -1776,54 +1871,27 @@ impl Context {
             } else {
                 None
             };
-            let move_index = (total_moves - remaining_count) + idx;
+            let move_index = base_move_index + idx;
             let lmr_r = if can_lmr {
                 tree::midgame_lmr_reduction(
                     spec.depth,
                     move_index,
-                    total_moves,
+                    raw_count,
                     !self.runtime.endgame_job,
                 )
             } else {
                 0
             };
-            let do_split = exact && cut_node && contended;
-            let mut score = if lmr_r > 0 {
-                let reduced_spec = SearchSpec {
-                    depth: child_spec.depth.saturating_sub(lmr_r),
-                    ..child_spec
-                };
-                self.nws_node(
-                    child_board,
-                    child_state.as_ref(),
-                    -beta,
-                    reduced_spec,
-                    !cut_node,
-                )?
-                .wrapping_neg()
-            } else {
-                with_contended_split(self, do_split, depth_key - 1, |ctx| {
-                    ctx.nws_node(
-                        child_board,
-                        child_state.as_ref(),
-                        -beta,
-                        child_spec,
-                        !cut_node,
-                    )
-                })?
-                .wrapping_neg()
-            };
-            if lmr_r > 0 && score >= beta && !self.abdada.ancestors.is_unwinding() {
-                score = self
-                    .nws_node(
-                        child_board,
-                        child_state.as_ref(),
-                        -beta,
-                        child_spec,
-                        !cut_node,
-                    )?
-                    .wrapping_neg();
-            }
+            let score = self.search_nws_child_abdada(NwsChildSearch {
+                board: child_board,
+                state: child_state.as_ref(),
+                beta,
+                spec: child_spec,
+                cut_node,
+                lmr_r,
+                do_split: exact && cut_node && contended,
+                child_key,
+            })?;
             drop(_claim);
             check_unwind!();
             if score > best_score {
@@ -1852,13 +1920,10 @@ impl Context {
 
         // 4. 第 2 パス：後回しにした候補手を探索者数が少ない順に探索（TT 再照会つき）
         if !cut_found && !deferred.is_empty() {
-            if let Some(score) =
-                self.parent_tt_cutoff(tt_idx, tt_sig, alpha, beta, spec, store_quality)
-            {
+            if let Some(score) = self.parent_tt_cutoff(parent_tt) {
                 self.abdada.ancestors.pop(saved_anc);
                 return Ok(score);
             }
-            let child_key = depth_key - 1;
             let wait_limit = if exact {
                 LEAF_WAIT_LIMIT
             } else {
@@ -1876,7 +1941,7 @@ impl Context {
                                 || (cut_node && child_key > self.abdada.leaf_depth)
                         } else {
                             // 中盤の `child_depth == 4`（`defer_depth - 1`）はシリアル実行の TT 書き込み葉のため、
-                            // 最大 10 µs 待機して他スレッドの TT 結果を回収し重複探索を抑える。
+                            // 最大 30 µs 待機して他スレッドの TT 結果を回収し重複探索を抑える。
                             active == 0 || child_key >= self.abdada.defer_depth
                         };
                         if no_wait {
@@ -1887,14 +1952,7 @@ impl Context {
                                 self.abdada.ancestors.pop(saved_anc);
                                 return Err(Aborted);
                             }
-                            if let Some(score) = self.parent_tt_cutoff(
-                                tt_idx,
-                                tt_sig,
-                                alpha,
-                                beta,
-                                spec,
-                                store_quality,
-                            ) {
+                            if let Some(score) = self.parent_tt_cutoff(parent_tt) {
                                 self.abdada.ancestors.pop(saved_anc);
                                 return Ok(score);
                             }
@@ -1907,12 +1965,12 @@ impl Context {
                 };
                 let cand = rem[idx];
                 let child_board = board.after_known_move(cand.square.bit(), cand.flips);
-                let move_index = (total_moves - remaining_count) + idx;
+                let move_index = base_move_index + idx;
                 let lmr_r = if can_lmr {
                     tree::midgame_lmr_reduction(
                         spec.depth,
                         move_index,
-                        total_moves,
+                        raw_count,
                         !self.runtime.endgame_job,
                     )
                 } else {
@@ -1967,43 +2025,16 @@ impl Context {
                 } else {
                     None
                 };
-                let do_split = exact && cut_node && contended;
-                let mut score = if lmr_r > 0 {
-                    let reduced_spec = SearchSpec {
-                        depth: child_spec.depth.saturating_sub(lmr_r),
-                        ..child_spec
-                    };
-                    self.nws_node(
-                        child_board,
-                        child_state.as_ref(),
-                        -beta,
-                        reduced_spec,
-                        !cut_node,
-                    )?
-                    .wrapping_neg()
-                } else {
-                    with_contended_split(self, do_split, child_key, |ctx| {
-                        ctx.nws_node(
-                            child_board,
-                            child_state.as_ref(),
-                            -beta,
-                            child_spec,
-                            !cut_node,
-                        )
-                    })?
-                    .wrapping_neg()
-                };
-                if lmr_r > 0 && score >= beta && !self.abdada.ancestors.is_unwinding() {
-                    score = self
-                        .nws_node(
-                            child_board,
-                            child_state.as_ref(),
-                            -beta,
-                            child_spec,
-                            !cut_node,
-                        )?
-                        .wrapping_neg();
-                }
+                let score = self.search_nws_child_abdada(NwsChildSearch {
+                    board: child_board,
+                    state: child_state.as_ref(),
+                    beta,
+                    spec: child_spec,
+                    cut_node,
+                    lmr_r,
+                    do_split: exact && cut_node && contended,
+                    child_key,
+                })?;
                 drop(_claim);
                 check_unwind!();
                 if score > best_score {
@@ -2046,28 +2077,26 @@ impl Context {
         Ok(final_score)
     }
 
-    /// 終盤 PV（広域窓）ノードの Simplified ABDADA 探索ループです。
-    #[allow(clippy::too_many_arguments)]
+    /// 内部 PV（広域窓）ノードの候補手を整列して共通 PV ABDADA ループへ委譲します。
     pub(super) fn node_search_moves_abdada(
         &mut self,
-        position: Position,
-        candidates: &mut [Candidate],
-        window: (i32, i32),
-        mut alpha: i32,
-        beta: i32,
-        search_alpha: i32,
-        known_lower: i32,
-        skipped_upper: i32,
-        spec: SearchSpec,
-        child_spec: SearchSpec,
-        quality: u8,
-        tt_move: u8,
-        second: u8,
+        args: NodePvAbdadaArgs<'_>,
     ) -> Result<Line, Aborted> {
-        let board = position.board;
-        let empties = board.empty_count();
-        // SAFETY: `self.abdada.active` の間は `self.runtime.in_flight` が不変に生存し続ける。
-        let in_flight: &InFlightTable = unsafe { &*self.abdada.in_flight_raw() };
+        let NodePvAbdadaArgs {
+            position,
+            candidates,
+            window,
+            alpha,
+            beta,
+            search_alpha,
+            known_lower,
+            skipped_upper,
+            spec,
+            child_spec,
+            quality,
+            tt_move,
+            second,
+        } = args;
 
         // TT 手があれば先頭へ移動し、残り候補をオーダリングして降順ソートします。
         let has_tt = if let Some(idx) = candidates.iter().position(|c| c.square.index() == tt_move)
@@ -2098,6 +2127,43 @@ impl Context {
             }
         }
 
+        self.pv_search_moves_abdada(PvAbdadaArgs {
+            position,
+            candidates,
+            alpha,
+            beta,
+            spec,
+            child_spec,
+            quality,
+            tt_store: Some(PvTtStore {
+                window,
+                search_alpha,
+                known_lower,
+                skipped_upper,
+            }),
+        })
+    }
+
+    /// ルートおよび内部 PV（広域窓）ノードで共有する Simplified ABDADA 探索ループです。
+    pub(super) fn pv_search_moves_abdada(
+        &mut self,
+        args: PvAbdadaArgs<'_>,
+    ) -> Result<Line, Aborted> {
+        let PvAbdadaArgs {
+            position,
+            candidates,
+            mut alpha,
+            beta,
+            spec,
+            child_spec,
+            quality,
+            tt_store,
+        } = args;
+        let board = position.board;
+        let empties = board.empty_count();
+        // SAFETY: `self.abdada.active` の間は `self.runtime.in_flight` が不変に生存し続ける。
+        let in_flight: &InFlightTable = unsafe { &*self.abdada.in_flight_raw() };
+
         let standalone_selective = spec.exact && quality != 0 && !self.runtime.exact_preparation;
         let cap = pv_eldest_cap(spec, empties, self.runtime.threads, standalone_selective);
         // 中盤の Aspiration 窓（`alpha > -64 && beta < 64`）では、長男上限を超えたスレッドが
@@ -2112,6 +2178,16 @@ impl Context {
         } else {
             (alpha > -64 && beta < 64).then_some((alpha + beta).div_euclid(2))
         };
+        let is_null_window = beta - alpha == 1;
+
+        let finish_beta_cut = |ctx: &mut Context, mut line: Line| -> Result<Line, Aborted> {
+            ctx.stats.beta_cuts += 1;
+            if let Some(tt) = tt_store {
+                line.score = line.score.max(tt.known_lower);
+                ctx.store_node_line(board, &line, tt.window, tt.search_alpha, spec, quality);
+            }
+            Ok(line)
+        };
 
         let eldest_cand = candidates[0];
         let eldest_board = board.after_known_move(eldest_cand.square.bit(), eldest_cand.flips);
@@ -2122,26 +2198,39 @@ impl Context {
         let mut deferred = DeferredMoves::new();
         let mut eldest_deferred = false;
 
-        if pv_guess.is_some() && in_flight.active_count(eldest_hash) >= cap {
+        if !is_null_window && pv_guess.is_some() && in_flight.active_count(eldest_hash) >= cap {
             eldest_deferred = true;
         } else {
-            let _claim = if pv_guess.is_some() {
+            let _claim = if pv_guess.is_some() || is_null_window {
                 in_flight.enter(eldest_hash)
             } else {
                 Claim::untracked()
             };
-            let child = self.node(eldest_cand.child(position), -beta, -alpha, child_spec)?;
+            let line = if is_null_window {
+                let child_state = if self.child_needs_eval_nws(board, spec.exact) {
+                    Some(
+                        position
+                            .state
+                            .played(eldest_cand.square.bit(), eldest_cand.flips),
+                    )
+                } else {
+                    None
+                };
+                let score =
+                    -self.nws_node(eldest_board, child_state.as_ref(), -beta, child_spec, true)?;
+                single_move_line(eldest_cand.action(), score)
+            } else {
+                let child = self.node(eldest_cand.child(position), -beta, -alpha, child_spec)?;
+                Line::prepend(eldest_cand.action(), &child)
+            };
             drop(_claim);
             if self.abdada_aborted() {
                 return Err(Aborted);
             }
-            best = Line::prepend(eldest_cand.action(), &child);
+            best = line;
             alpha = alpha.max(best.score);
             if alpha >= beta {
-                self.stats.beta_cuts += 1;
-                best.score = best.score.max(known_lower);
-                self.store_node_line(board, &best, window, search_alpha, spec, quality);
-                return Ok(best);
+                return finish_beta_cut(self, best);
             }
         }
 
@@ -2192,13 +2281,10 @@ impl Context {
                     // 巻き戻しなしで `-child_score >= beta` が成立したら
                     // 長男の完了を待たずに PV ベータカットを即確定できる。
                     if !unwound && -child_score >= beta {
-                        self.stats.beta_cuts += 1;
-                        let score = (-child_score).max(known_lower);
-                        let mut l = Line::leaf(score);
-                        l.actions[0] = Some(cand.action());
-                        l.len = 1;
-                        self.store_node_line(board, &l, window, search_alpha, spec, quality);
-                        return Ok(l);
+                        return finish_beta_cut(
+                            self,
+                            single_move_line(cand.action(), -child_score),
+                        );
                     }
                 }
                 continue;
@@ -2208,10 +2294,9 @@ impl Context {
                 FreshClaim::Busy => {
                     deferred.push(idx, child_hash);
                 }
-                FreshClaim::Acquired(mut claim) => {
-                    let (line, _) =
-                        self.sibling(position, cand, (alpha, beta), child_spec, true, None)?;
-                    claim.release();
+                FreshClaim::Acquired(claim) => {
+                    let line =
+                        self.sibling(position, cand, (alpha, beta), child_spec, true, Some(claim))?;
                     if self.abdada_aborted() {
                         return Err(Aborted);
                     }
@@ -2220,10 +2305,7 @@ impl Context {
                     }
                     alpha = alpha.max(best.score);
                     if alpha >= beta {
-                        self.stats.beta_cuts += 1;
-                        best.score = best.score.max(known_lower);
-                        self.store_node_line(board, &best, window, search_alpha, spec, quality);
-                        return Ok(best);
+                        return finish_beta_cut(self, best);
                     }
                 }
             }
@@ -2246,10 +2328,7 @@ impl Context {
                 }
             }
             best = if let Some(score) = resolved {
-                let mut l = Line::leaf(score);
-                l.actions[0] = Some(eldest_cand.action());
-                l.len = 1;
-                l
+                single_move_line(eldest_cand.action(), score)
             } else {
                 let _claim = in_flight.enter(eldest_hash);
                 let child = self.node(eldest_cand.child(position), -beta, -alpha, child_spec)?;
@@ -2260,10 +2339,7 @@ impl Context {
             }
             alpha = alpha.max(best.score);
             if alpha >= beta {
-                self.stats.beta_cuts += 1;
-                best.score = best.score.max(known_lower);
-                self.store_node_line(board, &best, window, search_alpha, spec, quality);
-                return Ok(best);
+                return finish_beta_cut(self, best);
             }
         }
 
@@ -2282,42 +2358,43 @@ impl Context {
                 let score_lo = -i32::from(entry.upper);
                 let score_hi = -i32::from(entry.lower);
                 if score_lo >= beta {
-                    let mut l = Line::leaf(score_lo.max(known_lower));
-                    l.actions[0] = Some(cand.action());
-                    l.len = 1;
-                    self.store_node_line(board, &l, window, search_alpha, spec, quality);
-                    return Ok(l);
+                    self.stats.tt_cuts += 1;
+                    let mut line = single_move_line(cand.action(), score_lo);
+                    if let Some(tt) = tt_store {
+                        line.score = line.score.max(tt.known_lower);
+                        self.store_node_line(
+                            board,
+                            &line,
+                            tt.window,
+                            tt.search_alpha,
+                            spec,
+                            quality,
+                        );
+                    }
+                    return Ok(line);
                 }
                 if score_hi <= alpha {
                     if score_hi > best.score {
-                        let mut l = Line::leaf(score_hi);
-                        l.actions[0] = Some(cand.action());
-                        l.len = 1;
-                        best = l;
+                        best = single_move_line(cand.action(), score_hi);
                     }
                     continue;
                 }
                 if entry.lower == entry.upper {
-                    let mut l = Line::leaf(score_lo);
-                    l.actions[0] = Some(cand.action());
-                    l.len = 1;
-                    if l.score > best.score {
-                        best = l;
+                    let line = single_move_line(cand.action(), score_lo);
+                    if line.score > best.score {
+                        best = line;
                     }
                     alpha = alpha.max(best.score);
                     if alpha >= beta {
-                        self.stats.beta_cuts += 1;
-                        best.score = best.score.max(known_lower);
-                        self.store_node_line(board, &best, window, search_alpha, spec, quality);
-                        return Ok(best);
+                        return finish_beta_cut(self, best);
                     }
                     continue;
                 }
             }
 
-            let mut claim = in_flight.enter(child_hash);
-            let (line, _) = self.sibling(position, cand, (alpha, beta), child_spec, true, None)?;
-            claim.release();
+            let claim = in_flight.enter(child_hash);
+            let line =
+                self.sibling(position, cand, (alpha, beta), child_spec, true, Some(claim))?;
             if self.abdada_aborted() {
                 return Err(Aborted);
             }
@@ -2326,21 +2403,20 @@ impl Context {
             }
             alpha = alpha.max(best.score);
             if alpha >= beta {
-                self.stats.beta_cuts += 1;
-                best.score = best.score.max(known_lower);
-                self.store_node_line(board, &best, window, search_alpha, spec, quality);
-                return Ok(best);
+                return finish_beta_cut(self, best);
             }
         }
 
         if self.abdada_aborted() {
             return Err(Aborted);
         }
-        if skipped_upper > best.score {
-            best = Line::leaf(skipped_upper);
+        if let Some(tt) = tt_store {
+            if tt.skipped_upper > best.score {
+                best = Line::leaf(tt.skipped_upper);
+            }
+            best.score = best.score.max(tt.known_lower);
+            self.store_node_line(board, &best, tt.window, tt.search_alpha, spec, quality);
         }
-        best.score = best.score.max(known_lower);
-        self.store_node_line(board, &best, window, search_alpha, spec, quality);
         Ok(best)
     }
 }

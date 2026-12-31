@@ -196,35 +196,22 @@ impl<T: Copy> HugeSlice<T> {
             .checked_mul(std::mem::size_of::<T>())
             .expect("HugeSlice size overflow")
             .max(1);
-        const HUGE_PAGE: usize = 2 * 1024 * 1024;
-        let use_huge =
-            cfg!(target_arch = "x86_64") && cfg!(target_os = "linux") && bytes >= HUGE_PAGE;
-        let alloc_bytes = if use_huge {
-            (bytes + HUGE_PAGE - 1) & !(HUGE_PAGE - 1)
-        } else {
-            bytes
-        };
-        let align = if use_huge {
-            HUGE_PAGE.max(std::mem::align_of::<T>())
-        } else {
-            64.max(std::mem::align_of::<T>())
-        };
-        let layout = std::alloc::Layout::from_size_align(alloc_bytes, align)
-            .expect("valid HugeSlice layout");
-        // SAFETY: `alloc_bytes > 0` です。直後に `0..len` を `fill` で初期化します。
+        let (layout, use_huge) = crate::memory::hugepage_layout(
+            bytes,
+            64.max(std::mem::align_of::<T>()),
+            crate::memory::HUGE_PAGE_BYTES,
+            true,
+        )
+        .expect("valid HugeSlice layout");
+        // SAFETY: `layout.size() > 0` です。直後に `0..len` を `fill` で初期化します。
         let raw = unsafe { std::alloc::alloc(layout) };
         let Some(ptr) = std::ptr::NonNull::new(raw.cast::<T>()) else {
             std::alloc::handle_alloc_error(layout);
         };
-        #[cfg(target_os = "linux")]
         if use_huge {
-            const MADV_HUGEPAGE: i32 = 14;
-            unsafe extern "C" {
-                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
-            }
-            // SAFETY: `ptr` は `alloc_bytes` バイトの有効な領域を指します。
+            // SAFETY: `ptr` は `layout.size()` バイトの有効な領域を指します。
             unsafe {
-                let _ = madvise(ptr.as_ptr().cast(), alloc_bytes, MADV_HUGEPAGE);
+                crate::memory::advise_hugepage(ptr.as_ptr().cast(), layout.size());
             }
         }
         // SAFETY: `ptr` は `len` 個以上の `T` を格納できる有効な領域です。`MaybeUninit<T>` スライス経由で初期化します。
