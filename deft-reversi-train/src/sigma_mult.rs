@@ -1607,6 +1607,18 @@ fn print_validation_breakdown(
         "mid close(|e|<=16)",
         &eval_slice(val_data, params, |p, t| !t.exact && p.eval_d0.abs() <= 16),
     );
+    for (label, lo, hi) in [
+        ("mid e=12..25", 12, 25),
+        ("mid e=26..38", 26, 38),
+        ("mid e=39..52", 39, 52),
+    ] {
+        print_eval(
+            label,
+            &eval_slice(val_data, params, |_, t| {
+                !t.exact && t.depth <= 10 && (lo..=hi).contains(&t.empties)
+            }),
+        );
+    }
     print_eval(
         "exact e=12..15",
         &eval_slice(val_data, params, |_, t| t.exact && t.empties <= 15),
