@@ -1456,4 +1456,120 @@ mod tt_tests {
         assert_eq!(main_entry.quality, Selectivity::Percent83.quality());
         assert_eq!(pv_entry.quality, Selectivity::Percent83.quality());
     }
+
+    #[test]
+    fn selective_depth3_futility_never_pollutes_mid_cache() {
+        let board = crate::test_util::random_board(42, 36);
+        let state = EvalState::from_board(board);
+        let mut context = test_context();
+        {
+            let rt = Arc::get_mut(&mut context.runtime).unwrap();
+            rt.quality
+                .store(Selectivity::Percent83.quality(), Ordering::Relaxed);
+            rt.midgame_probcut_min = 4;
+            rt.endgame_job = false;
+        }
+        // 深さ 3 の選択探索では子（深さ 2）で静的 Futility が有効になるため、
+        // 品質タグを持たない MidCache へ近似境界を書き込まないこと。
+        let _ = context
+            .simple_search(board, &state, 0, 3, true, false)
+            .unwrap();
+        let (_, bounds, _) = context.end_cache.mid.probe(board, 3);
+        assert!(
+            bounds.is_none(),
+            "selective depth-3 simple_search polluted MidCache with {bounds:?}"
+        );
+
+        // 一方、全幅探索（quality = 0）では引き続き MidCache に保存されること。
+        context.runtime.quality.store(0, Ordering::Relaxed);
+        let _ = context
+            .simple_search(board, &state, 0, 3, false, false)
+            .unwrap();
+        let (_, full_bounds, _) = context.end_cache.mid.probe(board, 3);
+        assert!(full_bounds.is_some());
+    }
+
+    #[test]
+    fn abdada_probcut_fail_high_never_promotes_unverified_tt_move_to_best() {
+        // 盤面の評価が常に +20 になるモデルと、深さ 6 の浅い検証（depth 2）で
+        // alpha = 0 / beta = 1 を確実に ProbCut fail-high させるルールを構築する。
+        let board = crate::test_util::random_board(77, 34);
+        let state = EvalState::from_board(board);
+        let empties = board.empty_count();
+        let first_move = Square::lowest(board.get_moves().isolate_lowest_one()).index();
+        let model = Arc::new(
+            PatternModel::from_phase_meta(
+                &[[0; 128]; crate::evaluation::PHASE_COUNT],
+                &[20 * 128; crate::evaluation::PHASE_COUNT],
+            )
+            .unwrap(),
+        );
+        let rule = ProbCutRule {
+            exact: false,
+            depth: 6,
+            empties,
+            shallow_depth: 2,
+            slope: 1.0,
+            intercept: 0.0,
+            deviation: 1.0,
+        };
+        let mut context = test_context();
+        {
+            let rt = Arc::get_mut(&mut context.runtime).unwrap();
+            rt.model = model;
+            rt.quality
+                .store(Selectivity::Percent83.quality(), Ordering::Relaxed);
+            rt.rules = crate::search::indexed_rules(vec![rule]);
+            rt.midgame_probcut_min = 6;
+            rt.table.store(
+                board,
+                Entry {
+                    lower: -2,
+                    upper: 64,
+                    depth: 4,
+                    quality: Selectivity::Percent83.quality(),
+                    best: first_move,
+                    second: 64,
+                    generation: 1,
+                    exact_mode: false,
+                },
+            );
+        }
+        // ABDADA 有効状態（epoch 継続中）で nws_node を呼び、ProbCut fail-high 経路を通す。
+        let epoch = Arc::new(parallel::Padded(std::sync::atomic::AtomicU64::new(1)));
+        let in_flight = Arc::new(abdada::InFlightTable::new());
+        context.abdada.bind_epoch(
+            epoch,
+            in_flight,
+            0,
+            1,
+            Selectivity::Percent83.quality(),
+            super::endgame::LOCAL_END_MAX,
+            4,
+            0,
+        );
+
+        let spec = SearchSpec {
+            depth: 6,
+            exact: false,
+            probcut: true,
+            strict_probcut: false,
+        };
+        let score = context
+            .nws_node(board, Some(&state), 0, spec, true)
+            .unwrap();
+        assert!(score >= 1, "expected ProbCut fail-high, got {score}");
+        assert!(context.stats.probcut_cuts > 0);
+        let stored = context.runtime.table.get(board).unwrap();
+        assert_eq!(stored.depth, 6);
+        assert!(stored.lower >= 1);
+        assert_eq!(
+            stored.best, 64,
+            "ProbCut fail-high must not promote unverified old TT move to `best`"
+        );
+        assert_eq!(
+            stored.second, first_move,
+            "old TT move should be preserved in `second` for ordering"
+        );
+    }
 }

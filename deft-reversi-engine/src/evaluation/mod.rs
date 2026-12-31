@@ -41,6 +41,19 @@ use features::phase_of;
 pub use features::{Features, PEN_GLOBALS, global_inputs, mirror_weights, pattern_table_sizes};
 use huge_slice::HugeSlice;
 
+/// 公開評価 API 向けに 56 個のパターンインデックスが各テーブルの上限未満であることを検証します。
+pub(super) fn validate_pattern_indices(indices: &[u16; FEATURE_COUNT]) {
+    for (pat, &limit) in PATTERN_TABLE_SIZES.iter().enumerate() {
+        for r in 0..4 {
+            let idx = usize::from(indices[pat * 4 + r]);
+            assert!(
+                idx < limit,
+                "pattern index out of bounds: pattern {pat} rotation {r} index {idx} >= {limit}"
+            );
+        }
+    }
+}
+
 struct PhaseMeta {
     mobility: [i16; 128],
     bias: i16,
@@ -260,11 +273,17 @@ impl PatternModel {
         match &self.network {
             Some(net) => {
                 let idx: &[u16; FEATURE_COUNT] = indices[..FEATURE_COUNT].try_into().unwrap();
+                debug_assert!((0..PATTERN_COUNT).all(|p| {
+                    (0..4).all(|r| usize::from(idx[p * 4 + r]) < PATTERN_TABLE_SIZES[p])
+                }));
+                // SAFETY: `phase < PHASE_COUNT` かつ `EvalState` 由来のため各 `idx[p*4+r] < PATTERN_TABLE_SIZES[p]` です。
                 mob_and_bias
-                    + if use_pen {
-                        net.evaluate(phase, board, idx, my_m, opp_m)
-                    } else {
-                        net.evaluate_ordering(phase, board, idx, my_m, opp_m)
+                    + unsafe {
+                        if use_pen {
+                            net.evaluate_unchecked(phase, board, idx, my_m, opp_m)
+                        } else {
+                            net.evaluate_ordering_unchecked(phase, board, idx, my_m, opp_m)
+                        }
                     }
             }
             None => mob_and_bias,
@@ -340,6 +359,26 @@ impl PatternModel {
             Some(net) => net.write(&mut out),
             None => out.write_all(ZERO_TAG),
         }
+    }
+
+    /// ネットワーク部（`OPN4` またはテスト用 `ZERO`）をスライスから事前長検査付きで読み込みます。
+    pub(crate) fn read_network_slice(mut self, input: &mut &[u8]) -> io::Result<Self> {
+        let mut tag = [0u8; 4];
+        input.read_exact(&mut tag)?;
+        if &tag == pure_nnue::OPN4_TAG {
+            self.network = Some(Arc::new(pure_nnue::PureNnueNetwork::read_from_slice(
+                input,
+            )?));
+            return Ok(self);
+        }
+        if &tag == ZERO_TAG {
+            self.network = None;
+            return Ok(self);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported DPR2 v6 neural network tag (expected OPN4 or ZERO)",
+        ))
     }
 
     /// ネットワーク部（`OPN4` またはテスト用 `ZERO`）を読み込みます。

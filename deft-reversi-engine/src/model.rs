@@ -29,6 +29,20 @@ use std::{
 /// 現行エンジンがサポートする DPR2 フォーマットバージョンです。
 pub(crate) const DPR2_VERSION: u32 = 6;
 
+/// DPR2 v6 ファイル形式上の最大許容サイズ（最大 60 バケット OPN4 + 最大 16 バケット Ord16 + MPC2 + SM1 余裕込みで 2.5 GiB）です。
+const MAX_DPR2_FILE_BYTES: u64 = 2_560 * 1024 * 1024;
+
+fn read_bounded_file(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    let len = std::fs::metadata(path)?.len();
+    if len > MAX_DPR2_FILE_BYTES {
+        return Err(invalid_data(format!(
+            "DPR2 model file too large ({len} bytes, max {MAX_DPR2_FILE_BYTES})"
+        )));
+    }
+    std::fs::read(path)
+}
+
 /// `InvalidData` 種別の `io::Error` を生成するヘルパー関数です。
 pub(crate) fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
@@ -57,7 +71,7 @@ pub struct Model {
 impl Model {
     /// 指定パスの DPR2 モデルファイルを読み込みます。
     pub fn from_file(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::from_bytes(&std::fs::read(path)?)
+        Self::from_bytes(&read_bounded_file(path)?)
     }
     /// メモリ上のバイト列から DPR2 v6 モデルをデコードします。
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
@@ -87,7 +101,7 @@ impl Model {
     /// 旧較正を含むモデルに対して、新しいルールで較正をやり直す用途で使います。
     #[cfg(feature = "tuning")]
     pub fn weights_from_file(path: impl AsRef<Path>) -> io::Result<Self> {
-        let bytes = std::fs::read(path)?;
+        let bytes = read_bounded_file(path)?;
         let (pattern, _, _) = read_weights(&bytes)?;
         Ok(Self::from_pattern(pattern))
     }
@@ -219,7 +233,7 @@ fn read_weights(mut bytes: &[u8]) -> io::Result<(PatternModel, &[u8], bool)> {
             "unsupported DPR2 version {version} (expected {DPR2_VERSION})"
         )));
     }
-    let pattern = PatternModel::read_phase_meta(&mut bytes)?.read_network(&mut bytes)?;
+    let pattern = PatternModel::read_phase_meta(&mut bytes)?.read_network_slice(&mut bytes)?;
     let calibrated = !bytes.is_empty();
     Ok((pattern, bytes, calibrated))
 }

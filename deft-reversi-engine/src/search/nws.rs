@@ -553,17 +553,9 @@ impl Context {
                 skip_fail_high: skip_fh_by_tt,
             })? {
                 if self.abdada.active && store_quality != 0 && !self.abdada_aborted() {
-                    let keep_best = cached.map_or(64, |e| e.best);
-                    self.store_nws_at(
-                        tt_idx,
-                        tt_sig,
-                        score,
-                        alpha,
-                        beta,
-                        keep_best,
-                        spec,
-                        store_quality,
-                    );
+                    // ProbCut は特定の手を証明していないため `best = 64` で書き込み、
+                    // 既存の `best` を下界証明手へ誤昇格させず `store_slot` 側で `second` へ退避させます。
+                    self.store_nws_at(tt_idx, tt_sig, score, alpha, beta, 64, spec, store_quality);
                 }
                 return Ok(score);
             }
@@ -1078,7 +1070,9 @@ impl Context {
         {
             return Ok(score);
         }
-        let use_mid_cache = !can_probcut;
+        // `MidCache` は品質タグを持たないため、子孫で静的 Futility 枝刈り（`fut_d2` / `fut_d3`）が
+        // 発生し得る選択探索では利用せず、厳密境界のみを保持します。
+        let use_mid_cache = !can_probcut && fut_d2 == 0 && fut_d3 == 0;
         let mut mid_slot: Option<usize> = None;
         let mut mid_best = 64u8;
         let mut known_lower = -64;

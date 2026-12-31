@@ -81,6 +81,63 @@ impl<T: Copy> HugeSlice<T> {
     }
 }
 
+impl HugeSlice<i8> {
+    /// 切り詰めた不正入力による大容量事前確保を防ぐため、先頭チャンク（最大 1 MiB）の読み込みで
+    /// ストリームの実データ存在を確認してから `HugeSlice<i8>` を確保し、残りを読み込みます。
+    pub(super) fn read_exact_i8(
+        mut input: impl std::io::Read,
+        n_emb: usize,
+        tail_pad: usize,
+    ) -> std::io::Result<Self> {
+        const PROBE_BYTES: usize = 1024 * 1024;
+        let probe_len = n_emb.min(PROBE_BYTES);
+        let mut probe = vec![0u8; probe_len];
+        input.read_exact(&mut probe)?;
+        let total = n_emb
+            .checked_add(tail_pad)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "size overflow"))?;
+        let mut emb = Self::new_filled(total, 0i8);
+        {
+            let slice = &mut emb.as_mut_slice()[..n_emb];
+            // SAFETY: `&mut [i8]` と `&mut [u8]` は同一サイズ・アラインメント 1 のバイト列です。
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), n_emb) };
+            bytes[..probe_len].copy_from_slice(&probe);
+            if n_emb > probe_len {
+                input.read_exact(&mut bytes[probe_len..])?;
+            }
+        }
+        Ok(emb)
+    }
+
+    /// スライス入力から残りバイト数を事前検証したうえで `HugeSlice<i8>` へコピーします。
+    pub(super) fn from_slice_i8(
+        input: &mut &[u8],
+        n_emb: usize,
+        tail_pad: usize,
+    ) -> std::io::Result<Self> {
+        if input.len() < n_emb {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated embedding table",
+            ));
+        }
+        let total = n_emb
+            .checked_add(tail_pad)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "size overflow"))?;
+        let mut emb = Self::new_filled(total, 0i8);
+        {
+            let slice = &mut emb.as_mut_slice()[..n_emb];
+            // SAFETY: `&mut [i8]` と `&mut [u8]` は同一サイズ・アラインメント 1 のバイト列です。
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), n_emb) };
+            bytes.copy_from_slice(&input[..n_emb]);
+        }
+        *input = &input[n_emb..];
+        Ok(emb)
+    }
+}
+
 impl<T: Copy> Drop for HugeSlice<T> {
     fn drop(&mut self) {
         if self.layout.size() > 0 {

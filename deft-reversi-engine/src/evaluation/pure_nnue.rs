@@ -10,7 +10,8 @@ pub use super::ord16::{
     OPN4_ORD16_W2_DIM,
 };
 use super::{
-    FEATURE_COUNT, HugeSlice, PATTERN_OFFSETS, PATTERN_WEIGHT_COUNT, PEN_GLOBALS, PHASE_COUNT, simd,
+    FEATURE_COUNT, HugeSlice, PATTERN_OFFSETS, PATTERN_WEIGHT_COUNT, PEN_GLOBALS, PHASE_COUNT,
+    simd, validate_pattern_indices,
 };
 use crate::Board;
 use std::{
@@ -146,13 +147,21 @@ impl PureNnueNetwork {
         {
             return Err("invalid OPN4 dimensions");
         }
+        if !embeddings_f32.iter().all(|v| v.is_finite())
+            || heads_f32.iter().any(|h| h.iter().any(|v| !v.is_finite()))
+        {
+            return Err("non-finite OPN4 weight");
+        }
+        let packed: Vec<PackedHeadPure> = heads_f32
+            .iter()
+            .map(|h| Self::pack_head(cfg, h))
+            .collect::<Result<_, _>>()?;
         // 末尾 +32 バイトのパディングを確保し、終端付近の未整列 128/256bit SIMD ロードが領域外参照しないようにします。
         let mut emb = HugeSlice::new_filled(expected_emb + 32, 0i8);
         let dst = emb.as_mut_slice();
         for (d, &v) in dst[..expected_emb].iter_mut().zip(embeddings_f32.iter()) {
             *d = (v.clamp(-0.5, 0.5) * 256.0).round().clamp(-127.0, 127.0) as i8;
         }
-        let packed = heads_f32.iter().map(|h| Self::pack_head(cfg, h)).collect();
         Ok(Self {
             cfg,
             embeddings: Arc::new(emb),
@@ -186,7 +195,7 @@ impl PureNnueNetwork {
             .collect()
     }
 
-    fn pack_head(cfg: PureNnueConfig, h: &[f32]) -> PackedHeadPure {
+    fn pack_head(cfg: PureNnueConfig, h: &[f32]) -> Result<PackedHeadPure, &'static str> {
         let mut w1_glob_q256 = [[0i16; OPN4_MAIN_DIM]; PEN_GLOBALS];
         for (g, dst_row) in w1_glob_q256.iter_mut().enumerate() {
             let base = cfg.off_w1_glob() + g * OPN4_MAIN_DIM;
@@ -203,36 +212,84 @@ impl PureNnueNetwork {
 
         let w2_slice = &h[cfg.off_w2()..cfg.off_b2()];
         let max_abs = w2_slice.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        let w2_scale = ((max_abs * 1024.0 / 127.0).ceil() as i32).max(1);
+        let w2_scale_f64 = (f64::from(max_abs) * 1024.0 / 127.0).ceil();
+        if !w2_scale_f64.is_finite() || w2_scale_f64 > f64::from(i32::MAX) {
+            return Err("OPN4 W2 weight magnitude overflows i32");
+        }
+        let w2_scale = (w2_scale_f64 as i32).max(1);
         let inv_scale = 1024.0 / w2_scale as f32;
 
         let mut w2_i8 = [0i8; OPN4_W2_IN * OPN4_SECOND];
+        let mut col_abs_sum = [0i64; OPN4_SECOND];
         for s in 0..OPN4_W2_IN {
             let quad = s / 4;
             let lane = s % 4;
             for j in 0..OPN4_SECOND {
                 let wf = w2_slice[s * OPN4_SECOND + j];
-                w2_i8[(quad * OPN4_SECOND + j) * 4 + lane] =
-                    (wf * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                let q = (wf * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                w2_i8[(quad * OPN4_SECOND + j) * 4 + lane] = q;
+                col_abs_sum[j] += i64::from(q).abs();
             }
         }
         let mut b2_q10 = [0i32; OPN4_SECOND];
         let mut out_i16 = [0i16; OPN4_SECOND];
+        let mut out_abs_sum = 0i64;
         for j in 0..OPN4_SECOND {
-            b2_q10[j] = (h[cfg.off_b2() + j] * 1024.0).round() as i32;
+            let b2_f64 = (f64::from(h[cfg.off_b2() + j]) * 1024.0).round();
+            if !b2_f64.is_finite()
+                || b2_f64 < f64::from(i32::MIN + 1)
+                || b2_f64 > f64::from(i32::MAX)
+            {
+                return Err("OPN4 b2 weight overflows i32");
+            }
+            b2_q10[j] = b2_f64 as i32;
+            // 各 W2 入力は Pairwise 出力 `0..=255` のため、最悪積和と `w2_scale` 積・`b2` 加算の `i32` 収容を保証します。
+            let max_l2 = 255i64 * col_abs_sum[j];
+            let max_prod = max_l2
+                .checked_mul(i64::from(w2_scale))
+                .ok_or("OPN4 L2 product overflows i32")?;
+            if max_prod > i64::from(i32::MAX)
+                || (max_prod >> 8) + i64::from(b2_q10[j]).abs() > i64::from(i32::MAX)
+            {
+                return Err("OPN4 L2 activation overflows i32");
+            }
             out_i16[j] = (h[cfg.off_out() + j] * 128.0)
                 .round()
                 .clamp(-32767.0, 32767.0) as i16;
+            out_abs_sum += i64::from(out_i16[j]).abs();
         }
         let mut skip_w_q10 = [0i16; OPN4_MAIN_DIM];
+        let mut skip_abs_sum = 0i64;
         for (ch, dst) in skip_w_q10.iter_mut().enumerate() {
             *dst = (h[cfg.off_skip_w() + ch] * 1024.0)
                 .round()
                 .clamp(-32767.0, 32767.0) as i16;
+            skip_abs_sum += i64::from(*dst).abs();
         }
-        let bias_128 = (h[cfg.off_bias()] * 128.0).round() as i32;
+        // 4 方向 × 14 パターン × 埋め込み最大 127 = 7,112。全加算経路で `i32` オーバーフローを防ぎます。
+        let max_skip_acc = 7_112i64 * skip_abs_sum;
+        if max_skip_acc + 1024 > i64::from(i32::MAX) {
+            return Err("OPN4 skip weights overflow i32");
+        }
+        let max_out_acc = 4_096i64 * out_abs_sum;
+        if max_out_acc + 512 > i64::from(i32::MAX) {
+            return Err("OPN4 output weights overflow i32");
+        }
+        let bias_f64 = (f64::from(h[cfg.off_bias()]) * 128.0).round();
+        if !bias_f64.is_finite()
+            || bias_f64 < f64::from(i32::MIN + 1)
+            || bias_f64 > f64::from(i32::MAX)
+        {
+            return Err("OPN4 bias overflows i32");
+        }
+        let bias_128 = bias_f64 as i32;
+        let max_total =
+            ((max_skip_acc + 1024) >> 11) + ((max_out_acc + 512) >> 10) + i64::from(bias_128).abs();
+        if max_total + 65_536 > i64::from(i32::MAX) {
+            return Err("OPN4 total output overflows i32");
+        }
 
-        PackedHeadPure {
+        Ok(PackedHeadPure {
             w2_i8,
             w1_glob_q256,
             b1_q256,
@@ -241,7 +298,7 @@ impl PureNnueNetwork {
             skip_w_q10,
             w2_scale,
             bias_128,
-        }
+        })
     }
 
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
@@ -278,7 +335,7 @@ impl PureNnueNetwork {
         Ok(())
     }
 
-    pub fn read(mut input: impl Read) -> io::Result<Self> {
+    fn parse_header(mut input: impl Read) -> io::Result<(PureNnueConfig, bool)> {
         let mut header = [0u8; 8];
         input.read_exact(&mut header)?;
         let main_dim = usize::from(header[0]);
@@ -312,16 +369,13 @@ impl PureNnueNetwork {
         };
         cfg.validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok((cfg, has_ord16))
+    }
 
-        let n_emb = cfg.n_buckets * OPN4_STATES * OPN4_MAIN_DIM;
-        let mut emb = HugeSlice::new_filled(n_emb + 32, 0i8);
-        {
-            let slice = &mut emb.as_mut_slice()[..n_emb];
-            // SAFETY: `&mut [i8]` と `&mut [u8]` は同一サイズ・アラインメント 1 のバイト列です。
-            let bytes =
-                unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), n_emb) };
-            input.read_exact(bytes)?;
-        }
+    fn read_heads_and_ord_hdr(
+        mut input: impl Read,
+        cfg: PureNnueConfig,
+    ) -> io::Result<(Vec<Vec<f32>>, Vec<PackedHeadPure>)> {
         let hlen = cfg.head_len();
         let mut raw_heads = Vec::with_capacity(PHASE_COUNT);
         let mut hbuf = vec![0u8; hlen * 4];
@@ -352,12 +406,51 @@ impl PureNnueNetwork {
                 "legacy Ord-1/2/3 ordering head in OPN4 model is no longer supported",
             ));
         }
+        let packed = raw_heads
+            .iter()
+            .map(|h| Self::pack_head(cfg, h))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok((raw_heads, packed))
+    }
+
+    pub fn read(mut input: impl Read) -> io::Result<Self> {
+        let (cfg, has_ord16) = Self::parse_header(&mut input)?;
+        let n_emb = cfg.n_buckets * OPN4_STATES * OPN4_MAIN_DIM;
+        let emb = HugeSlice::read_exact_i8(&mut input, n_emb, 32)?;
+        let (raw_heads, packed) = Self::read_heads_and_ord_hdr(&mut input, cfg)?;
         let ord16 = if has_ord16 {
             Some(Arc::new(EndgameOrd16::read(&mut input)?))
         } else {
             None
         };
-        let packed = raw_heads.iter().map(|h| Self::pack_head(cfg, h)).collect();
+        Ok(Self {
+            cfg,
+            embeddings: Arc::new(emb),
+            raw_heads,
+            packed,
+            ord16,
+        })
+    }
+
+    pub(super) fn read_from_slice(input: &mut &[u8]) -> io::Result<Self> {
+        let (cfg, has_ord16) = Self::parse_header(&mut *input)?;
+        let n_emb = cfg.n_buckets * OPN4_STATES * OPN4_MAIN_DIM;
+        let heads_bytes = PHASE_COUNT * cfg.head_len() * 4;
+        let min_required = n_emb + heads_bytes + 7;
+        if input.len() < min_required {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated OPN4 model",
+            ));
+        }
+        let emb = HugeSlice::from_slice_i8(input, n_emb, 32)?;
+        let (raw_heads, packed) = Self::read_heads_and_ord_hdr(&mut *input, cfg)?;
+        let ord16 = if has_ord16 {
+            Some(Arc::new(EndgameOrd16::read_from_slice(input)?))
+        } else {
+            None
+        };
         Ok(Self {
             cfg,
             embeddings: Arc::new(emb),
@@ -410,19 +503,39 @@ impl PureNnueNetwork {
         my_m: u32,
         opp_m: u32,
     ) -> i32 {
+        assert!(phase < PHASE_COUNT, "phase {phase} out of range");
+        validate_pattern_indices(indices);
+        // SAFETY: 直前で `phase` と全パターンインデックスの範囲を検証済みです。
+        unsafe { self.evaluate_unchecked(phase, board, indices, my_m, opp_m) }
+    }
+
+    /// 検証済みインデックス向けの内部高速評価経路です。
+    ///
+    /// # Safety
+    /// `phase < PHASE_COUNT` かつ `indices[pat * 4 + r] < PATTERN_TABLE_SIZES[pat]` を満たすこと。
+    #[inline(always)]
+    pub(super) unsafe fn evaluate_unchecked(
+        &self,
+        phase: usize,
+        board: &Board,
+        indices: &[u16; FEATURE_COUNT],
+        my_m: u32,
+        opp_m: u32,
+    ) -> i32 {
+        debug_assert!(phase < PHASE_COUNT);
         let gq = Self::globals_q15(board, my_m, opp_m);
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             if simd::has_avxvnni() {
-                // SAFETY: `simd::has_avxvnni()` が AVX-VNNI 対応を確認済み。
+                // SAFETY: `simd::has_avxvnni()` が AVX-VNNI 対応を確認済み。呼び出し側が `indices` の有効範囲を保証。
                 return unsafe { self.eval_avxvnni(phase, indices, gq) };
             }
-            // SAFETY: AVX2 はコンパイル時有効。
+            // SAFETY: AVX2 はコンパイル時有効。呼び出し側が `indices` の有効範囲を保証。
             unsafe { self.eval_avx2(phase, indices, gq) }
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
-            self.evaluate_scalar(phase, indices, gq)
+            self.evaluate_scalar_inner(phase, indices, gq)
         }
     }
 
@@ -436,16 +549,51 @@ impl PureNnueNetwork {
         my_m: u32,
         opp_m: u32,
     ) -> i32 {
+        assert!(phase < PHASE_COUNT, "phase {phase} out of range");
+        validate_pattern_indices(indices);
+        // SAFETY: 直前で `phase` と全パターンインデックスの範囲を検証済みです。
+        unsafe { self.evaluate_ordering_unchecked(phase, board, indices, my_m, opp_m) }
+    }
+
+    /// 検証済みインデックス向けの内部高速オーダリング評価経路です。
+    ///
+    /// # Safety
+    /// `phase < PHASE_COUNT` かつ `indices[pat * 4 + r] < PATTERN_TABLE_SIZES[pat]` を満たすこと。
+    #[inline(always)]
+    pub(super) unsafe fn evaluate_ordering_unchecked(
+        &self,
+        phase: usize,
+        board: &Board,
+        indices: &[u16; FEATURE_COUNT],
+        my_m: u32,
+        opp_m: u32,
+    ) -> i32 {
+        debug_assert!(phase < PHASE_COUNT);
         if let Some(ord16) = &self.ord16
             && ord16.covers_phase(phase)
         {
-            return ord16.evaluate(phase, indices, Self::globals_q15(board, my_m, opp_m));
+            // SAFETY: `ord16.covers_phase(phase)` を直前で確認済み。呼び出し側が `indices` の有効範囲を保証。
+            return unsafe {
+                ord16.evaluate_unchecked(phase, indices, Self::globals_q15(board, my_m, opp_m))
+            };
         }
-        self.evaluate(phase, board, indices, my_m, opp_m)
+        // SAFETY: 呼び出し側が `phase` と `indices` の有効範囲を保証。
+        unsafe { self.evaluate_unchecked(phase, board, indices, my_m, opp_m) }
     }
 
     /// スカラー参照実装（全 SIMD カーネルとのビット完全一致テスト基準）。
     pub fn evaluate_scalar(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> i32 {
+        assert!(phase < PHASE_COUNT, "phase {phase} out of range");
+        validate_pattern_indices(indices);
+        self.evaluate_scalar_inner(phase, indices, gq)
+    }
+
+    fn evaluate_scalar_inner(
         &self,
         phase: usize,
         indices: &[u16; FEATURE_COUNT],

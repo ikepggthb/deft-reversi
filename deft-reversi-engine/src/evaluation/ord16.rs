@@ -8,7 +8,8 @@
 //!   `3..=16` = 対象フェーズ範囲（`phase_start..phase_start + num_phases`）を均等分割
 
 use super::{
-    FEATURE_COUNT, HugeSlice, PATTERN_OFFSETS, PATTERN_WEIGHT_COUNT, PEN_GLOBALS, PHASE_COUNT, simd,
+    FEATURE_COUNT, HugeSlice, PATTERN_OFFSETS, PATTERN_WEIGHT_COUNT, PEN_GLOBALS, PHASE_COUNT,
+    simd, validate_pattern_indices,
 };
 use std::{
     io::{self, Read, Write},
@@ -69,7 +70,9 @@ impl EndgameOrd16 {
         let num_phases = heads_f32.len();
         if !(1..=16).contains(&n_buckets)
             || num_phases == 0
-            || phase_start + num_phases > PHASE_COUNT
+            || phase_start
+                .checked_add(num_phases)
+                .is_none_or(|end| end > PHASE_COUNT)
             || (n_buckets > 2 && n_buckets > num_phases)
         {
             return Err("invalid EndgameOrd16 config");
@@ -80,13 +83,21 @@ impl EndgameOrd16 {
         {
             return Err("invalid EndgameOrd16 dimensions");
         }
+        if !embeddings_f32.iter().all(|v| v.is_finite())
+            || heads_f32.iter().any(|h| h.iter().any(|v| !v.is_finite()))
+        {
+            return Err("non-finite EndgameOrd16 weight");
+        }
+        let packed: Vec<PackedOrd16Head> = heads_f32
+            .iter()
+            .map(|h| Self::pack_head(h))
+            .collect::<Result<_, _>>()?;
         // 末尾 +32 バイトのパディングを確保し、終端付近の未整列 SIMD ロードが領域外参照しないようにします。
         let mut emb = HugeSlice::new_filled(expected_emb + 32, 0i8);
         let dst = emb.as_mut_slice();
         for (d, &v) in dst[..expected_emb].iter_mut().zip(embeddings_f32.iter()) {
             *d = (v.clamp(-0.5, 0.5) * 256.0).round().clamp(-127.0, 127.0) as i8;
         }
-        let packed = heads_f32.iter().map(|h| Self::pack_head(h)).collect();
         Ok(Self {
             n_buckets,
             phase_start,
@@ -126,7 +137,7 @@ impl EndgameOrd16 {
         }
     }
 
-    fn pack_head(h: &[f32]) -> PackedOrd16Head {
+    fn pack_head(h: &[f32]) -> Result<PackedOrd16Head, &'static str> {
         let mut w1_glob_q256 = [[0i16; OPN4_ORD16_DIM]; PEN_GLOBALS];
         for (g, dst_row) in w1_glob_q256.iter_mut().enumerate() {
             for (k, dst) in dst_row.iter_mut().enumerate() {
@@ -147,30 +158,78 @@ impl EndgameOrd16 {
         }
         let w2_slice = &h[off_w2..off_b2];
         let max_abs = w2_slice.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        let w2_scale = ((max_abs * 1024.0 / 127.0).ceil() as i32).max(1);
+        let w2_scale_f64 = (f64::from(max_abs) * 1024.0 / 127.0).ceil();
+        if !w2_scale_f64.is_finite() || w2_scale_f64 > f64::from(i32::MAX) {
+            return Err("EndgameOrd16 W2 weight magnitude overflows i32");
+        }
+        let w2_scale = (w2_scale_f64 as i32).max(1);
         let inv_scale = 1024.0 / w2_scale as f32;
         let mut w2_i8 = [0i8; ORD16_W2_IN * OPN4_ORD16_W2_DIM];
+        let mut col_abs_sum = [0i64; OPN4_ORD16_W2_DIM];
         for s in 0..ORD16_W2_IN {
             let quad = s / 4;
             let lane = s % 4;
             for j in 0..OPN4_ORD16_W2_DIM {
                 let wf = w2_slice[s * OPN4_ORD16_W2_DIM + j];
-                w2_i8[(quad * OPN4_ORD16_W2_DIM + j) * 4 + lane] =
-                    (wf * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                let q = (wf * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                w2_i8[(quad * OPN4_ORD16_W2_DIM + j) * 4 + lane] = q;
+                col_abs_sum[j] += i64::from(q).abs();
             }
         }
         let mut b2_q10 = [0i32; OPN4_ORD16_W2_DIM];
         let mut out_i16 = [0i16; OPN4_ORD16_W2_DIM];
+        let mut out_abs_sum = 0i64;
         for j in 0..OPN4_ORD16_W2_DIM {
-            b2_q10[j] = (h[off_b2 + j] * 1024.0).round() as i32;
+            let b2_f64 = (f64::from(h[off_b2 + j]) * 1024.0).round();
+            if !b2_f64.is_finite()
+                || b2_f64 < f64::from(i32::MIN + 1)
+                || b2_f64 > f64::from(i32::MAX)
+            {
+                return Err("EndgameOrd16 b2 weight overflows i32");
+            }
+            b2_q10[j] = b2_f64 as i32;
+            // 各 W2 入力は Pairwise 出力 `0..=127` のため、最悪積和と `w2_scale` 積・`b2` 加算の `i32` 収容を保証します。
+            let max_l2 = 127i64 * col_abs_sum[j];
+            let max_prod = max_l2
+                .checked_mul(i64::from(w2_scale))
+                .ok_or("EndgameOrd16 L2 product overflows i32")?;
+            if max_prod > i64::from(i32::MAX)
+                || (max_prod >> 7) + i64::from(b2_q10[j]).abs() > i64::from(i32::MAX)
+            {
+                return Err("EndgameOrd16 L2 activation overflows i32");
+            }
             out_i16[j] = (h[off_out + j] * 128.0).round().clamp(-32767.0, 32767.0) as i16;
+            out_abs_sum += i64::from(out_i16[j]).abs();
         }
         let mut skip_w_q10 = [0i16; OPN4_ORD16_DIM];
+        let mut skip_abs_sum = 0i64;
         for (k, dst) in skip_w_q10.iter_mut().enumerate() {
             *dst = (h[off_skip + k] * 1024.0).round().clamp(-32767.0, 32767.0) as i16;
+            skip_abs_sum += i64::from(*dst).abs();
         }
-        let bias_128 = (h[OPN4_ORD16_HEAD_LEN - 1] * 128.0).round() as i32;
-        PackedOrd16Head {
+        // 4 方向 × 14 パターン × 埋め込み最大 127 = 7,112。全加算経路で `i32` オーバーフローを防ぎます。
+        let max_skip_acc = 7_112i64 * skip_abs_sum;
+        if max_skip_acc + 1024 > i64::from(i32::MAX) {
+            return Err("EndgameOrd16 skip weights overflow i32");
+        }
+        let max_out_acc = 4_096i64 * out_abs_sum;
+        if max_out_acc + 512 > i64::from(i32::MAX) {
+            return Err("EndgameOrd16 output weights overflow i32");
+        }
+        let bias_f64 = (f64::from(h[OPN4_ORD16_HEAD_LEN - 1]) * 128.0).round();
+        if !bias_f64.is_finite()
+            || bias_f64 < f64::from(i32::MIN + 1)
+            || bias_f64 > f64::from(i32::MAX)
+        {
+            return Err("EndgameOrd16 bias overflows i32");
+        }
+        let bias_128 = bias_f64 as i32;
+        let max_total =
+            ((max_skip_acc + 1024) >> 11) + ((max_out_acc + 512) >> 10) + i64::from(bias_128).abs();
+        if max_total + 65_536 > i64::from(i32::MAX) {
+            return Err("EndgameOrd16 total output overflows i32");
+        }
+        Ok(PackedOrd16Head {
             w2_i8,
             w1_glob_q256,
             b1_q256,
@@ -179,7 +238,7 @@ impl EndgameOrd16 {
             skip_w_q10,
             w2_scale,
             bias_128,
-        }
+        })
     }
 
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
@@ -206,7 +265,7 @@ impl EndgameOrd16 {
         Ok(())
     }
 
-    pub fn read(mut input: impl Read) -> io::Result<Self> {
+    fn parse_header(mut input: impl Read) -> io::Result<(usize, usize, usize)> {
         let mut tag = [0u8; 4];
         input.read_exact(&mut tag)?;
         if &tag != OPN4_ORD16_V2_TAG {
@@ -229,7 +288,9 @@ impl EndgameOrd16 {
             || w2_dim != OPN4_ORD16_W2_DIM
             || !(1..=16).contains(&n_buckets)
             || num_phases == 0
-            || phase_start + num_phases > PHASE_COUNT
+            || phase_start
+                .checked_add(num_phases)
+                .is_none_or(|end| end > PHASE_COUNT)
             || (n_buckets > 2 && n_buckets > num_phases)
         {
             return Err(io::Error::new(
@@ -237,15 +298,16 @@ impl EndgameOrd16 {
                 "unsupported EndgameOrd16 config (expected Pairwise W2=16)",
             ));
         }
-        let n_emb = n_buckets * ORD16_STATES * OPN4_ORD16_DIM;
-        let mut emb = HugeSlice::new_filled(n_emb + 32, 0i8);
-        {
-            let slice = &mut emb.as_mut_slice()[..n_emb];
-            // SAFETY: `&mut [i8]` と `&mut [u8]` は同一サイズ・アラインメント 1 のバイト列です。
-            let bytes =
-                unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), n_emb) };
-            input.read_exact(bytes)?;
-        }
+        Ok((n_buckets, phase_start, num_phases))
+    }
+
+    fn read_heads_and_pack(
+        mut input: impl Read,
+        n_buckets: usize,
+        phase_start: usize,
+        num_phases: usize,
+        emb: HugeSlice<i8>,
+    ) -> io::Result<Self> {
         let mut raw_heads = Vec::with_capacity(num_phases);
         let mut hbuf = vec![0u8; OPN4_ORD16_HEAD_LEN * 4];
         for _ in 0..num_phases {
@@ -264,7 +326,11 @@ impl EndgameOrd16 {
             }
             raw_heads.push(h);
         }
-        let packed = raw_heads.iter().map(|h| Self::pack_head(h)).collect();
+        let packed = raw_heads
+            .iter()
+            .map(|h| Self::pack_head(h))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(Self {
             n_buckets,
             phase_start,
@@ -275,8 +341,51 @@ impl EndgameOrd16 {
         })
     }
 
+    pub fn read(mut input: impl Read) -> io::Result<Self> {
+        let (n_buckets, phase_start, num_phases) = Self::parse_header(&mut input)?;
+        let n_emb = n_buckets * ORD16_STATES * OPN4_ORD16_DIM;
+        let emb = HugeSlice::read_exact_i8(&mut input, n_emb, 32)?;
+        Self::read_heads_and_pack(&mut input, n_buckets, phase_start, num_phases, emb)
+    }
+
+    pub(super) fn read_from_slice(input: &mut &[u8]) -> io::Result<Self> {
+        let (n_buckets, phase_start, num_phases) = Self::parse_header(&mut *input)?;
+        let n_emb = n_buckets * ORD16_STATES * OPN4_ORD16_DIM;
+        let heads_bytes = num_phases * OPN4_ORD16_HEAD_LEN * 4;
+        if input.len() < n_emb + heads_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated EndgameOrd16 model",
+            ));
+        }
+        let emb = HugeSlice::from_slice_i8(input, n_emb, 32)?;
+        Self::read_heads_and_pack(input, n_buckets, phase_start, num_phases, emb)
+    }
+
     #[inline(always)]
     pub fn evaluate(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> i32 {
+        assert!(
+            self.covers_phase(phase),
+            "EndgameOrd16 phase {phase} out of range {}..{}",
+            self.phase_start,
+            self.phase_start + self.num_phases
+        );
+        validate_pattern_indices(indices);
+        // SAFETY: 直前で `covers_phase(phase)` と全パターンインデックスの範囲を検証済みです。
+        unsafe { self.evaluate_unchecked(phase, indices, gq) }
+    }
+
+    /// 検証済みインデックス向けの内部高速評価経路です。
+    ///
+    /// # Safety
+    /// `self.covers_phase(phase)` が真であり、`indices[pat * 4 + r] < PATTERN_TABLE_SIZES[pat]` を満たすこと。
+    #[inline(always)]
+    pub(super) unsafe fn evaluate_unchecked(
         &self,
         phase: usize,
         indices: &[u16; FEATURE_COUNT],
@@ -290,7 +399,7 @@ impl EndgameOrd16 {
         );
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
-            // SAFETY: AVX2 はコンパイル時有効。AVX-VNNI は実行時検出済みの場合のみ呼ぶ。
+            // SAFETY: AVX2 はコンパイル時有効。呼び出し側が `phase` と `indices` の有効範囲を保証。
             unsafe {
                 let (head, skip, pw_u8) = self.eval_pw_l1_avx2(phase, indices, gq);
                 if simd::has_avxvnni() {
@@ -302,7 +411,7 @@ impl EndgameOrd16 {
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
-            self.evaluate_scalar(phase, indices, gq)
+            self.evaluate_scalar_inner(phase, indices, gq)
         }
     }
 
@@ -322,6 +431,22 @@ impl EndgameOrd16 {
     }
 
     pub fn evaluate_scalar(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> i32 {
+        assert!(
+            self.covers_phase(phase),
+            "EndgameOrd16 phase {phase} out of range {}..{}",
+            self.phase_start,
+            self.phase_start + self.num_phases
+        );
+        validate_pattern_indices(indices);
+        self.evaluate_scalar_inner(phase, indices, gq)
+    }
+
+    fn evaluate_scalar_inner(
         &self,
         phase: usize,
         indices: &[u16; FEATURE_COUNT],

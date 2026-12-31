@@ -265,3 +265,93 @@ fn sigma_mult_travels_with_the_model_and_matches_manual_installation() {
     assert!(!weights.has_calibration());
     assert!(!weights.has_sigma_mult());
 }
+
+#[test]
+fn truncated_huge_bucket_header_fails_without_huge_allocation() {
+    // DPR2 v6 + 60 フェーズメタ + OPN4 タグ + n_buckets=60 のヘッダだけ（約 15.5 KiB）で即失敗すること。
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"DPR2\x06\x00\x00\x00");
+    bytes.resize(8 + PHASE_COUNT * 129 * 2, 0);
+    bytes.extend_from_slice(b"OPN4");
+    bytes.extend_from_slice(&[OPN4_MAIN_DIM as u8, 0, 60, 2, OPN4_SECOND as u8, 1, 0, 0]);
+    assert!(Model::from_bytes(&bytes).is_err());
+    assert!(PatternModel::read_from(Cursor::new(&bytes)).is_err());
+    assert!(PureNnueNetwork::read(Cursor::new(&bytes[8 + PHASE_COUNT * 129 * 2 + 4..])).is_err());
+
+    // O16B 16-bucket 切り詰めも即失敗すること。
+    let o16_short = [
+        b'O',
+        b'1',
+        b'6',
+        b'B',
+        OPN4_ORD16_W2_DIM as u8,
+        16 | 0x80,
+        30,
+        24,
+    ];
+    assert!(EndgameOrd16::read(Cursor::new(&o16_short)).is_err());
+}
+
+#[test]
+fn opn4_and_ord16_validate_weights_ranges_and_indices() {
+    // 1. Ord16 phase_start オーバーフローをパニックせず Err で拒否すること。
+    assert!(EndgameOrd16::from_f32(1, usize::MAX, &[], &[vec![]]).is_err());
+
+    // 2. from_f32 が NaN / Inf を拒否すること。
+    let cfg = PureNnueConfig::new(1);
+    let emb_len = OPN4_STATES * OPN4_MAIN_DIM;
+    let hlen = cfg.head_len();
+    let mut bad_emb = vec![0.0f32; emb_len];
+    bad_emb[0] = f32::NAN;
+    let zero_heads = vec![vec![0.0f32; hlen]; PHASE_COUNT];
+    assert!(PureNnueNetwork::from_f32(cfg, &bad_emb, &zero_heads).is_err());
+
+    let mut nan_heads = zero_heads.clone();
+    nan_heads[0][0] = f32::INFINITY;
+    let zero_emb = vec![0.0f32; emb_len];
+    assert!(PureNnueNetwork::from_f32(cfg, &zero_emb, &nan_heads).is_err());
+
+    let ord_emb = vec![0.0f32; OPN4_STATES * OPN4_ORD16_DIM];
+    let mut ord_nan_heads = vec![vec![0.0f32; OPN4_ORD16_HEAD_LEN]; 1];
+    ord_nan_heads[0][0] = f32::NAN;
+    assert!(EndgameOrd16::from_f32(1, 36, &ord_emb, &ord_nan_heads).is_err());
+
+    // 3. 推論時 i32 オーバーフローを起こす極端な有限重みを拒否すること。
+    let mut ovf_skip_heads = zero_heads.clone();
+    for ch in 0..OPN4_MAIN_DIM {
+        ovf_skip_heads[0][cfg.off_skip_w() + ch] = 32.0;
+    }
+    assert!(PureNnueNetwork::from_f32(cfg, &zero_emb, &ovf_skip_heads).is_err());
+
+    let mut ovf_w2_heads = zero_heads.clone();
+    ovf_w2_heads[0][cfg.off_w2()..cfg.off_b2()].fill(1000.0);
+    assert!(PureNnueNetwork::from_f32(cfg, &zero_emb, &ovf_w2_heads).is_err());
+
+    let mut ord_ovf_heads = vec![vec![0.0f32; OPN4_ORD16_HEAD_LEN]; 1];
+    let ord_off_skip = 3 * OPN4_ORD16_DIM
+        + OPN4_ORD16_DIM
+        + 32 * OPN4_ORD16_W2_DIM
+        + OPN4_ORD16_W2_DIM
+        + OPN4_ORD16_W2_DIM;
+    for ch in 0..OPN4_ORD16_DIM {
+        ord_ovf_heads[0][ord_off_skip + ch] = 32.0;
+    }
+    assert!(EndgameOrd16::from_f32(1, 36, &ord_emb, &ord_ovf_heads).is_err());
+
+    // 4. 公開評価 API へ範囲外インデックスを渡すと UB ではなく境界チェックでパニックすること。
+    let mut net = PureNnueNetwork::from_f32(cfg, &zero_emb, &zero_heads).unwrap();
+    let ord_ok_heads = vec![vec![0.0f32; OPN4_ORD16_HEAD_LEN]; 1];
+    let ord16 = EndgameOrd16::from_f32(1, 36, &ord_emb, &ord_ok_heads).unwrap();
+    net.set_ord16(Some(ord16.clone()));
+
+    let mut bad_idx = [0u16; FEATURE_COUNT];
+    bad_idx[FEATURE_COUNT - 1] = u16::MAX;
+    let board = Board::new();
+    assert!(std::panic::catch_unwind(|| net.evaluate(0, &board, &bad_idx, 4, 4)).is_err());
+    assert!(
+        std::panic::catch_unwind(|| net.evaluate_ordering(36, &board, &bad_idx, 4, 4)).is_err()
+    );
+    assert!(std::panic::catch_unwind(|| net.evaluate_scalar(0, &bad_idx, [0; 3])).is_err());
+    assert!(std::panic::catch_unwind(|| ord16.evaluate(36, &bad_idx, [0; 3])).is_err());
+    assert!(std::panic::catch_unwind(|| ord16.evaluate_scalar(36, &bad_idx, [0; 3])).is_err());
+}
