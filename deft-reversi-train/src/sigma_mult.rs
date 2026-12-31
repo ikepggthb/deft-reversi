@@ -2299,3 +2299,235 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// 実験用: SM1 と同じ学習目標（標準化残差 `u`）に、評価関数（OPN4）の中間値と既存 SM1 の値を並べて書き出す。
+#[derive(Args, Debug)]
+pub struct DumpArgs {
+    /// 評価モデル（OPN4 純 NNUE を含む DPR2）。
+    #[arg(short, long)]
+    model: PathBuf,
+    /// 学習用 `.smd` ファイルまたはディレクトリ（複数回指定可）。
+    #[arg(long)]
+    smd: Vec<PathBuf>,
+    /// 検証用 `positions.tsv`。
+    #[arg(long)]
+    valid: PathBuf,
+    /// ベース MPC の `rules.json`。
+    #[arg(long)]
+    rules: PathBuf,
+    /// 比べる SM1（`core6` / `per-depth`、複数回指定可）。隠れ層の値は最初のものから取る。
+    #[arg(long)]
+    sm1: Vec<PathBuf>,
+    /// 出力ディレクトリ。
+    #[arg(short, long)]
+    out: PathBuf,
+}
+
+struct DumpPos {
+    board: Board,
+    eval_d0: i32,
+    feats: Vec<u32>,
+    targets: Vec<Target>,
+}
+
+fn smd_records_to_dump(recs: &[SmdRecord], fr: &FastRules, spec: &FeatureSpec) -> Vec<DumpPos> {
+    let mode = HeadMode::PerDepth;
+    let mut out = Vec::with_capacity(recs.len());
+    for rec in recs {
+        let Some(board) = Board::from_bits(rec.player, rec.opponent) else {
+            continue;
+        };
+        let empties = board.empty_count();
+        let mut targets = Vec::new();
+        let mut push = |exact: bool, depth: u8, s: u8, sh: i8, deep: i8, rule: &Rule| {
+            let pred = rule.slope * f64::from(sh) + rule.intercept;
+            let u = ((f64::from(deep) - pred) / rule.deviation) as f32;
+            targets.push(Target {
+                head: head_index(mode, exact, depth, s, empties),
+                exact,
+                depth,
+                empties,
+                u,
+            });
+        };
+        if rec.kind == KIND_EXACT_ONLY {
+            if rec.exact != EXACT_NONE
+                && let Some(rule) = fr.exact[usize::from(empties)]
+            {
+                push(
+                    true,
+                    empties,
+                    rule.shallow_depth,
+                    rec.values[0],
+                    rec.exact,
+                    &rule,
+                );
+            }
+        } else if rec.kind == KIND_MID_FULL {
+            let max_d = usize::from(rec.depth_arg).min(MAX_TRAIN_VALS - 1);
+            for d in 4..=max_d {
+                if let Some(rule) = fr.mid[d][usize::from(empties)]
+                    && usize::from(rule.shallow_depth) <= max_d
+                {
+                    let s = rule.shallow_depth;
+                    push(
+                        false,
+                        d as u8,
+                        s,
+                        rec.values[usize::from(s)],
+                        rec.values[d],
+                        &rule,
+                    );
+                }
+            }
+            if rec.exact != EXACT_NONE
+                && let Some(rule) = fr.exact[usize::from(empties)]
+                && usize::from(rule.shallow_depth) <= max_d
+            {
+                let s = rule.shallow_depth;
+                push(
+                    true,
+                    empties,
+                    s,
+                    rec.values[usize::from(s)],
+                    rec.exact,
+                    &rule,
+                );
+            }
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        let mut feats = Vec::with_capacity(64);
+        spec.extract(&board, i32::from(rec.eval_d0), false, &mut feats);
+        out.push(DumpPos {
+            board,
+            eval_d0: i32::from(rec.eval_d0),
+            feats,
+            targets,
+        });
+    }
+    out
+}
+
+pub fn run_dump(args: DumpArgs) -> Result<()> {
+    let rules = RuleTable::load(&args.rules)?;
+    let fr = FastRules::from_table(&rules);
+    let spec = FeatureSpec::new(FeatureSet::Core6, true);
+    let mode = HeadMode::PerDepth;
+    let n_heads = head_count(mode);
+    let model = Model::from_file(&args.model)?;
+    let net = model
+        .pattern()
+        .pure_nnue()
+        .ok_or("model has no OPN4 pure NNUE network")?;
+    let sm1s: Vec<ModelParams> = args
+        .sm1
+        .iter()
+        .map(|p| load_sm1_for_eval(p, &spec, mode, n_heads))
+        .collect::<Result<_>>()?;
+    if sm1s.is_empty() {
+        return Err("pass at least one --sm1".into());
+    }
+    fs::create_dir_all(&args.out)?;
+
+    let valid: Vec<DumpPos> = load_positions(&args.valid, &rules, &spec, mode, false)?
+        .into_iter()
+        .map(|p| DumpPos {
+            board: p.board,
+            eval_d0: p.eval_d0,
+            feats: p.feats,
+            targets: p.targets,
+        })
+        .collect();
+    let mut recs = Vec::new();
+    for p in &args.smd {
+        if p.is_dir() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(p)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|e| e.extension().is_some_and(|x| x == "smd"))
+                .collect();
+            entries.sort();
+            for e in entries {
+                read_smd_file(&e, &mut recs)?;
+            }
+        } else {
+            read_smd_file(p, &mut recs)?;
+        }
+    }
+    let train = smd_records_to_dump(&recs, &fr, &spec);
+
+    let mut x_dim = 0usize;
+    for (name, data) in [("valid", &valid), ("train", &train)] {
+        let mut xw = BufWriter::new(File::create(args.out.join(format!("{name}_x.f32")))?);
+        let mut tw = BufWriter::new(File::create(args.out.join(format!("{name}_t.f32")))?);
+        let mut n_t = 0usize;
+        for (pi, pos) in data.iter().enumerate() {
+            let b = pos.board;
+            let deft_reversi_engine::L2Taps {
+                value,
+                pw,
+                views,
+                skip,
+            } = net.extract_l2_taps(&b);
+            let mut x: Vec<f32> = vec![
+                value as f32 / 128.0,
+                pos.eval_d0 as f32,
+                f32::from(b.empty_count()),
+                b.legal_moves().len() as f32,
+                Board::from_bits(b.opponent_bits(), b.player_bits())
+                    .map_or(0, |o| o.legal_moves().len()) as f32,
+            ];
+            x.extend(skip.iter().map(|&v| f32::from(v) / 256.0));
+            let slot_pw = net.config().slot_pw();
+            for dir in &pw {
+                x.extend(dir[..slot_pw].iter().map(|&v| f32::from(v)));
+            }
+            for v in &views {
+                x.extend(v.iter().map(|&h| h as f32 / 1024.0));
+            }
+            let h = sm1s[0].forward_hidden(&pos.feats);
+            x.extend_from_slice(&h);
+            if x_dim == 0 {
+                x_dim = x.len();
+            }
+            for v in &x {
+                xw.write_all(&v.to_le_bytes())?;
+            }
+            for t in &pos.targets {
+                let mut row = vec![
+                    pi as f32,
+                    f32::from(t.head),
+                    f32::from(u8::from(t.exact)),
+                    f32::from(t.depth),
+                    f32::from(t.empties),
+                    t.u,
+                ];
+                for sm in &sm1s {
+                    let hs = sm.forward_hidden(&pos.feats);
+                    row.push(sm.predict_mult(&hs, usize::from(t.head)));
+                }
+                for v in &row {
+                    tw.write_all(&v.to_le_bytes())?;
+                }
+                n_t += 1;
+            }
+        }
+        println!("{name}: {} positions, {n_t} targets", data.len());
+    }
+    let cfg = net.config();
+    let meta = format!(
+        "{{\"x_dim\": {x_dim}, \"t_dim\": {}, \"slot_pw\": {}, \"w2_dim\": {}, \"skip_len\": {}, \"n_heads\": {n_heads}, \"n_sm1\": {}}}\n",
+        6 + sm1s.len(),
+        cfg.slot_pw(),
+        cfg.w2_dim,
+        if cfg.shared_skip {
+            cfg.main_dim
+        } else {
+            cfg.skip_dim
+        },
+        sm1s.len()
+    );
+    fs::write(args.out.join("meta.json"), meta)?;
+    Ok(())
+}

@@ -54,6 +54,9 @@ enum Command {
     SmDatagen(sigma_mult::DatagenArgs),
     /// `.smd` / `positions.tsv` から局面依存 MPC 倍率モデル（`.sm1`）を学習・評価する。
     SmTrain(sigma_mult::TrainArgs),
+    /// 実験用: SM1 の学習目標と評価関数の中間値を書き出す。
+    #[command(hide = true)]
+    SmDump(sigma_mult::DumpArgs),
     /// モデルと ProbCut 校正パラメータを 1 ファイルにまとめて書き出す。
     Pack(mpc::PackArgs),
     /// 序盤のユニーク正規形局面を全展開し、末端探索＋ボトムアップ伝播で `.dgen` と 8 手目シードを生成する。
@@ -74,6 +77,7 @@ fn main() {
         Command::Mpc(args) => mpc::run(args),
         Command::SmDatagen(args) => sigma_mult::run_datagen(args),
         Command::SmTrain(args) => sigma_mult::run_train(args),
+        Command::SmDump(args) => sigma_mult::run_dump(args),
         Command::Pack(args) => mpc::pack(args),
         Command::GenerateOpening(args) => datagen::run_generate_opening(args),
         Command::GenerateSelfplay(args) => datagen::run_generate_selfplay(args),

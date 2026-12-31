@@ -903,6 +903,19 @@ struct PackedHeadExt {
     out_i16: [i16; OPN4_MAX_SECOND],
 }
 
+/// [`PureNnueNetwork::extract_l2_taps`] の結果です。
+#[cfg(feature = "tuning")]
+pub struct L2Taps {
+    /// ネットの出力（1/128 石、線形表の bias・mobility を含まない）。
+    pub value: i32,
+    /// 4 方向の Pairwise 出力（各 `slot_pw` 個が有効）。
+    pub pw: Vec<[u8; 64]>,
+    /// 4 つの見方の L2 出力（SCReLU 後、1024 = 1.0）。
+    pub views: Vec<Vec<i32>>,
+    /// 線形スキップの入力（共有スキップなら L1 和 `main_dim` 個、そうでなければ skip 和）。
+    pub skip: Vec<i16>,
+}
+
 #[derive(Clone)]
 pub struct PureNnueNetwork {
     cfg: PureNnueConfig,
@@ -1936,6 +1949,108 @@ impl PureNnueNetwork {
             out.push(f64::from(gv) / 127.0);
         }
         out
+    }
+
+    /// MPC の局面倍率を評価関数の中間値から学習する実験用に、L2 の入力と出力を取り出します。
+    /// [`L2Taps::value`] は [`Self::evaluate`] と一致します（一致しなければ panic します）。
+    #[cfg(feature = "tuning")]
+    pub fn extract_l2_taps(&self, board: &Board) -> L2Taps {
+        let phase = super::phase_of(board);
+        let st = super::EvalState::from_board(*board);
+        let idx: &[u16; FEATURE_COUNT] = st.current_indices()[..FEATURE_COUNT].try_into().unwrap();
+        let my_m = board.get_moves().count_ones();
+        let opp_m = board.get_opponent_moves().count_ones();
+        let gq = Self::globals_q15(board, my_m, opp_m);
+        let cfg = self.cfg;
+        let head = &self.packed[phase];
+        let (skip_sum, pw) = self.build_l1_scalar_ord(phase, idx, gq);
+        let mut shared = vec![0i16; cfg.main_dim];
+        let skip_out_128 = if cfg.shared_skip {
+            let stride = cfg.stride();
+            let bkt_off = cfg.bucket_of(phase) * OPN4_STATES;
+            let emb = self.embeddings.as_slice();
+            for pat in 0..14 {
+                for r in 0..4 {
+                    let st = bkt_off + NN_OFFSETS[pat] + usize::from(idx[pat * 4 + r]);
+                    for k in 0..cfg.main_dim {
+                        shared[k] = shared[k].wrapping_add(i16::from(emb[st * stride + k]));
+                    }
+                }
+            }
+            let mut sa = 0i32;
+            for k in 0..cfg.main_dim {
+                sa += i32::from(shared[k]) * i32::from(head.skip_w_q10[k]);
+            }
+            (sa + 1024) >> 11
+        } else if cfg.skip_dim == 8 {
+            let mut sa = 0i32;
+            for k in 0..8 {
+                sa += i32::from(skip_sum[k]) * i32::from(head.skip_w_q10[k]);
+            }
+            (sa + 512) >> 10
+        } else {
+            0
+        };
+        let w2_dim = cfg.w2_dim;
+        let q_per_dir = cfg.slot_pw() / 4;
+        let n_quads = 4 * q_per_dir;
+        let w2_src: &[i8] = if let Some(e) = &head.ext {
+            &e.w2_i8
+        } else {
+            &head.w2_i8
+        };
+        let b2_src: &[i32] = if let Some(e) = &head.ext {
+            &e.b2_q10
+        } else {
+            &head.b2_q10
+        };
+        let out_src: &[i16] = if let Some(e) = &head.ext {
+            &e.out_i16
+        } else {
+            &head.out_i16
+        };
+        let mut out_acc = 0i32;
+        let mut views = Vec::with_capacity(4);
+        for r in 0..4 {
+            let mut l2 = [0i32; OPN4_MAX_SECOND];
+            let mut q_idx = 0usize;
+            for d in 0..4 {
+                let src = &pw[(d + r) & 3];
+                for q in 0..q_per_dir {
+                    for j in 0..w2_dim {
+                        let w = &w2_src[(((j / 16) * n_quads + q_idx) * 16 + j % 16) * 4..][..4];
+                        for t in 0..4 {
+                            l2[j] += i32::from(src[q * 4 + t]) * i32::from(w[t]);
+                        }
+                    }
+                    q_idx += 1;
+                }
+            }
+            let mut h = vec![0i32; w2_dim];
+            for j in 0..w2_dim {
+                let c = (((l2[j] * head.w2_scale) >> 8) + b2_src[j]).clamp(0, 1024);
+                h[j] = (c * c + 512) >> 10;
+                out_acc += h[j] * i32::from(out_src[j]);
+            }
+            views.push(h);
+        }
+        let value = skip_out_128 + ((out_acc + 512) >> 10) + head.bias_128;
+        assert_eq!(
+            value,
+            self.evaluate(phase, board, idx, my_m, opp_m),
+            "L2 taps diverged from evaluate"
+        );
+        let skip: Vec<i16> = if cfg.shared_skip {
+            shared
+        } else {
+            skip_sum[..cfg.skip_dim].to_vec()
+        };
+        L2Taps {
+            value,
+            pw: pw.to_vec(),
+            views,
+            skip,
+        }
     }
 
     fn eval_ord1(
