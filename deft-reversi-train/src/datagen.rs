@@ -138,6 +138,12 @@ pub struct GenerateSelfplayArgs {
     /// 完全読みを開始する空きマス数（既定 20）。
     #[arg(long, default_value_t = 20)]
     exact_empties: u8,
+    /// 完全読みの手前で選択的終盤探索（例: 95% MPC 終盤）を開始する空きマス数（0 または exact_empties 以下で無効）。
+    #[arg(long, default_value_t = 0)]
+    selective_empties: u8,
+    /// `selective_empties` 区間の選択的終盤探索で使う MPC 選択率（83, 85, 95, 98, 99）。
+    #[arg(long, default_value_t = 95)]
+    selective_endgame_pct: u8,
     /// 互角帯シード（`|score| <= balanced_max_abs`）から開始する比率（0.0..=1.0）。
     #[arg(long, default_value_t = 0.35)]
     balanced_ratio: f64,
@@ -704,6 +710,8 @@ fn play_one_game(
     mid_depth: u8,
     sel: Selectivity,
     exact_empties: u8,
+    selective_empties: u8,
+    selective_endgame_sel: Selectivity,
     delta: i32,
     top_k: usize,
     temp: f64,
@@ -750,6 +758,9 @@ fn play_one_game(
 
     let mid_req = SearchRequest::new(Goal::Depth(mid_depth))
         .selectivity(sel)
+        .skip_pv_recovery();
+    let sel_end_req = SearchRequest::new(Goal::Endgame)
+        .selectivity(selective_endgame_sel)
         .skip_pv_recovery();
     let exact_req = SearchRequest::new(Goal::Endgame).skip_pv_recovery();
 
@@ -821,6 +832,15 @@ fn play_one_game(
                 });
                 board = board.play(action).map_err(|e| e.to_string())?;
                 side = -side;
+            } else if empties <= selective_empties {
+                let res = engine.search(board, &sel_end_req)?;
+                let sc = res.score.unwrap_or(0).clamp(-64, 64) as i8;
+                let action = res
+                    .best_move
+                    .ok_or("selective endgame search returned no best_move")?;
+                pending_serious.push((board, sc, side));
+                board = board.play(action).map_err(|e| e.to_string())?;
+                side = -side;
             } else {
                 let res = engine.search(board, &mid_req)?;
                 let sc = res.score.unwrap_or(0).clamp(-64, 64) as i8;
@@ -856,6 +876,7 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
         return Err(format!("invalid --mid-depth {}: expected 2..=60", args.mid_depth).into());
     }
     let sel = parse_selectivity(args.selectivity)?;
+    let sel_end_sel = parse_selectivity(args.selective_endgame_pct)?;
     let bands = parse_k_weights(&args.k_weights)?;
     let threads = default_threads(args.threads);
     fs::create_dir_all(&args.out_dir)?;
@@ -977,6 +998,7 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
             let base_seed = args.seed;
             let gid_off = args.game_id_offset;
             let exact_emp = args.exact_empties;
+            let sel_emp = args.selective_empties;
             let bal_ratio = args.balanced_ratio;
             let delta = args.delta;
             let top_k = args.top_k;
@@ -1035,6 +1057,8 @@ pub fn run_generate_selfplay(args: GenerateSelfplayArgs) -> Result<()> {
                         mid_depth,
                         sel,
                         exact_emp,
+                        sel_emp,
+                        sel_end_sel,
                         delta,
                         top_k,
                         temp,
@@ -1532,6 +1556,8 @@ mod tests {
                 if g % 2 == 0 { 2 } else { 1 },
                 Selectivity::Percent83,
                 4,
+                0,
+                Selectivity::Percent95,
                 6,
                 4,
                 2.0,
@@ -1557,6 +1583,8 @@ mod tests {
                 2,
                 Selectivity::Percent83,
                 4,
+                0,
+                Selectivity::Percent95,
                 6,
                 4,
                 2.0,

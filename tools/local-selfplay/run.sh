@@ -21,6 +21,8 @@ THREADS="${THREADS:-$(nproc)}"
 TT_MIB="${TT_MIB:-8}"
 MID_DEPTH="${MID_DEPTH:-12}"
 EXACT_EMPTIES="${EXACT_EMPTIES:-20}"
+SELECTIVE_EMPTIES="${SELECTIVE_EMPTIES:-22}"
+SELECTIVE_ENDGAME_PCT="${SELECTIVE_ENDGAME_PCT:-85}"
 SELECTIVITY="${SELECTIVITY:-83}"
 BALANCED_RATIO="${BALANCED_RATIO:-0.0}"
 BALANCED_MAX_ABS="${BALANCED_MAX_ABS:-4}"
@@ -52,9 +54,17 @@ echo "  model           : $MODEL"
 echo "  seeds           : $SEEDS"
 echo "  xot             : ${XOT:-<disabled (pure random 8-ply seeds)>}"
 echo "  threads / tt    : $THREADS / ${TT_MIB} MiB"
-echo "  depth / exact   : d=${MID_DEPTH} (${MID_DEPTH}-1/${MID_DEPTH}) @ ${SELECTIVITY}%, exact=${EXACT_EMPTIES}"
+echo "  depth / exact   : d=${MID_DEPTH} (${MID_DEPTH}-1/${MID_DEPTH}) @ ${SELECTIVITY}%, sel=${SELECTIVE_EMPTIES}@${SELECTIVE_ENDGAME_PCT}%, exact=${EXACT_EMPTIES}"
 echo "  k_weights       : $K_WEIGHTS (pure random + skip perturbed search)"
 echo "  chunks × games  : ${CHUNKS} × ${GAMES_PER_CHUNK} = $((CHUNKS * GAMES_PER_CHUNK)) games"
+
+STOPPED=0
+on_signal() {
+  STOPPED=1
+  echo ""
+  echo "Signal received: waiting for current selfplay worker to flush safely..."
+}
+trap on_signal INT TERM
 
 for ((c = 0; c < CHUNKS; c++)); do
   done_mark="$MARK_DIR/chunk_$(printf '%04d' "$c").done"
@@ -81,13 +91,22 @@ for ((c = 0; c < CHUNKS; c++)); do
     --tt-mib "$TT_MIB" \
     --mid-depth "$MID_DEPTH" \
     --exact-empties "$EXACT_EMPTIES" \
+    --selective-empties "$SELECTIVE_EMPTIES" \
+    --selective-endgame-pct "$SELECTIVE_ENDGAME_PCT" \
     --selectivity "$SELECTIVITY" \
     --balanced-ratio "$BALANCED_RATIO" \
     --balanced-max-abs "$BALANCED_MAX_ABS" \
     --k-weights "$K_WEIGHTS" \
     --pure-random-perturb \
     --skip-perturbed-search
-  touch "$done_mark"
+  if (( STOPPED != 0 )); then
+    # 部分生成された .dgen は正常フラッシュ済みのためそのまま活かし、
+    # 次回再開時に同シード・同 game_id が重複しないようこのチャンクを完了扱いにする
+    echo "partial" > "$done_mark"
+    echo "[chunk $((c + 1))/$CHUNKS] stopped gracefully (partial .dgen preserved; next run will resume from next chunk)."
+    exit 130
+  fi
+  echo "full" > "$done_mark"
   echo "[chunk $((c + 1))/$CHUNKS] completed."
 done
 
