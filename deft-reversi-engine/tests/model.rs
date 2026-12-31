@@ -74,8 +74,8 @@ fn calibration_travels_with_the_model_and_bad_calibrations_are_rejected() {
 }
 
 fn sample_opn4(head_bias: f32) -> PatternModel {
-    let cfg = PureNnueConfig::new(24, 0, 1, false);
-    let emb = vec![0.0f32; cfg.n_buckets * OPN4_STATES * cfg.stride()];
+    let cfg = PureNnueConfig::new(1);
+    let emb = vec![0.0f32; cfg.n_buckets * OPN4_STATES * OPN4_MAIN_DIM];
     let hlen = cfg.head_len();
     let mut head = vec![0.0f32; hlen];
     head[cfg.off_bias()] = head_bias;

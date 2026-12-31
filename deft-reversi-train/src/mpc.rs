@@ -209,15 +209,12 @@ impl From<Rule> for ProbCutRule {
 /// `pack` サブコマンドの CLI 引数。
 #[derive(Args, Debug)]
 pub struct PackArgs {
-    /// 重み（または較正済みデータ）を保持する入力モデル（任意の DPR2 バージョン）。
+    /// 重み（または較正済みデータ）を保持する入力モデル（DPR2 v6）。
     #[arg(short, long)]
     model: PathBuf,
     /// `mpc` サブコマンドが生成した校正ファイル（`rules.json`）。
-    #[arg(long, conflicts_with = "legacy_main")]
-    rules: Option<PathBuf>,
-    /// main ブランチ由来のレガシールールを埋め込む（旧モデル変換用）。
     #[arg(long)]
-    legacy_main: bool,
+    rules: Option<PathBuf>,
     /// 任意: 同梱する局面依存 MPC 倍率モデル（`.sm1`）。
     #[arg(long)]
     sigma_mult: Option<PathBuf>,
@@ -228,8 +225,8 @@ pub struct PackArgs {
 
 /// モデル・ProbCut 校正パラメータ・任意の `sigma_mult` を 1 ファイルに統合して書き出す。
 pub fn pack(args: PackArgs) -> Result<()> {
-    let model = match (&args.rules, args.legacy_main, &args.sigma_mult) {
-        (Some(path), false, _) => {
+    let model = match (&args.rules, &args.sigma_mult) {
+        (Some(path), _) => {
             let model = Model::weights_from_file(&args.model)?;
             let c: Calibration = serde_json::from_slice(&fs::read(path)?).map_err(|e| {
                 format!(
@@ -252,22 +249,18 @@ pub fn pack(args: PackArgs) -> Result<()> {
                 c.sigmas.into(),
             )?
         }
-        (None, true, _) => Model::weights_from_file(&args.model)?.with_calibration(
-            deft_reversi_engine::legacy_main_rules(),
-            ProbCutSigmas::NORMAL,
-        )?,
-        (None, false, Some(_)) => {
+        (None, Some(_)) => {
             let model = Model::from_file(&args.model)?;
             if !model.has_calibration() {
                 return Err(format!(
-                    "{}: input model has no ProbCut calibration; also pass --rules or --legacy-main",
+                    "{}: input model has no ProbCut calibration; also pass --rules",
                     args.model.display()
                 )
                 .into());
             }
             model
         }
-        _ => return Err("give --rules, --legacy-main, or --sigma-mult".into()),
+        (None, None) => return Err("give --rules or --sigma-mult".into()),
     };
     let model = if let Some(sm_path) = &args.sigma_mult {
         let sm = deft_reversi_engine::SigmaMultModel::from_file(sm_path)

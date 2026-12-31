@@ -14,10 +14,8 @@ pub mod pure_nnue;
 mod simd;
 use crate::Board;
 use pattern::definition::{
-    N_PATTERNS, NN_OFFSETS, NN_TABLE_SIZES, PATTERN_OFFSETS, PATTERN_TABLE_SIZES, TOTAL_NN_WEIGHTS,
-    TOTAL_PATTERN_WEIGHTS,
+    N_PATTERNS, PATTERN_OFFSETS, PATTERN_TABLE_SIZES, TOTAL_PATTERN_WEIGHTS,
 };
-pub use pattern::definition::{NN_FEATURE_COUNT, NN_PATTERN_COUNT};
 use std::{
     io::{self, Read, Write},
     sync::Arc,
@@ -27,10 +25,8 @@ use std::{
 pub const PATTERN_COUNT: usize = N_PATTERNS;
 /// ゲーム進行度を表すフェーズ数（60：空きマス 60..=1 に対応し、空き 0 マスもフェーズ 59 に丸めます）です。
 pub const PHASE_COUNT: usize = 60;
-/// 1 フェーズあたりのパターン重み数（全パターンテーブルを連結した合計要素数）です。
+/// 1 フェーズあたりのパターン状態総数（14 パターン連結 = 586,116）です。
 pub const PATTERN_WEIGHT_COUNT: usize = TOTAL_PATTERN_WEIGHTS;
-/// NN 埋め込み表の総状態数（14 パターン連結）です。
-pub const NN_WEIGHT_COUNT: usize = TOTAL_NN_WEIGHTS;
 /// 1 フェーズあたりの着手可能数（モビリティ）重み数です（`64 + 自分の合法手数 - 相手の合法手数` で索引付けします）。
 pub const MOBILITY_WEIGHT_COUNT: usize = 128;
 /// 1 回の評価で参照するパターン特徴量の総数（14 パターン × 4 回転方向 = 56 個）です。
@@ -42,9 +38,7 @@ pub(crate) const ZERO_TAG: &[u8; 4] = b"ZERO";
 pub(crate) use eval_state::EvalState;
 use eval_state::LANES;
 use features::phase_of;
-pub use features::{
-    Features, PEN_GLOBALS, global_inputs, mirror_weights, nn_table_sizes, pattern_table_sizes,
-};
+pub use features::{Features, PEN_GLOBALS, global_inputs, mirror_weights, pattern_table_sizes};
 use huge_slice::HugeSlice;
 
 struct PhaseMeta {
@@ -172,12 +166,13 @@ impl PatternModel {
 
     #[cfg(test)]
     pub(crate) fn nonzero_for_tests() -> Self {
-        let cfg = pure_nnue::PureNnueConfig::new(24, 0, 1, false);
-        let stride = cfg.stride();
-        let mut emb = vec![0.0f32; cfg.n_buckets * pure_nnue::OPN4_STATES * stride];
+        let cfg = pure_nnue::PureNnueConfig::new(1);
+        let mut emb =
+            vec![0.0f32; cfg.n_buckets * pure_nnue::OPN4_STATES * pure_nnue::OPN4_MAIN_DIM];
         for s in (0..pure_nnue::OPN4_STATES).step_by(31) {
-            for k in 0..stride {
-                emb[s * stride + k] = (((s * 17 + k * 29) % 101) as f32 - 50.0) * 0.004;
+            for k in 0..pure_nnue::OPN4_MAIN_DIM {
+                emb[s * pure_nnue::OPN4_MAIN_DIM + k] =
+                    (((s * 17 + k * 29) % 101) as f32 - 50.0) * 0.004;
             }
         }
         let hlen = cfg.head_len();

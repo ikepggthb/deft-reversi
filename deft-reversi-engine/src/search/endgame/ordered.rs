@@ -269,7 +269,7 @@ pub(in crate::search) fn ordered_fast(
     ordered_fast_stop(board, alpha, moves, empties, cache, nodes, &NeverStop)
 }
 
-/// 高速終盤探索が中断（停止要求・エポック終了・YBWC カット）で早期終了したときに返すセンチネル値です。
+/// 高速終盤探索が中断（停止要求・エポック終了）で早期終了したときに返すセンチネル値です。
 /// オセロの有効な石差（`-64..=64`）の範囲外であり、パス等による符号反転（`-ABORTED_SCORE = +127`）後も
 /// 範囲外のまま維持されるため、正当な引き分け（`0`）と誤認されません。
 const ABORTED_SCORE: i32 = -127;

@@ -363,9 +363,9 @@ fn commands_work_through_the_binary() {
     let fields: Vec<_> = rows[1].split('\t').collect();
     assert_eq!(fields.len(), rows[0].split('\t').count());
     assert_eq!(&fields[..5], &["1", "-12", "pass", "Exact", "2"]);
-    assert_eq!(fields[11], "Completed");
-    assert_eq!(fields[10].split('.').nth(1).unwrap().len(), 9);
-    assert!(fields[10].parse::<f64>().unwrap() >= 0.0);
+    assert_eq!(fields[10], "Completed");
+    assert_eq!(fields[9].split('.').nth(1).unwrap().len(), 9);
+    assert!(fields[9].parse::<f64>().unwrap() >= 0.0);
 
     let gtp = ["gtp", "--level", "1", "--threads", "1", "--tt-mib", "1"];
     let output = f.success(&gtp, "protocol_version\nname\nclear_board\nplay black f5\ngenmove white\nclear_board\ngenmove black\nquit\n");

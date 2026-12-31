@@ -1,10 +1,7 @@
-//! 盤面から線形・NN パターン特徴量および鏡像対応表を抽出するモジュールです。
+//! 盤面からパターン特徴量・盤面全体入力・鏡像対応表を抽出するモジュールです。
 
-use super::pattern::definition::{FEATURE_COORD, NN_PATTERN_MAP, POW3};
-use super::{
-    FEATURE_COUNT, NN_FEATURE_COUNT, NN_OFFSETS, NN_PATTERN_COUNT, NN_TABLE_SIZES, PATTERN_COUNT,
-    PATTERN_OFFSETS, PATTERN_TABLE_SIZES, PATTERN_WEIGHT_COUNT,
-};
+use super::pattern::definition::{FEATURE_COORD, POW3};
+use super::{FEATURE_COUNT, PATTERN_COUNT, PATTERN_TABLE_SIZES, PATTERN_WEIGHT_COUNT};
 use crate::Board;
 
 /// 1 回の評価で参照する線形特徴量（学習・チューニング用）です。
@@ -46,22 +43,6 @@ impl Features {
             mobility: mobility_index(board.get_moves(), board),
         }
     }
-
-    /// 14 種の線形パターン特徴量から 14 種（56 特徴量）の NN 埋め込みインデックスを切り出します。
-    #[inline]
-    pub fn nn_patterns(&self) -> [u32; NN_FEATURE_COUNT] {
-        let mut out = [0u32; NN_FEATURE_COUNT];
-        for (k, &(lin_p, div, _)) in NN_PATTERN_MAP.iter().enumerate() {
-            let lin_off = PATTERN_OFFSETS[lin_p] as u32;
-            let nn_off = NN_OFFSETS[k] as u32;
-            let div = u32::from(div);
-            for r in 0..4 {
-                let raw = self.patterns[lin_p * 4 + r] - lin_off;
-                out[k * 4 + r] = nn_off + raw / div;
-            }
-        }
-        out
-    }
 }
 
 /// 空きマス数から 0..60 のフェーズインデックスを返します。
@@ -90,11 +71,6 @@ pub fn global_inputs(board: &Board) -> [u8; PEN_GLOBALS] {
 /// [`Features`] が索引付けする順で各パターンテーブルのサイズを返します。
 pub fn pattern_table_sizes() -> [usize; PATTERN_COUNT] {
     PATTERN_TABLE_SIZES
-}
-
-/// NN 埋め込み表（14 パターン）の各テーブルサイズを返します。
-pub fn nn_table_sizes() -> [usize; NN_PATTERN_COUNT] {
-    NN_TABLE_SIZES
 }
 
 /// 各パターン重みインデックスに対して、左右反転（鏡像）盤面に対応する重みインデックスを返します。

@@ -102,7 +102,7 @@ pub fn run(args: SolveArgs) -> Result<()> {
     let rule = "-".repeat(header.len() + 20);
     if args.tsv {
         println!(
-            "position\tscore\taction\tmode\tdepth\tnodes\tleaves\tsplits\tjobs\tjoin_seconds\tseconds\tstop"
+            "position\tscore\taction\tmode\tdepth\tnodes\tleaves\tsplits\tjobs\tseconds\tstop"
         );
     } else {
         println!("{rule}\n{header}\n{rule}");
@@ -238,7 +238,7 @@ fn print_tsv(index: usize, position: Position, result: &SearchResult) {
         .best_move
         .map_or_else(|| "terminal".into(), |a| a.to_string());
     println!(
-        "{index}\t{}\t{action}\t{mode}\t{depth}\t{}\t{}\t{}\t{}\t{:.9}\t{:.9}\t{:?}",
+        "{index}\t{}\t{action}\t{mode}\t{depth}\t{}\t{}\t{}\t{}\t{:.9}\t{:?}",
         result
             .score
             .map_or_else(|| "unknown".into(), |s| s.to_string()),
@@ -246,7 +246,6 @@ fn print_tsv(index: usize, position: Position, result: &SearchResult) {
         result.stats.leaves,
         result.stats.splits,
         result.stats.helper_jobs,
-        result.stats.join_time.as_secs_f64(),
         result.elapsed.as_secs_f64(),
         result.stop_reason,
     );

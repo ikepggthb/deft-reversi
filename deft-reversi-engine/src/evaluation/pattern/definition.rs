@@ -1,5 +1,4 @@
-//! 14 種類の線形評価パターン（各 4 回転 = 計 56 特徴量）をコンパイル時に定義します。
-//! M3（`Direct128PwB6W2_16`）では線形テーブルと同一の 14 パターン（586,116 状態/方向）を NN 入力にも直接使用します。
+//! 14 種類の評価パターン（各 4 回転 = 計 56 特徴量、586,116 状態/方向）をコンパイル時に定義します。
 
 use crate::board::pos::*;
 
@@ -44,64 +43,6 @@ pub const MAX_PATTERN_SQUARE: usize = 10;
 pub const N_ROTATIONS: usize = 4;
 /// 評価パターンの種類数（14 種類）です。
 pub const N_PATTERNS: usize = 14;
-
-/// NN 入力に使うパターンの種類数です（線形と同じ 14 種類）。
-pub const NN_PATTERN_COUNT: usize = 14;
-/// NN 入力の特徴量総数です（14 × 4 回転 = 56）。
-pub const NN_FEATURE_COUNT: usize = NN_PATTERN_COUNT * N_ROTATIONS;
-
-/// `(線形パターン番号, 3進インデックスの除数, NNテーブルサイズ)` の対応表です。
-pub const NN_PATTERN_MAP: [(usize, u16, usize); NN_PATTERN_COUNT] = [
-    (0, 1, POW3[10]),
-    (1, 1, POW3[10]),
-    (2, 1, POW3[8]),
-    (3, 1, POW3[8]),
-    (4, 1, POW3[10]),
-    (5, 1, POW3[9]),
-    (6, 1, POW3[9]),
-    (7, 1, POW3[7]),
-    (8, 1, POW3[10]),
-    (9, 1, POW3[10]),
-    (10, 1, POW3[10]),
-    (11, 1, POW3[10]),
-    (12, 1, POW3[10]),
-    (13, 1, POW3[10]),
-];
-
-/// NN パターンごとのテーブルサイズです。
-pub const NN_TABLE_SIZES: [usize; NN_PATTERN_COUNT] = {
-    let mut out = [0; NN_PATTERN_COUNT];
-    let mut i = 0;
-    while i < NN_PATTERN_COUNT {
-        out[i] = NN_PATTERN_MAP[i].2;
-        i += 1;
-    }
-    out
-};
-
-/// NN パターンごとのフラット埋め込み表オフセットです。
-pub const NN_OFFSETS: [usize; NN_PATTERN_COUNT] = {
-    let mut out = [0; NN_PATTERN_COUNT];
-    let mut off = 0;
-    let mut i = 0;
-    while i < NN_PATTERN_COUNT {
-        out[i] = off;
-        off += NN_TABLE_SIZES[i];
-        i += 1;
-    }
-    out
-};
-
-/// NN 埋め込み表の総状態数（586,116）です。
-pub const TOTAL_NN_WEIGHTS: usize = {
-    let mut total = 0;
-    let mut i = 0;
-    while i < NN_PATTERN_COUNT {
-        total += NN_TABLE_SIZES[i];
-        i += 1;
-    }
-    total
-};
 
 /// 1 つのパターン種別における 4 回転分のマス座標リストです。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,14 +246,6 @@ mod tests {
             assert_eq!(pattern.n_squares, expected);
         }
         assert_eq!(TOTAL_PATTERN_WEIGHTS, 586_116);
-        assert_eq!(TOTAL_NN_WEIGHTS, 586_116);
-    }
-
-    #[test]
-    fn nn_division_mapping_matches_linear_table_sizes() {
-        for &(lin_p, div, nn_size) in &NN_PATTERN_MAP {
-            assert_eq!(PATTERN_TABLE_SIZES[lin_p], nn_size * usize::from(div));
-        }
     }
 
     #[test]

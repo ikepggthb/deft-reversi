@@ -246,11 +246,6 @@ impl Engine {
         }
         self.run(job, &mut on_progress)
     }
-    /// 旧メインブランチ互換の MPC テーブルをインストールします（`data/eval/eval.json` 変換モデル用の明示的オプトインです）。
-    #[cfg(feature = "tuning")]
-    pub fn set_legacy_main_mpc(&mut self) -> Result<(), EngineError> {
-        self.set_rules(crate::mpc::legacy_main_rules(), ProbCutSigmas::NORMAL)
-    }
     /// 正規分布の偏差倍率で ProbCut ルールをインストールします。
     #[cfg(feature = "tuning")]
     pub fn set_probcut_rules(&mut self, rules: Vec<ProbCutRule>) -> Result<(), EngineError> {

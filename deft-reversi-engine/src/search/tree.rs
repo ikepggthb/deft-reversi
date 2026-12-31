@@ -83,7 +83,7 @@ impl Context {
             self.runtime.selective()
         }
     }
-    /// ABDADA ホットパス向けの軽量中断チェックです（時刻確認や YBWC カット配列を省きます）。
+    /// ABDADA ホットパス向けの軽量中断チェックです（時刻確認を省き、停止要求とエポック終了のみ確認します）。
     #[inline(always)]
     pub(super) fn abdada_aborted(&self) -> bool {
         self.runtime.control.reason.load(Ordering::Relaxed) != 0 || self.abdada.epoch_ended()

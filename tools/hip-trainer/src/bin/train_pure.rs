@@ -1,10 +1,9 @@
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use deft_reversi_engine::{
-    Board, EndgameOrd16, MOBILITY_WEIGHT_COUNT, Model, OPN4_ORD16_DIM,
-    OPN4_ORD16_PHASE_START, OPN4_STATES, PHASE_COUNT, PatternModel, PureNnueConfig,
-    PureNnueNetwork, opn4_ord16_head_len_ext,
+    Board, EndgameOrd16, MOBILITY_WEIGHT_COUNT, Model, OPN4_MAIN_DIM, OPN4_ORD16_DIM,
+    OPN4_ORD16_HEAD_LEN, OPN4_ORD16_PHASE_START, OPN4_ORD16_W2_DIM, OPN4_SECOND, OPN4_STATES,
+    PHASE_COUNT, PatternModel, PureNnueConfig, PureNnueNetwork,
 };
-const OPN4_PAT_SLOT: [usize; 14] = [0, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1];
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::{
     f64::consts::PI,
@@ -37,34 +36,8 @@ const PLAN_A_COORDS: [&[u8]; 14] = [
     &[2, 3, 4, 5, 11, 12, 18, 19, 20, 21],
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum ArchChoice {
-    /// 24d main + 8d skip = 32B/state (W2 48->16)
-    P1,
-    /// 32d main + 0d skip = 32B/state (W2 64->16)
-    P2a,
-    /// 32d main + 8d skip = 40B/state (W2 64->16)
-    P2b,
-    /// 56d main + 8d skip = 64B/state (W2 112->16)
-    P3,
-    /// 48d main + 8d skip = 56B/state (W2 96->16)
-    P4,
-    /// 64d main + 0d skip = 64B/state (W2 128->16)
-    P5,
-}
-
-impl ArchChoice {
-    fn id_and_dims(self) -> (i32, usize, usize) {
-        match self {
-            Self::P1 => (0, 24, 8),
-            Self::P2a => (1, 32, 0),
-            Self::P2b => (2, 32, 8),
-            Self::P3 => (3, 56, 8),
-            Self::P4 => (4, 48, 8),
-            Self::P5 => (5, 64, 0),
-        }
-    }
-}
+const OPN4_PW_DIM: usize = OPN4_MAIN_DIM / 2;
+const OPN4_W2_IN: usize = 4 * OPN4_PW_DIM;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -154,33 +127,16 @@ unsafe extern "C" {
 
 #[derive(Parser, Debug)]
 struct Args {
-    #[arg(long, value_enum, default_value_t = ArchChoice::P3)]
-    arch: ArchChoice,
     #[arg(long, default_value_t = 6)]
     buckets: usize,
-    #[arg(long)]
-    film: bool,
-    #[arg(long, default_value_t = 1)]
-    slots: usize,
-    #[arg(long, default_value_t = 16)]
-    w2: usize,
-    /// Shared pre-clamp linear skip over all `main_dim` accumulator channels (requires `skip_dim == 0`).
-    #[arg(long)]
-    shared_skip: bool,
     /// Split buckets by turn parity `(phase / group_len) * 2 + (phase & 1)` (requires even `--buckets`).
     #[arg(long)]
     parity_buckets: bool,
-    /// Train a dedicated EndgameOrd16 ordering NN (stones 40..=63) and attach to this OPN4 `.dpr2`.
+    /// Train a dedicated EndgameOrd16 ordering NN (Pairwise W2=16) and attach to this OPN4 `.dpr2`.
     #[arg(long)]
     train_ord16: Option<PathBuf>,
-    /// EndgameOrd16 Layer-2 width: 0 = 1-layer SCReLU; 8/16 = CReLU 64->W2; with --ord16-pairwise: 8/16/32 = Pairwise 32->W2.
-    #[arg(long, default_value_t = 8)]
-    ord16_w2: usize,
-    /// Use Pairwise (16->8) activation in EndgameOrd16 Layer-1 before C4-shared W2 (32->W2) + 16ch shared skip.
-    #[arg(long)]
-    ord16_pairwise: bool,
-    /// EndgameOrd16 bucket count: 1 = shared endgame (8.94 MiB), 2 = parity split (17.88 MiB).
-    #[arg(long, default_value_t = 2)]
+    /// EndgameOrd16 bucket count: 1 = shared endgame (8.94 MiB), 2 = parity split, 3..=16 = phase split.
+    #[arg(long, default_value_t = 4)]
     ord16_buckets: usize,
     #[arg(long)]
     data: Option<PathBuf>,
@@ -321,28 +277,21 @@ fn cosine_scale(progress: f64, min_ratio: f64) -> f32 {
 
 fn init_weights(cfg: PureNnueConfig, seed: u64) -> (Vec<f32>, Vec<f32>) {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x4f50_4e34_u64);
-    let stride = cfg.stride();
-    let mut emb = vec![0.0f32; cfg.n_buckets * OPN4_STATES * stride];
+    let mut emb = vec![0.0f32; cfg.n_buckets * OPN4_STATES * OPN4_MAIN_DIM];
     for x in &mut emb {
         *x = rng.gen_range(-0.02f32..0.02f32);
     }
     let hlen = cfg.head_len();
     let mut heads = vec![0.0f32; PHASE_COUNT * hlen];
-    let w2_in = cfg.w2_in();
-    let w2_s = (2.0 / w2_in as f32).sqrt();
-    let out_s = (2.0 / (4 * cfg.w2_dim) as f32).sqrt();
+    let w2_s = (2.0 / OPN4_W2_IN as f32).sqrt();
+    let out_s = (2.0 / (4 * OPN4_SECOND) as f32).sqrt();
     for p in 0..PHASE_COUNT {
         let h = &mut heads[p * hlen..(p + 1) * hlen];
-        for i in 0..(cfg.n_slots * 3 * cfg.main_dim) {
+        for i in 0..(3 * OPN4_MAIN_DIM) {
             h[i] = rng.gen_range(-0.05..0.05);
         }
-        for i in 0..(cfg.n_slots * cfg.main_dim) {
+        for i in 0..OPN4_MAIN_DIM {
             h[cfg.off_b1() + i] = 0.5;
-        }
-        if cfg.use_film {
-            for i in 0..(cfg.n_slots * cfg.main_dim) {
-                h[cfg.off_gamma() + i] = 1.0;
-            }
         }
         for i in cfg.off_w2()..cfg.off_b2() {
             h[i] = rng.gen_range(-w2_s..w2_s);
@@ -353,9 +302,8 @@ fn init_weights(cfg: PureNnueConfig, seed: u64) -> (Vec<f32>, Vec<f32>) {
         for i in cfg.off_out()..cfg.off_skip_w() {
             h[i] = rng.gen_range(-out_s..out_s);
         }
-        let skip_s = if cfg.shared_skip { 0.05 } else { 0.1 };
         for i in cfg.off_skip_w()..cfg.off_bias() {
-            h[i] = rng.gen_range(-skip_s..skip_s);
+            h[i] = rng.gen_range(-0.05..0.05);
         }
         h[cfg.off_bias()] = 0.0;
     }
@@ -398,7 +346,7 @@ fn build_exported_model(
     h_mob_seen: &[u32],
     h_bias_w: &[f32],
 ) -> (Model, Vec<f32>, Vec<Vec<f32>>, Vec<[i16; 128]>, Vec<i16>, f64) {
-    let stride = cfg.stride();
+    let stride = OPN4_MAIN_DIM;
     let hlen = cfg.head_len();
     let mut shrunk_emb = vec![0.0f32; cfg.n_buckets * OPN4_STATES * stride];
     for bkt in 0..cfg.n_buckets {
@@ -480,59 +428,46 @@ fn build_exported_model(
                 let mob_idx = 64 + my_m as usize - opp_m as usize;
                 let g = deft_reversi_engine::global_inputs(&b);
                 let gf = [g[0] as f64 / 127.0, g[1] as f64 / 127.0, g[2] as f64 / 127.0];
-                let mut pw = vec![[0.0f64; 64]; 4];
-                let mut skip_sum = [0.0f64; 8];
+                let mut pw = [[0.0f64; OPN4_PW_DIM]; 4];
                 let mut pat_off = 0usize;
-                let mut acc = vec![[[0.0f64; 64]; 2]; 4];
+                let mut acc = [[0.0f64; OPN4_MAIN_DIM]; 4];
                 for p in 0..14 {
-                    let slot = if cfg.n_slots == 1 { 0 } else { OPN4_PAT_SLOT[p] };
                     for r in 0..4 {
                         let st = bkt_off + pat_off + idx[p * 4 + r];
                         let base = st * stride;
-                        for k in 0..cfg.main_dim { acc[r][slot][k] += shrunk_emb[base + k] as f64; }
-                        for k in 0..cfg.skip_dim { skip_sum[k] += shrunk_emb[base + cfg.main_dim + k] as f64; }
+                        for k in 0..OPN4_MAIN_DIM { acc[r][k] += shrunk_emb[base + k] as f64; }
                     }
                     pat_off += sizes[p];
                 }
                 for r in 0..4 {
-                    for slot in 0..cfg.n_slots {
-                        let mut pre = [0.0f64; 64];
-                        let w1_base = slot * 3 * cfg.main_dim;
-                        for k in 0..cfg.main_dim {
-                            let bk = hh[cfg.off_b1() + slot * cfg.main_dim + k] as f64
-                                + gf[0] * hh[w1_base + k] as f64
-                                + gf[1] * hh[w1_base + cfg.main_dim + k] as f64
-                                + gf[2] * hh[w1_base + 2 * cfg.main_dim + k] as f64;
-                            let gm = if cfg.use_film { hh[cfg.off_gamma() + slot * cfg.main_dim + k] as f64 } else { 1.0 };
-                            pre[k] = (acc[r][slot][k] * gm + bk).clamp(0.0, 1.0);
-                        }
-                        for j in 0..cfg.pw_dim() {
-                            pw[r][slot * cfg.pw_dim() + j] = pre[j] * pre[j + cfg.pw_dim()];
-                        }
+                    let mut pre = [0.0f64; OPN4_MAIN_DIM];
+                    for k in 0..OPN4_MAIN_DIM {
+                        let bk = hh[cfg.off_b1() + k] as f64
+                            + gf[0] * hh[k] as f64
+                            + gf[1] * hh[OPN4_MAIN_DIM + k] as f64
+                            + gf[2] * hh[2 * OPN4_MAIN_DIM + k] as f64;
+                        pre[k] = (acc[r][k] + bk).clamp(0.0, 1.0);
+                    }
+                    for j in 0..OPN4_PW_DIM {
+                        pw[r][j] = pre[j] * pre[j + OPN4_PW_DIM];
                     }
                 }
                 let mut nn = hh[cfg.off_bias()] as f64;
-                let slot_pw = cfg.slot_pw();
-                let w2_dim = cfg.w2_dim;
                 for r in 0..4 {
-                    for j in 0..w2_dim {
+                    for j in 0..OPN4_SECOND {
                         let mut p2 = hh[cfg.off_b2() + j] as f64;
                         for d in 0..4 {
-                            for s in 0..slot_pw {
-                                p2 += pw[(d + r) & 3][s] * hh[cfg.off_w2() + (d * slot_pw + s) * w2_dim + j] as f64;
+                            for s in 0..OPN4_PW_DIM {
+                                p2 += pw[(d + r) & 3][s] * hh[cfg.off_w2() + (d * OPN4_PW_DIM + s) * OPN4_SECOND + j] as f64;
                             }
                         }
                         let c = p2.clamp(0.0, 1.0);
                         nn += c * c * hh[cfg.off_out() + j] as f64;
                     }
                 }
-                if cfg.shared_skip {
-                    for k in 0..cfg.main_dim {
-                        let a_sum = acc[0][0][k] + acc[1][0][k] + acc[2][0][k] + acc[3][0][k];
-                        nn += a_sum * hh[cfg.off_skip_w() + k] as f64;
-                    }
-                } else {
-                    for k in 0..cfg.skip_dim { nn += skip_sum[k] * hh[cfg.off_skip_w() + k] as f64; }
+                for k in 0..OPN4_MAIN_DIM {
+                    let a_sum = acc[0][k] + acc[1][k] + acc[2][k] + acc[3][k];
+                    nn += a_sum * hh[cfg.off_skip_w() + k] as f64;
                 }
                 let fp32_pred = (f64::from(bias_i16[q]) / 128.0 + f64::from(mob_i16[q][mob_idx]) / 128.0 + nn).clamp(-64.0, 64.0);
                 let int_pred = f64::from(pat.evaluate_f32(&b));
@@ -629,20 +564,13 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
     assert!(base_pat.pure_nnue().is_some(), "--train-ord16 base model must be OPN4");
     let (mob_f32, bias_f32) = base_pat.export_phase_meta_f32();
 
-    let ord_w2 = args.ord16_w2;
-    let ord_pw = args.ord16_pairwise;
     let ord_bkt = args.ord16_buckets;
-    if ord_pw {
-        assert!(matches!(ord_w2, 8 | 16 | 32), "--ord16-pairwise requires --ord16-w2 in {{8, 16, 32}}");
-    } else {
-        assert!(matches!(ord_w2, 0 | 8 | 16), "--ord16-w2 must be 0, 8, or 16");
-    }
     assert!((1..=16).contains(&ord_bkt), "--ord16-buckets must be in 1..=16");
-    let ord_hlen = opn4_ord16_head_len_ext(ord_w2, ord_pw);
+    let ord_hlen = OPN4_ORD16_HEAD_LEN;
 
     let (pat_nsq, pat_coords, pat_offsets, pat_sizes) = build_tables();
     let hlen_gpu = unsafe {
-        pure_nnue_head_len(OPN4_ORD16_DIM as i32, 0, 0, 1, ord_w2 as i32, 1, i32::from(ord_pw))
+        pure_nnue_head_len(OPN4_ORD16_DIM as i32, 0, 0, 1, OPN4_ORD16_W2_DIM as i32, 1, 1)
     } as usize;
     assert_eq!(hlen_gpu, ord_hlen, "GPU/CPU Ord16 head_len mismatch!");
     assert_eq!(
@@ -709,8 +637,8 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
     }
     let total_train_records: u64 = files.iter().map(|(_, _, n)| *n).sum();
     eprintln!(
-        "EndgameOrd16 (w2={} pw={} bkt={} head_len={}, frozen mob+bias from {}): stones {}..={}, {} phases, {} records/ep, {} epochs",
-        ord_w2, ord_pw, ord_bkt, ord_hlen, base_path.display(), s_lo, s_hi, files.len(), total_train_records, args.epochs
+        "EndgameOrd16 (pw w2={} bkt={} head_len={}, frozen mob+bias from {}): stones {}..={}, {} phases, {} records/ep, {} epochs",
+        OPN4_ORD16_W2_DIM, ord_bkt, ord_hlen, base_path.display(), s_lo, s_hi, files.len(), total_train_records, args.epochs
     );
 
     let mut rng = StdRng::seed_from_u64(args.seed ^ 0x4f31_3641_u64);
@@ -721,31 +649,23 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
         let h = &mut init_heads[p * ord_hlen..(p + 1) * ord_hlen];
         for i in 0..(3 * OPN4_ORD16_DIM) { h[i] = rng.gen_range(-0.05..0.05); }
         for i in 0..OPN4_ORD16_DIM { h[3 * OPN4_ORD16_DIM + i] = 0.5; }
-        if ord_w2 == 0 {
-            let out_s = (2.0 / (4 * OPN4_ORD16_DIM) as f32).sqrt();
-            for i in 0..OPN4_ORD16_DIM {
-                h[4 * OPN4_ORD16_DIM + i] = rng.gen_range(-out_s..out_s);
-                h[5 * OPN4_ORD16_DIM + i] = rng.gen_range(-0.05..0.05);
-            }
-        } else {
-            let w2_in = if ord_pw { 32 } else { 64 };
-            let off_w2 = 4 * OPN4_ORD16_DIM;
-            let off_b2 = off_w2 + w2_in * ord_w2;
-            let off_out = off_b2 + ord_w2;
-            let off_skip = off_out + ord_w2;
-            let w2_s = (2.0 / w2_in as f32).sqrt();
-            let out_s = (2.0 / (4 * ord_w2) as f32).sqrt();
-            for i in off_w2..off_b2 { h[i] = rng.gen_range(-w2_s..w2_s); }
-            for i in off_b2..off_out { h[i] = 0.1; }
-            for i in off_out..off_skip { h[i] = rng.gen_range(-out_s..out_s); }
-            for i in off_skip..(off_skip + OPN4_ORD16_DIM) { h[i] = rng.gen_range(-0.05..0.05); }
-        }
+        let w2_in = 32usize;
+        let off_w2 = 4 * OPN4_ORD16_DIM;
+        let off_b2 = off_w2 + w2_in * OPN4_ORD16_W2_DIM;
+        let off_out = off_b2 + OPN4_ORD16_W2_DIM;
+        let off_skip = off_out + OPN4_ORD16_W2_DIM;
+        let w2_s = (2.0 / w2_in as f32).sqrt();
+        let out_s = (2.0 / (4 * OPN4_ORD16_W2_DIM) as f32).sqrt();
+        for i in off_w2..off_b2 { h[i] = rng.gen_range(-w2_s..w2_s); }
+        for i in off_b2..off_out { h[i] = 0.1; }
+        for i in off_out..off_skip { h[i] = rng.gen_range(-out_s..out_s); }
+        for i in off_skip..(off_skip + OPN4_ORD16_DIM) { h[i] = rng.gen_range(-0.05..0.05); }
         h[ord_hlen - 1] = 0.0;
     }
 
     let st = unsafe {
         pure_nnue_create(
-            0, OPN4_ORD16_DIM as i32, 0, ord_bkt as i32, 0, 1, ord_w2 as i32, 1, 0, i32::from(ord_pw),
+            0, OPN4_ORD16_DIM as i32, 0, ord_bkt as i32, 0, 1, OPN4_ORD16_W2_DIM as i32, 1, 0, 1,
             OPN4_STATES as u32, args.block_records as u32, args.batch as u32,
             args.emb_decay, args.decay, args.l2, args.huber_delta,
             init_emb.as_ptr(), init_heads.as_ptr(), mob_f32.as_ptr(), bias_f32.as_ptr(),
@@ -953,11 +873,9 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
                 let q = nearest(ord_phase_start + i);
                 ord_heads.push(h_heads[q * ord_hlen..(q + 1) * ord_hlen].to_vec());
             }
-            let ord16 = EndgameOrd16::from_f32_range_ext(
-                ord_w2,
+            let ord16 = EndgameOrd16::from_f32(
                 ord_bkt,
                 ord_phase_start,
-                ord_pw,
                 &shrunk_emb,
                 &ord_heads,
             )
@@ -993,7 +911,6 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
                     let g = deft_reversi_engine::global_inputs(&b);
                     let gf = [g[0] as f64 / 127.0, g[1] as f64 / 127.0, g[2] as f64 / 127.0];
                     let mut a_sum = [0.0f64; OPN4_ORD16_DIM];
-                    let mut h_sum = [0.0f64; OPN4_ORD16_DIM];
                     let mut c_dir = [[0.0f64; OPN4_ORD16_DIM]; 4];
                     for r in 0..4 {
                         let mut a = [0.0f64; OPN4_ORD16_DIM];
@@ -1009,63 +926,34 @@ fn train_ord16_mode(args: &Args, base_path: &Path) {
                                 + gf[0] * hh[k] as f64
                                 + gf[1] * hh[OPN4_ORD16_DIM + k] as f64
                                 + gf[2] * hh[2 * OPN4_ORD16_DIM + k] as f64;
-                            let c = (a[k] + bk).clamp(0.0, 1.0);
-                            c_dir[r][k] = c;
-                            h_sum[k] += c * c;
+                            c_dir[r][k] = (a[k] + bk).clamp(0.0, 1.0);
                         }
                     }
                     let mut nn = hh[ord_hlen - 1] as f64;
-                    if ord_w2 == 0 {
-                        for k in 0..OPN4_ORD16_DIM {
-                            nn += h_sum[k] * hh[4 * OPN4_ORD16_DIM + k] as f64
-                                + a_sum[k] * hh[5 * OPN4_ORD16_DIM + k] as f64;
+                    let off_w2 = 4 * OPN4_ORD16_DIM;
+                    let off_b2 = off_w2 + 32 * OPN4_ORD16_W2_DIM;
+                    let off_out = off_b2 + OPN4_ORD16_W2_DIM;
+                    let off_skip = off_out + OPN4_ORD16_W2_DIM;
+                    let mut pw_dir = [[0.0f64; 8]; 4];
+                    for r in 0..4 {
+                        for k in 0..8 {
+                            pw_dir[r][k] = c_dir[r][k] * c_dir[r][k + 8];
                         }
-                    } else if ord_pw {
-                        let off_w2 = 4 * OPN4_ORD16_DIM;
-                        let off_b2 = off_w2 + 32 * ord_w2;
-                        let off_out = off_b2 + ord_w2;
-                        let off_skip = off_out + ord_w2;
-                        let mut pw_dir = [[0.0f64; 8]; 4];
-                        for r in 0..4 {
-                            for k in 0..8 {
-                                pw_dir[r][k] = c_dir[r][k] * c_dir[r][k + 8];
-                            }
-                        }
-                        for r in 0..4 {
-                            for j in 0..ord_w2 {
-                                let mut p2 = hh[off_b2 + j] as f64;
-                                for d in 0..4 {
-                                    for k in 0..8 {
-                                        p2 += pw_dir[(d + r) & 3][k] * hh[off_w2 + (d * 8 + k) * ord_w2 + j] as f64;
-                                    }
+                    }
+                    for r in 0..4 {
+                        for j in 0..OPN4_ORD16_W2_DIM {
+                            let mut p2 = hh[off_b2 + j] as f64;
+                            for d in 0..4 {
+                                for k in 0..8 {
+                                    p2 += pw_dir[(d + r) & 3][k] * hh[off_w2 + (d * 8 + k) * OPN4_ORD16_W2_DIM + j] as f64;
                                 }
-                                let c2 = p2.clamp(0.0, 1.0);
-                                nn += c2 * c2 * hh[off_out + j] as f64;
                             }
+                            let c2 = p2.clamp(0.0, 1.0);
+                            nn += c2 * c2 * hh[off_out + j] as f64;
                         }
-                        for k in 0..OPN4_ORD16_DIM {
-                            nn += a_sum[k] * hh[off_skip + k] as f64;
-                        }
-                    } else {
-                        let off_w2 = 4 * OPN4_ORD16_DIM;
-                        let off_b2 = off_w2 + 64 * ord_w2;
-                        let off_out = off_b2 + ord_w2;
-                        let off_skip = off_out + ord_w2;
-                        for r in 0..4 {
-                            for j in 0..ord_w2 {
-                                let mut p2 = hh[off_b2 + j] as f64;
-                                for d in 0..4 {
-                                    for k in 0..OPN4_ORD16_DIM {
-                                        p2 += c_dir[(d + r) & 3][k] * hh[off_w2 + (d * OPN4_ORD16_DIM + k) * ord_w2 + j] as f64;
-                                    }
-                                }
-                                let c2 = p2.clamp(0.0, 1.0);
-                                nn += c2 * c2 * hh[off_out + j] as f64;
-                            }
-                        }
-                        for k in 0..OPN4_ORD16_DIM {
-                            nn += a_sum[k] * hh[off_skip + k] as f64;
-                        }
+                    }
+                    for k in 0..OPN4_ORD16_DIM {
+                        nn += a_sum[k] * hh[off_skip + k] as f64;
                     }
                     let fp_pred = (base + nn).clamp(-64.0, 64.0);
                     let int_pred = (base + net.evaluate_ordering(q, &b, &idx, my_m, opp_m) as f64 / 128.0).clamp(-64.0, 64.0);
@@ -1144,11 +1032,7 @@ fn main() {
         train_ord16_mode(&args, base_path);
         return;
     }
-    let (arch_id, main_dim, skip_dim) = args.arch.id_and_dims();
-    let cfg = PureNnueConfig::new(main_dim, skip_dim, args.buckets, args.film)
-        .with_extensions(args.w2, args.slots)
-        .with_shared_skip(args.shared_skip)
-        .with_parity_buckets(args.parity_buckets);
+    let cfg = PureNnueConfig::new(args.buckets).with_parity_buckets(args.parity_buckets);
     cfg.validate().expect("invalid OPN4 config");
 
     if args.export_dummy {
@@ -1166,8 +1050,8 @@ fn main() {
         let reloaded = Model::from_bytes(&bytes).expect("round-trip failed");
         assert_eq!(reloaded.pattern().evaluate(&Board::new()), model.pattern().evaluate(&Board::new()));
         eprintln!(
-            "Exported dummy {:?} (main={} skip={} bkt={} film={}) -> {} ({:.1} MiB)",
-            args.arch, main_dim, skip_dim, args.buckets, args.film, out_path.display(),
+            "Exported dummy OPN4 (64ch shared_skip, bkt={}, parity_bkt={}) -> {} ({:.1} MiB)",
+            args.buckets, args.parity_buckets, out_path.display(),
             bytes.len() as f64 / (1024.0 * 1024.0)
         );
         return;
@@ -1176,15 +1060,7 @@ fn main() {
     let data_dir = args.data.as_ref().expect("--data is required");
     let (pat_nsq, pat_coords, pat_offsets, pat_sizes) = build_tables();
     let hlen_gpu = unsafe {
-        pure_nnue_head_len(
-            main_dim as i32,
-            skip_dim as i32,
-            i32::from(args.film),
-            args.slots as i32,
-            args.w2 as i32,
-            i32::from(args.shared_skip),
-            0,
-        )
+        pure_nnue_head_len(OPN4_MAIN_DIM as i32, 0, 0, 1, OPN4_SECOND as i32, 1, 0)
     } as usize;
     assert_eq!(hlen_gpu, cfg.head_len(), "GPU/CPU head_len mismatch!");
     assert_eq!(unsafe { pure_nnue_upload_tables(pat_nsq.as_ptr(), pat_coords.as_ptr(), pat_offsets.as_ptr()) }, 0);
@@ -1230,8 +1106,8 @@ fn main() {
     }
     let total_train_records: u64 = files.iter().map(|(_, _, n)| *n).sum();
     eprintln!(
-        "PureNNUE {:?} (main={} skip={} shared_skip={} parity_bkt={} stride={}B bkt={} film={} slots={} w2={} head_len={}): {} phases, {} train records/epoch, {} epochs",
-        args.arch, main_dim, skip_dim, args.shared_skip, args.parity_buckets, cfg.stride(), args.buckets, args.film, args.slots, args.w2, cfg.head_len(),
+        "PureNNUE OPN4 (64ch shared_skip, parity_bkt={} bkt={} w2={} head_len={}): {} phases, {} train records/epoch, {} epochs",
+        args.parity_buckets, args.buckets, OPN4_SECOND, cfg.head_len(),
         files.len(), total_train_records, args.epochs
     );
 
@@ -1261,8 +1137,8 @@ fn main() {
     };
     let st = unsafe {
         pure_nnue_create(
-            arch_id, main_dim as i32, skip_dim as i32, args.buckets as i32, i32::from(args.film),
-            args.slots as i32, args.w2 as i32, i32::from(args.shared_skip), i32::from(args.parity_buckets), 0,
+            5, OPN4_MAIN_DIM as i32, 0, args.buckets as i32, 0,
+            1, OPN4_SECOND as i32, 1, i32::from(args.parity_buckets), 0,
             OPN4_STATES as u32, args.block_records as u32, args.batch as u32,
             args.emb_decay, args.decay, args.l2, args.huber_delta,
             init_emb.as_ptr(), init_heads.as_ptr(), std::ptr::null(), init_bias.as_ptr(),
@@ -1272,7 +1148,7 @@ fn main() {
     drop(init_emb);
     drop(init_heads);
 
-    let stride = cfg.stride();
+    let stride = OPN4_MAIN_DIM;
     let blocks_per_epoch: usize = files.iter().map(|(_, _, n)| (*n as usize).div_ceil(args.block_records)).sum();
     let mut super_records = Vec::with_capacity(max_groups * args.block_records);
     let mut super_groups = Vec::with_capacity(max_groups);

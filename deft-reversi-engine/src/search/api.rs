@@ -405,7 +405,7 @@ impl SearchRequest {
         self.goal
     }
 }
-/// 1 回の探索の統計カウンタです。並列関連フィールド（`splits` 〜 `join_time`）は診断用でありバージョン間で変わり得ます。
+/// 1 回の探索の統計カウンタです。並列関連フィールド（`splits` 〜 `worker_dispatches`）は診断用でありバージョン間で変わり得ます。
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct SearchStats {
@@ -420,8 +420,6 @@ pub struct SearchStats {
     pub splits: u64,
     pub helper_jobs: u64,
     pub worker_dispatches: u64,
-    /// 各マスターの合流待ち時間の合計です（待機中に子孫ジョブを手伝った時間も含みます）。
-    pub join_time: Duration,
     pub probcut_tries: u64,
     pub probcut_cuts: u64,
     pub stability_cuts: u64,
@@ -440,7 +438,6 @@ impl SearchStats {
         self.splits += other.splits;
         self.helper_jobs += other.helper_jobs;
         self.worker_dispatches += other.worker_dispatches;
-        self.join_time += other.join_time;
         self.probcut_tries += other.probcut_tries;
         self.probcut_cuts += other.probcut_cuts;
         self.stability_cuts += other.stability_cuts;
