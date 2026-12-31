@@ -132,7 +132,7 @@ impl Context {
             end_cache: EndgameCache::default(),
             abdada: abdada::AbdadaState::default(),
             #[cfg(feature = "endgame-pattern-ordering")]
-            end_ordering: [None; 2],
+            end_ordering: [None; 5],
         }
     }
     /// 現在のステージにおいて中盤の内部ノード（`nws_node` / `search_siblings`）が並列分割を行う最小残り深さを返します。
@@ -1568,19 +1568,7 @@ impl Context {
                 &super::endgame::NeverStop,
             )
         } else if self.abdada.active {
-            struct AbdadaStop<'a> {
-                reason: &'a AtomicU8,
-                epoch: &'a AtomicU64,
-                bound: u64,
-            }
-            impl super::endgame::FastStop for AbdadaStop<'_> {
-                #[inline(always)]
-                fn stopped(&self) -> bool {
-                    self.reason.load(Ordering::Relaxed) != 0
-                        || self.epoch.load(Ordering::Relaxed) != self.bound
-                }
-            }
-            let stop = AbdadaStop {
+            let stop = super::endgame::AbdadaStop {
                 reason: &self.runtime.control.reason,
                 epoch: self.abdada.epoch_ref(),
                 bound: self.abdada.bound_epoch,
@@ -3889,7 +3877,7 @@ mod tt_tests {
         Arc::get_mut(&mut context.runtime).unwrap().in_flight = Some(in_flight.clone());
         context
             .abdada
-            .bind_epoch(epoch, &in_flight, 0, 1, 1, 12, 13, 0);
+            .bind_epoch(epoch, in_flight, 0, 1, 1, 12, 13, 0);
         // エポックは 1 のまま、`Control.reason` だけを停止状態にする。
         context.runtime.control.set(StopReason::Requested);
         let res = context.tail_score_entered_with_moves(child, 0, 1, child.get_moves());

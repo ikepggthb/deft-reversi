@@ -6,12 +6,12 @@
 //! <https://github.com/Nyanyan/Egaroucid/pull/293>）を参考にして書いたものです。
 //! `LR_MASK` は Edax の `MASK_LR` 表と同じ内容です。
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 pub use avx2::{BoardFlipCtx, flip, flip_square};
-#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 pub use generic::{BoardFlipCtx, flip, flip_square};
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod avx2 {
     use std::arch::x86_64::*;
 
@@ -785,7 +785,7 @@ mod avx2 {
     }
 }
 
-#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 mod generic {
     /// 同一盤面 `(player, opponent)` に対する反転計算コンテキスト（汎用版）。
     #[derive(Copy, Clone)]

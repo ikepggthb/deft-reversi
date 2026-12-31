@@ -273,12 +273,7 @@ impl SigmaMultModel {
         ])?;
         out.write_all(&n_heads.to_le_bytes())?;
         out.write_all(&total_rows.to_le_bytes())?;
-        for s in self
-            .sigmas
-            .midgame
-            .iter()
-            .chain(self.sigmas.exact.iter())
-        {
+        for s in self.sigmas.midgame.iter().chain(self.sigmas.exact.iter()) {
             out.write_all(&s.to_le_bytes())?;
         }
         for row in &self.emb {
@@ -391,9 +386,9 @@ impl SigmaMultModel {
         shallow: u8,
     ) -> f64 {
         let hd = self.head_index(exact, depth, shallow);
-        #[cfg(target_feature = "avx2")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         let m = unsafe { self.eval_avx2(empties, mob1, mob2, eval, indices, hd) };
-        #[cfg(not(target_feature = "avx2"))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         let m = self.eval_scalar(empties, mob1, mob2, eval, indices, hd);
         f64::from(m)
     }
@@ -454,7 +449,7 @@ impl SigmaMultModel {
         (1.0 + s).clamp(MIN_MULT, MAX_MULT)
     }
 
-    #[cfg(target_feature = "avx2")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[inline]
     unsafe fn eval_avx2(
         &self,

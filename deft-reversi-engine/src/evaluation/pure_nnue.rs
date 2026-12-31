@@ -229,6 +229,8 @@ struct PackedOrd16Head {
     bias_128: i32,
 }
 
+const _: () = assert!(std::mem::offset_of!(PackedOrd16Head, w2_i8) % 32 == 0);
+
 #[derive(Clone)]
 pub struct EndgameOrd16 {
     w2_dim: usize,
@@ -529,6 +531,12 @@ impl EndgameOrd16 {
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
+            if h.iter().any(|v| !v.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-finite EndgameOrd16 head weight",
+                ));
+            }
             raw_heads.push(h);
         }
         let packed = raw_heads
@@ -554,6 +562,12 @@ impl EndgameOrd16 {
         indices: &[u16; FEATURE_COUNT],
         gq: [i16; PEN_GLOBALS],
     ) -> i32 {
+        debug_assert!(
+            self.covers_phase(phase),
+            "EndgameOrd16 phase {phase} out of range {}..{}",
+            self.phase_start,
+            self.phase_start + self.num_phases
+        );
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             match (self.pairwise, self.w2_dim) {
@@ -960,7 +974,9 @@ impl EndgameOrd16 {
             for q in 0..4 {
                 let w = _mm256_load_si256(w2.add((d * 4 + q) * 32).cast());
                 for r in 0..4 {
-                    let u = _mm256_set1_epi32(*c_u8[(d + r) & 3].as_ptr().cast::<i32>().add(q));
+                    let u = _mm256_set1_epi32(std::ptr::read_unaligned(
+                        c_u8[(d + r) & 3].as_ptr().cast::<i32>().add(q),
+                    ));
                     acc[r] = _mm256_add_epi32(
                         acc[r],
                         _mm256_madd_epi16(_mm256_maddubs_epi16(u, w), ones),
@@ -1542,6 +1558,8 @@ struct PackedHeadPure {
     ext: Option<Box<PackedHeadExt>>,
 }
 
+const _: () = assert!(std::mem::offset_of!(PackedHeadPure, w2_i8) % 32 == 0);
+
 #[derive(Clone)]
 struct PackedHeadExt {
     w2_i8: Vec<i8>,
@@ -1825,9 +1843,33 @@ impl PureNnueNetwork {
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
+            if h.iter().any(|v| !v.is_finite()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-finite OPN4 head weight",
+                ));
+            }
             raw_heads.push(h);
         }
         let ordering_head = EndgameOrderingHead::read(&mut input)?;
+        let min_ord_weights = match ordering_head.mode {
+            0 => 0,
+            1 => 8 + PEN_GLOBALS,
+            2 => cfg.stride() + PEN_GLOBALS,
+            3 => cfg.skip_dim + cfg.slot_pw() + PEN_GLOBALS,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported OPN4 ordering head mode",
+                ));
+            }
+        };
+        if ordering_head.weights.len() < min_ord_weights {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated OPN4 ordering head weights",
+            ));
+        }
         let ord16 = if has_ord16 {
             Some(Arc::new(EndgameOrd16::read(&mut input)?))
         } else {

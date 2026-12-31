@@ -143,7 +143,10 @@ impl Default for DeepBuffer {
 
 impl DeepBuffer {
     fn allocate(count: usize) -> Self {
-        let bytes = count * std::mem::size_of::<RawEntry>();
+        assert!(count > 0, "DeepBuffer::allocate requires count > 0");
+        let bytes = count
+            .checked_mul(std::mem::size_of::<RawEntry>())
+            .expect("DeepCache size overflow");
         const HUGE_PAGE: usize = 2 * 1024 * 1024;
         let alloc_bytes = if cfg!(target_arch = "x86_64")
             && cfg!(target_os = "linux")
@@ -249,6 +252,7 @@ impl DeepCache {
     /// 空きマス数 `empties`（7..=15）に応じたスロット番号を返します（10..=15 は上位層、7..=9 は下位層）。
     #[inline(always)]
     pub(super) fn slot(&self, hash: u64, empties: u8) -> usize {
+        debug_assert!(self.is_ready(), "DeepCache::slot called before prepare()");
         if empties >= 10 {
             mul_hi64(hash, self.hi_len)
         } else {
@@ -259,6 +263,10 @@ impl DeepCache {
     /// 空き 10〜15 マス（上位層）専用のスロット番号を返します（ETC 向け）。
     #[inline(always)]
     pub(super) fn slot_hi(&self, hash: u64) -> usize {
+        debug_assert!(
+            self.is_ready(),
+            "DeepCache::slot_hi called before prepare()"
+        );
         mul_hi64(hash, self.hi_len)
     }
 
@@ -318,19 +326,23 @@ impl ShallowCache {
 
     #[inline(always)]
     pub(super) fn slot(&self, hash: u64) -> usize {
+        debug_assert!(
+            !self.table.is_empty(),
+            "ShallowCache::slot called before prepare()"
+        );
         (hash as usize) & self.mask
     }
 
     #[inline(always)]
     pub(super) fn probe(&self, slot: usize, board: Board, alpha: i32) -> Option<i32> {
-        debug_assert!(slot <= self.mask);
+        debug_assert!(!self.table.is_empty() && slot <= self.mask);
         // SAFETY: `slot` は `self.slot(...)` により常に `0..self.table.len()` の範囲内に収まります。
         unsafe { RawEntry::probe_ptr(self.table.as_ptr().add(slot), board, alpha) }
     }
 
     #[inline(always)]
     pub(super) fn store(&mut self, slot: usize, board: Board, alpha: i32, score: i32) {
-        debug_assert!(slot <= self.mask);
+        debug_assert!(!self.table.is_empty() && slot <= self.mask);
         // SAFETY: `slot` は `self.slot(...)` により常に `0..self.table.len()` の範囲内に収まります。
         unsafe { RawEntry::store_ptr(self.table.as_mut_ptr().add(slot), board, alpha, score) }
     }
@@ -456,7 +468,7 @@ impl EvalCache {
             *bucket.entries.get_unchecked_mut(idx) = EvalEntry {
                 player: board.player_bits(),
                 opponent: board.opponent_bits(),
-                raw: raw as i16,
+                raw: raw.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
                 tag,
             };
             bucket.cursor = if idx == 2 { 0 } else { (idx + 1) as u8 };
@@ -802,6 +814,7 @@ impl EndgameCache {
     /// 指定手番・マスの History スコアを返します。
     #[inline(always)]
     pub(in crate::search) fn history_score(&self, side: usize, sq: u8) -> i32 {
+        debug_assert!(side < 2 && sq < 64);
         // SAFETY: `side < 2` かつ `sq < 64` です。
         unsafe {
             *self
@@ -814,6 +827,7 @@ impl EndgameCache {
     /// Gravity 方式で History スコアを `[-4096, 4096]` 範囲に収めながら更新します。
     #[inline(always)]
     pub(in crate::search) fn update_history(&mut self, side: usize, sq: u8, delta: i32) {
+        debug_assert!(side < 2 && sq < 64);
         const MAX_HIST: i32 = 4096;
         let d = delta.clamp(-MAX_HIST, MAX_HIST);
         // SAFETY: `side < 2` かつ `sq < 64` です。

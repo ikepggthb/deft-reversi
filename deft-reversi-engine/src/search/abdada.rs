@@ -621,7 +621,7 @@ pub(super) struct SpeculationTarget {
     pub(super) eldest_beta: i32,
 }
 
-/// 各スレッドの `Context` 内に保持する終盤 ABDADA 状態です。
+/// 各スレッドの `Context` 内に保持する ABDADA 探索状態です（中盤・終盤共通）。
 pub(super) struct AbdadaState {
     pub(super) active: bool,
     pub(super) in_shallow: bool,
@@ -632,6 +632,8 @@ pub(super) struct AbdadaState {
     pub(super) defer_first_once: bool,
     pub(super) bound_epoch: u64,
     epoch_atomic: Option<Arc<Padded<AtomicU64>>>,
+    /// `in_flight_ptr` の参照先寿命を `AbdadaState` 自身で保証するための所有ハンドルです。
+    in_flight_arc: Option<Arc<InFlightTable>>,
     epoch_ptr: *const AtomicU64,
     in_flight_ptr: *const InFlightTable,
     pub(super) ancestors: AncestorStack,
@@ -650,6 +652,7 @@ impl Default for AbdadaState {
             defer_first_once: false,
             bound_epoch: 0,
             epoch_atomic: None,
+            in_flight_arc: None,
             epoch_ptr: std::ptr::null(),
             in_flight_ptr: std::ptr::null(),
             ancestors: AncestorStack::default(),
@@ -659,6 +662,7 @@ impl Default for AbdadaState {
 }
 
 impl AbdadaState {
+    #[cfg(not(feature = "endgame-pattern-ordering"))]
     #[inline(always)]
     pub(super) fn epoch_ref(&self) -> &AtomicU64 {
         debug_assert!(self.active && !self.epoch_ptr.is_null());
@@ -690,7 +694,7 @@ impl AbdadaState {
     pub(super) fn bind_epoch(
         &mut self,
         epoch_atomic: Arc<Padded<AtomicU64>>,
-        in_flight: &InFlightTable,
+        in_flight: Arc<InFlightTable>,
         thread_id: u8,
         bound_epoch: u64,
         epoch_quality: u8,
@@ -699,8 +703,9 @@ impl AbdadaState {
         n_nodes: u64,
     ) {
         self.epoch_ptr = &epoch_atomic.0 as *const AtomicU64;
-        self.in_flight_ptr = in_flight as *const InFlightTable;
+        self.in_flight_ptr = Arc::as_ptr(&in_flight);
         self.epoch_atomic = Some(epoch_atomic);
+        self.in_flight_arc = Some(in_flight);
         self.active = true;
         self.in_shallow = false;
         self.thread_id = thread_id;
@@ -721,14 +726,24 @@ impl AbdadaState {
         self.epoch_ptr = std::ptr::null();
         self.in_flight_ptr = std::ptr::null();
         self.epoch_atomic = None;
+        self.in_flight_arc = None;
         self.defer_first_once = false;
         self.speculation = None;
         self.ancestors.clear(0, true);
     }
 }
 
-/// オセロの 1 局面における最大合法手数（33 手）＋余裕分です。
-const MAX_DEFERRED_MOVES: usize = 34;
+/// パニック時を含めて必ず `context.abdada.unbind()` を実行する RAII ガードです。
+struct EpochBindGuard<'a>(&'a mut Context);
+impl Drop for EpochBindGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.abdada.unbind();
+    }
+}
+
+/// 盤面の合法手数上限（合成盤面でも安全に収まる 64 手）。
+const MAX_DEFERRED_MOVES: usize = 64;
 
 /// 探索中だったため後回しにした兄弟候補のリストです。
 pub(super) struct DeferredMoves {
@@ -881,13 +896,15 @@ enum EpochJob {
     },
 }
 
-/// 1 回の終盤探索全体を通じてヘルパースレッド群を維持し、各 Aspiration 窓をバリアなしで配布します。
+/// 1 回の探索全体を通じてヘルパースレッド群を維持し、各 Aspiration 窓をバリアなしで配布します（中盤・終盤共通）。
 pub(super) struct AbdadaSession {
     runtime: Arc<Runtime>,
     epoch: Arc<Padded<AtomicU64>>,
     job: Mutex<EpochJob>,
     finished: Padded<AtomicBool>,
     live_helpers: Padded<AtomicUsize>,
+    /// セッション稼働中のヘルパー累計訪問ノード数（反復完了時の `Progress::nodes` 報告用）。
+    helper_nodes: Padded<AtomicU64>,
 }
 
 struct LiveHelperGuard<'a>(&'a Padded<AtomicUsize>);
@@ -907,6 +924,7 @@ impl AbdadaSession {
             job: Mutex::new(EpochJob::Idle),
             finished: Padded(AtomicBool::new(false)),
             live_helpers: Padded(AtomicUsize::new(0)),
+            helper_nodes: Padded(AtomicU64::new(0)),
         });
         let helper_count = runtime.threads.saturating_sub(1);
         if helper_count > 0 {
@@ -931,6 +949,12 @@ impl AbdadaSession {
             }
         }
         session
+    }
+
+    /// セッション稼働中にヘルパーが報告した累計訪問ノード数を返します。
+    #[inline]
+    pub(super) fn helper_nodes(&self) -> u64 {
+        self.helper_nodes.0.load(Ordering::Relaxed)
     }
 
     /// セッションを終了し、全ヘルパーが完全に抜けるまで待機します。
@@ -993,10 +1017,11 @@ impl AbdadaSession {
             let in_flight = self
                 .runtime
                 .in_flight
-                .as_deref()
+                .clone()
                 .expect("ABDADA requires in_flight table");
 
             let mut last_epoch = 0u64;
+            let mut reported_nodes = 0u64;
             while let Some(epoch) = self.wait_for_next_epoch(last_epoch) {
                 last_epoch = epoch;
                 let Some(spec) = self.try_join_epoch(epoch) else {
@@ -1005,7 +1030,7 @@ impl AbdadaSession {
                 context.stats.helper_jobs += 1;
                 context.abdada.bind_epoch(
                     self.epoch.clone(),
-                    in_flight,
+                    in_flight.clone(),
                     thread_id,
                     epoch,
                     spec.quality,
@@ -1024,6 +1049,13 @@ impl AbdadaSession {
                     )
                 }));
                 context.abdada.unbind();
+                let delta_nodes = context.stats.nodes.saturating_sub(reported_nodes);
+                if delta_nodes != 0 {
+                    self.helper_nodes
+                        .0
+                        .fetch_add(delta_nodes, Ordering::Relaxed);
+                    reported_nodes = context.stats.nodes;
+                }
                 match outcome {
                     Ok(Ok(line))
                         if !context.aborted() && self.epoch.0.load(Ordering::Acquire) == epoch =>
@@ -1093,7 +1125,7 @@ impl AbdadaSession {
         let in_flight = self
             .runtime
             .in_flight
-            .as_deref()
+            .clone()
             .expect("ABDADA requires in_flight table");
 
         let epoch_spec = Arc::new(EpochSpec {
@@ -1131,15 +1163,17 @@ impl AbdadaSession {
             defer_depth,
             context.stats.nodes,
         );
-        let main_result = root::search_root_window_abdada(
-            context,
-            position,
-            &epoch_spec.candidates,
-            spec,
-            alpha,
-            beta,
-        );
-        context.abdada.unbind();
+        let main_result = {
+            let guard = EpochBindGuard(context);
+            root::search_root_window_abdada(
+                guard.0,
+                position,
+                &epoch_spec.candidates,
+                spec,
+                alpha,
+                beta,
+            )
+        };
 
         let helper_win = {
             let mut job = parallel::lock(&self.job);

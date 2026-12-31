@@ -9,7 +9,7 @@
 //!   + SCReLU -> Output (`16 -> 1` per direction, summed across 4 directions + bias).
 //! - Wire format: `OPN3` stores `embeddings_i8` natively (174.6 MiB total with 60-phase linear);
 //!   `OPN2` (`i16` embeddings) is still accepted on read and quantized on the fly to `i8`.
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use super::NN_FEATURE_COUNT;
 use super::{NN_WEIGHT_COUNT, PEN_DIM, PHASE_COUNT, pattern::definition::NN_OFFSETS};
 use std::{
@@ -735,7 +735,7 @@ impl FusedM3State {
     };
 }
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn direct_l1_u8_32_pw_fused_slab(
@@ -856,7 +856,7 @@ fn direct_l1_u8_32_pw_fused_slab(
     }
 }
 
-#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn direct_l1_u8_32_pw_fused_slab(
@@ -927,7 +927,7 @@ unsafe fn dpbusd_acc_u8_i8_avx2(
 }
 
 /// Computes `acc + dpbusd(u8_vec, i8_vec)` using hardware AVX-VNNI `vpdpbusd`.
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[target_feature(enable = "avx2,avxvnni")]
 #[inline]
 unsafe fn dpbusd_acc_u8_i8_vnni(
@@ -945,7 +945,7 @@ fn has_avxvnni() -> bool {
     *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avxvnni"))
 }
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
 fn direct_l1_u8_32_pw(
     emb8: &[[i8; 16]],
@@ -1027,7 +1027,7 @@ fn direct_l1_u8_32_pw(
     }
 }
 
-#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline]
 fn direct_l1_u8_32_pw(
     emb8: &[[i8; 16]],
@@ -1070,7 +1070,7 @@ fn direct_l1_u8_32_pw_scalar(
     }
 }
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn direct_l1_u8_32_pw_fused_linear(
@@ -1191,7 +1191,7 @@ fn direct_l1_u8_32_pw_fused_linear(
     }
 }
 
-#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn direct_l1_u8_32_pw_fused_linear(
@@ -1224,7 +1224,7 @@ fn direct_l1_u8_32_pw_fused_linear(
 
 /// Computes Layer 2 (`64 -> 16` per direction) directly from pre-quantized `src_u8` (`0..=255`)
 /// using hardware AVX-VNNI `vpdpbusd` when detected at runtime, or AVX2 fallback + SCReLU + Output layer.
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn layer2_and_out_16_u8(
@@ -1298,7 +1298,7 @@ unsafe fn layer2_and_out_16_u8_vnni(
     }
 }
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[target_feature(enable = "avx2,avxvnni")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1413,7 +1413,7 @@ unsafe fn layer2_and_out_16_u8_avx2(
     }
 }
 
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn finish_layer2_out(
@@ -1442,11 +1442,17 @@ unsafe fn finish_layer2_out(
         let screlu_dot = |lo: __m256i, hi: __m256i| -> __m256i {
             let pre_lo = _mm256_add_epi32(
                 b_lo,
-                _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(lo, scale_v), half128), 8),
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(lo, scale_v), half128),
+                    8,
+                ),
             );
             let pre_hi = _mm256_add_epi32(
                 b_hi,
-                _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(hi, scale_v), half128), 8),
+                _mm256_srai_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(hi, scale_v), half128),
+                    8,
+                ),
             );
             let p = _mm256_packs_epi32(pre_lo, pre_hi);
             let c = _mm256_min_epi16(_mm256_max_epi16(p, zero), q_scale_16);
@@ -1471,7 +1477,7 @@ unsafe fn finish_layer2_out(
     }
 }
 
-#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn layer2_and_out_16_u8(
@@ -1735,12 +1741,16 @@ mod tests {
         assert_eq!(bytes_zero_fused, bytes_zero_standalone);
     }
 
-    #[cfg(target_feature = "avx2")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[test]
     fn layer2_q8_matches_scalar_at_extreme_u8_inputs() {
         let mut src_u8 = [0u8; 16 * 7];
         for (idx, v) in src_u8.iter_mut().enumerate() {
-            *v = if idx % 3 == 0 { 255 } else { (idx * 37 % 256) as u8 };
+            *v = if idx % 3 == 0 {
+                255
+            } else {
+                (idx * 37 % 256) as u8
+            };
         }
         let mut w2_i8 = [0i8; M3_SOURCE_BLOCK * M3_DIRECTIONS * M3_SECOND];
         for (idx, w) in w2_i8.iter_mut().enumerate() {

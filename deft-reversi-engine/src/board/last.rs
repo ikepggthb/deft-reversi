@@ -19,11 +19,11 @@ use crate::Board;
 #[cfg(any(test, not(target_feature = "bmi2")))]
 #[inline(always)]
 pub(crate) fn doubled_flips(square: usize, player: u64) -> i32 {
-    #[cfg(target_feature = "bmi2")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
     {
         bmi2::doubled_flips(square, player)
     }
-    #[cfg(not(target_feature = "bmi2"))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
     {
         let empty = 1u64 << square;
         2 * Board {
@@ -39,11 +39,11 @@ pub(crate) fn doubled_flips(square: usize, player: u64) -> i32 {
 #[inline(always)]
 pub(crate) fn solve_last_one(player: u64, alpha: i32, square: usize) -> i32 {
     debug_assert!(square < 64);
-    #[cfg(target_feature = "bmi2")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
     {
         bmi2::solve_last_one(player, alpha, square)
     }
-    #[cfg(not(target_feature = "bmi2"))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
     {
         let n_flips = doubled_flips(square, player);
         let score_base = 2 * player.count_ones() as i32 - 62;
@@ -67,7 +67,7 @@ pub(crate) fn solve_last_one(player: u64, alpha: i32, square: usize) -> i32 {
     }
 }
 
-#[cfg(target_feature = "bmi2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
 mod bmi2 {
     use std::arch::x86_64::_pext_u64;
 

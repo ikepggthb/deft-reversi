@@ -83,7 +83,7 @@ impl PenMeta {
     ) -> (i32, i32) {
         let mut linear = 0i32;
         let mut input = [0u8; PEN_INPUTS_PADDED];
-        #[cfg(target_feature = "avx2")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             use std::arch::x86_64::*;
             // SAFETY: AVX2 はコンパイル時に有効であり、`indices[p * 4 + r] < PATTERN_TABLE_SIZES[p]`
@@ -113,7 +113,7 @@ impl PenMeta {
                 }
             }
         }
-        #[cfg(not(target_feature = "avx2"))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
             let mut offset = 0;
             for (p, size) in PATTERN_TABLE_SIZES.iter().enumerate() {
@@ -309,7 +309,7 @@ impl PenPhase {
 }
 
 /// 隠れ層の積和・活性化（`clamp((sum + bias + 32) >> 6, 0, 127)`）・出力内積を一括計算します（AVX2 版）。
-#[cfg(target_feature = "avx2")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
 fn hidden_output(
     input: &[u8; PEN_INPUTS_PADDED],
@@ -354,7 +354,7 @@ fn hidden_output(
 }
 
 /// 隠れ層の積和・活性化・出力内積を一括計算します（汎用スカラー版）。
-#[cfg(not(target_feature = "avx2"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline]
 fn hidden_output(
     input: &[u8; PEN_INPUTS_PADDED],

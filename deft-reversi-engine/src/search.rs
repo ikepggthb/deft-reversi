@@ -551,12 +551,16 @@ impl Engine {
             last = Some(iteration);
             // ヘルパースレッドは完了時に自身のカウンタを合算します。
             runtime.drain();
+            // 稼働中の ABDADA ヘルパーが報告済みのノード数も合算して進捗へ通知します。
+            let active_helper_nodes = abdada_session.as_ref().map_or(0, |(s, _)| s.helper_nodes());
             on_progress(&Progress {
                 kind: result.kind.unwrap(),
                 score: line.score,
                 best_move: result.best_move,
                 pv: result.pv.clone(),
-                nodes: context.stats.nodes + parallel::lock(&runtime.stats).nodes,
+                nodes: context.stats.nodes
+                    + parallel::lock(&runtime.stats).nodes
+                    + active_helper_nodes,
                 elapsed: start.elapsed(),
                 next: plan.get(index + 1).map(|next| next.kind()),
                 moves: Vec::new(),

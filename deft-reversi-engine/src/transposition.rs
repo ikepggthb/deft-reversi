@@ -141,6 +141,9 @@ unsafe impl Sync for ClusterBuffer {}
 
 impl ClusterBuffer {
     fn new_zeroed(count: usize) -> Result<Self, &'static str> {
+        if count == 0 {
+            return Err("TT cluster count must be non-zero");
+        }
         let bytes = count
             .checked_mul(std::mem::size_of::<Cluster>())
             .ok_or("TT size overflow")?;
@@ -196,7 +199,12 @@ impl ClusterBuffer {
         self.clear_parallel_with_min_chunk(pool, threads.min(MAX_CLEAR_THREADS), MIN_CHUNK_BYTES);
     }
 
-    fn clear_parallel_with_min_chunk(&mut self, pool: &Pool, threads: usize, min_chunk_bytes: usize) {
+    fn clear_parallel_with_min_chunk(
+        &mut self,
+        pool: &Pool,
+        threads: usize,
+        min_chunk_bytes: usize,
+    ) {
         const PAGE_BYTES: usize = 4096;
         let total_bytes = self.layout.size();
         let max_chunks = total_bytes / min_chunk_bytes.max(PAGE_BYTES);
@@ -388,7 +396,7 @@ impl Table {
         #[cfg(debug_assertions)]
         debug_assert!(index < self.len);
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: `index <= self.mask` より範囲内ポインタへの読み取りヒント命令です。
+        // SAFETY: `index < self.len` より範囲内ポインタへの読み取りヒント命令です。
         unsafe {
             let ptr = self.clusters.as_slice().get_unchecked(index) as *const Cluster;
             std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
@@ -402,7 +410,7 @@ impl Table {
     pub(crate) fn get_slot(&self, index: usize, sig: u64) -> Option<Entry> {
         #[cfg(debug_assertions)]
         debug_assert!(index < self.len);
-        // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
+        // SAFETY: `index` は `self.slot(...)` により常に `0..self.len` に収まります。
         let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
         slots[0]
             .read_matching(sig)
@@ -423,7 +431,7 @@ impl Table {
     pub(crate) fn store_slot(&self, index: usize, sig: u64, mut value: Entry) {
         #[cfg(debug_assertions)]
         debug_assert!(index < self.len);
-        // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
+        // SAFETY: `index` は `self.slot(...)` により常に `0..self.len` に収まります。
         let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
         let snapshots = [
             slots[0].read(),
@@ -525,7 +533,7 @@ impl Table {
     pub(crate) fn store_ordering_slot(&self, index: usize, sig: u64, value: Entry) {
         #[cfg(debug_assertions)]
         debug_assert!(index < self.len);
-        // SAFETY: `index` は `self.slot(...)` により常に `0..=self.mask` に収まります。
+        // SAFETY: `index` は `self.slot(...)` により常に `0..self.len` に収まります。
         let slots = &unsafe { self.clusters.as_slice().get_unchecked(index) }.slots;
         let snapshots = [
             slots[0].read(),

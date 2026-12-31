@@ -75,6 +75,7 @@ impl Empties {
         self.count
     }
 
+    #[cfg(not(feature = "endgame-pattern-ordering"))]
     #[inline(always)]
     pub(super) fn presorted(self) -> u64 {
         self.presorted
