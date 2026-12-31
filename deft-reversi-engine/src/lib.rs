@@ -72,11 +72,9 @@ pub use {
         mirror_weights, nn_table_sizes,
         oriented::{OrientedArchitecture, OrientedNetwork},
         pattern_table_sizes,
-        plan_a::{PA_BUCKETS, PA_EMB_DIM, PA_HEAD_LEN, PA_STATES, PlanANetwork},
-        plan_b::{PB_BUCKETS, PB_EMB_DIM, PB_HEAD_LEN, PB_STATES, PlanBNetwork},
         pure_nnue::{
-            EndgameOrd16, OPN4_ORD16_DIM, OPN4_ORD16_HEAD_LEN, OPN4_ORD16_PHASES,
-            OPN4_ORD16_PHASE_START, OPN4_SECOND, OPN4_STATES, PureNnueConfig, PureNnueNetwork,
+            EndgameOrd16, OPN4_ORD16_DIM, OPN4_ORD16_HEAD_LEN, OPN4_ORD16_PHASE_START,
+            OPN4_ORD16_PHASES, OPN4_SECOND, OPN4_STATES, PureNnueConfig, PureNnueNetwork,
             opn4_ord16_head_len, opn4_ord16_head_len_ext,
         },
     },

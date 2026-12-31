@@ -1,7 +1,7 @@
 //! 終盤完全読みおよび終盤ローカル探索のディスパッチャ（振り分け役）です。
 //!
 //! 終盤の残り空きマス数が少なくなると、汎用探索木と共有置換表のオーバーヘッドが大きくなるため、
-//! 空きマス数に応じて 4 マス以下（`last_four` / `small`）・5〜6 マス（`shallow`）・7〜12 マス（`ordered`）の
+//! 空きマス数に応じて 4 マス以下（`last_four` / `small`）・5〜6 マス（`shallow`）・7〜15 マス（`ordered`）の
 //! 専用カーネルへ振り分けます。
 //! スレッドローカルキャッシュ（`local_tt`）は厳密な完全読みの上下界のみを保持します。
 #[cfg(feature = "endgame-pattern-ordering")]
@@ -22,6 +22,7 @@ pub(in crate::search) use ordered::{
     FastStop, NeverStop, endgame_ordering_sq, is_aborted_score, ordered_fast, ordered_fast_boundary,
 };
 use parity::{Empties, odd_quadrants, odd_regions, sort_last4};
+#[cfg(not(feature = "endgame-pattern-ordering"))]
 pub(in crate::search) use shallow::isolated_empties;
 
 /// 浅い専用カーネル（5〜6 マス）の上限空きマス数です。

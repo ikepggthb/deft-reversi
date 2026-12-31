@@ -1,4 +1,4 @@
-//! 既存の 44 個のパターンテーブルを流用した、実験的な終盤の着手順序付け（ムーブオーダリング）評価です。
+//! 既存の 56 個のパターンテーブルを流用した、実験的な終盤の着手順序付け（ムーブオーダリング）評価です。
 //! これらの重み自体は順序付け専用に学習されたものではありません。
 use super::*;
 
@@ -17,7 +17,7 @@ impl PatternModel {
         let indices = parent.ordering_child_indices(bit, flips);
         let phase = usize::from(60u8.saturating_sub(board.empty_count())).min(59);
         let mut raw = i32::from(self.phase_bias(phase));
-        if let (Some(slab), Some(network)) = (self.fused_slab(), &self.oriented) {
+        if let (Some(slab), Some(network)) = (self.fused_slab(), self.oriented()) {
             raw += network.sum_linear_from_slab(phase, slab, &indices[..FEATURE_COUNT]);
         } else {
             let weights = self.phase_weights(phase);
