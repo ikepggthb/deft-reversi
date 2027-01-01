@@ -116,7 +116,12 @@ impl Context {
             }
         }
         let (mut sigma, eff_dev, eval_opt) = if use_sm {
-            let eval = self.evaluate_with_moves(board, state, moves);
+            let need_l1 = self.runtime.sigma_mult.as_ref().unwrap().requires_opn4_l1();
+            let (eval, l1_opt) = if need_l1 {
+                self.evaluate_with_moves_and_l1(board, state, moves)
+            } else {
+                (self.evaluate_with_moves(board, state, moves), None)
+            };
             let sm = self.runtime.sigma_mult.as_ref().unwrap();
             let mob1 = (moves.count_ones() as usize).min(21);
             let mob2 = (board.get_opponent_moves().count_ones() as usize).min(21);
@@ -126,6 +131,7 @@ impl Context {
                 mob2,
                 eval,
                 state.current_indices(),
+                l1_opt.as_ref(),
                 exact,
                 depth,
                 rule.shallow_depth,

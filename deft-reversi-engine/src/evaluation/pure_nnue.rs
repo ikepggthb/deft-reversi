@@ -25,6 +25,25 @@ pub const OPN4_MAIN_DIM: usize = 64;
 const OPN4_PW_DIM: usize = OPN4_MAIN_DIM / 2; // 32
 const OPN4_W2_IN: usize = 4 * OPN4_PW_DIM; // 128
 pub const OPN4_SECOND: usize = 16;
+/// `SM2`（局面依存 MPC 倍率モデル）へ受け渡す `OPN4` 1 層目中間特徴の次元数（`skip_sum[64] + pw_sum[32] + pw_max[32]`）。
+pub(crate) const OPN4_L1_FEAT_DIM: usize = OPN4_MAIN_DIM + OPN4_PW_DIM * 2; // 128
+
+/// `OPN4` 1 層目（`build_l1`）の副産物として得られる中間特徴量です。
+/// `x[0..64]` = `shared_acc_sum[0..64]`、`x[64..96]` = 4 方向 `pw` の和、`x[96..128]` = 4 方向 `pw` の最大値。
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Opn4L1Features {
+    pub x: [i16; OPN4_L1_FEAT_DIM],
+    pub bucket: u8,
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+impl Opn4L1Features {
+    const ZERO: Self = Self {
+        x: [0; OPN4_L1_FEAT_DIM],
+        bucket: 0,
+    };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PureNnueConfig {
@@ -539,6 +558,63 @@ impl PureNnueNetwork {
         }
     }
 
+    /// 検証済みインデックス向けの内部高速評価経路（`OPN4` 1 層目中間特徴を同時返却）です。
+    ///
+    /// # Safety
+    /// `phase < PHASE_COUNT` かつ `indices[pat * 4 + r] < PATTERN_TABLE_SIZES[pat]` を満たすこと。
+    #[inline(always)]
+    pub(super) unsafe fn evaluate_with_l1_unchecked(
+        &self,
+        phase: usize,
+        board: &Board,
+        indices: &[u16; FEATURE_COUNT],
+        my_m: u32,
+        opp_m: u32,
+    ) -> (i32, Opn4L1Features) {
+        debug_assert!(phase < PHASE_COUNT);
+        let gq = Self::globals_q15(board, my_m, opp_m);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            if simd::has_avxvnni() {
+                // SAFETY: `simd::has_avxvnni()` が AVX-VNNI 対応を確認済み。呼び出し側が `indices` の有効範囲を保証。
+                return unsafe { self.eval_avxvnni_with_l1(phase, indices, gq) };
+            }
+            // SAFETY: AVX2 はコンパイル時有効。呼び出し側が `indices` の有効範囲を保証。
+            unsafe { self.eval_avx2_with_l1(phase, indices, gq) }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            self.evaluate_scalar_inner_with_l1(phase, indices, gq)
+        }
+    }
+
+    /// 検証済みインデックス向けに `OPN4` 1 層目中間特徴だけを抽出します（`EvalCache` ヒット時の ProbCut 用）。
+    ///
+    /// # Safety
+    /// `phase < PHASE_COUNT` かつ `indices[pat * 4 + r] < PATTERN_TABLE_SIZES[pat]` を満たすこと。
+    #[inline(always)]
+    pub(super) unsafe fn extract_l1_unchecked(
+        &self,
+        phase: usize,
+        board: &Board,
+        indices: &[u16; FEATURE_COUNT],
+        my_m: u32,
+        opp_m: u32,
+    ) -> Opn4L1Features {
+        debug_assert!(phase < PHASE_COUNT);
+        let gq = Self::globals_q15(board, my_m, opp_m);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            // SAFETY: AVX2 はコンパイル時有効。呼び出し側が `indices` の有効範囲を保証。
+            let (_, _, l1) = unsafe { self.build_l1_avx2_inner::<true>(phase, indices, gq) };
+            l1
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            self.extract_l1_scalar_inner(phase, indices, gq)
+        }
+    }
+
     /// 終盤軽量オーダリング専用経路（`use_pen == false` 用：`EndgameOrd16`、未設定時はフル評価）。
     #[inline]
     pub fn evaluate_ordering(
@@ -599,8 +675,18 @@ impl PureNnueNetwork {
         indices: &[u16; FEATURE_COUNT],
         gq: [i16; PEN_GLOBALS],
     ) -> i32 {
+        self.evaluate_scalar_inner_with_l1(phase, indices, gq).0
+    }
+
+    fn build_l1_scalar_inner(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> (i32, [[u8; OPN4_PW_DIM]; 4], Opn4L1Features) {
         let head = &self.packed[phase];
-        let bkt_off = self.cfg.bucket_of(phase) * OPN4_STATES;
+        let bucket = self.cfg.bucket_of(phase);
+        let bkt_off = bucket * OPN4_STATES;
         let emb = self.embeddings.as_slice();
 
         let mut base = head.b1_q256;
@@ -638,6 +724,42 @@ impl PureNnueNetwork {
             .sum();
         let skip_out_128 = (skip_acc + 1024) >> 11;
 
+        let mut l1 = Opn4L1Features {
+            x: [0; OPN4_L1_FEAT_DIM],
+            bucket: bucket as u8,
+        };
+        l1.x[..OPN4_MAIN_DIM].copy_from_slice(&shared_acc_sum);
+        let (pw_sum_dst, pw_max_dst) = l1.x[OPN4_MAIN_DIM..].split_at_mut(OPN4_PW_DIM);
+        for (j, (sum_d, max_d)) in pw_sum_dst.iter_mut().zip(pw_max_dst.iter_mut()).enumerate() {
+            let a = pw[0][j];
+            let b = pw[1][j];
+            let c = pw[2][j];
+            let d = pw[3][j];
+            *sum_d = i16::from(a) + i16::from(b) + i16::from(c) + i16::from(d);
+            *max_d = i16::from(a.max(b).max(c).max(d));
+        }
+        (skip_out_128, pw, l1)
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    fn extract_l1_scalar_inner(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> Opn4L1Features {
+        self.build_l1_scalar_inner(phase, indices, gq).2
+    }
+
+    fn evaluate_scalar_inner_with_l1(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> (i32, Opn4L1Features) {
+        let head = &self.packed[phase];
+        let (skip_out_128, pw, l1) = self.build_l1_scalar_inner(phase, indices, gq);
+
         let mut out_acc = 0i32;
         for r in 0..4 {
             let mut l2 = [0i32; OPN4_SECOND];
@@ -666,7 +788,7 @@ impl PureNnueNetwork {
                 out_acc += h2 * i32::from(head.out_i16[j]);
             }
         }
-        skip_out_128 + ((out_acc + 512) >> 10) + head.bias_128
+        (skip_out_128 + ((out_acc + 512) >> 10) + head.bias_128, l1)
     }
 
     /// AVX2 L1 ギャザー + 64ch 共有スキップ + Pairwise CReLU です。
@@ -681,9 +803,27 @@ impl PureNnueNetwork {
         indices: &[u16; FEATURE_COUNT],
         gq: [i16; PEN_GLOBALS],
     ) -> (i32, [[u8; OPN4_PW_DIM]; 4]) {
+        // SAFETY: 呼び出し側の不変条件により AVX2 有効かつ `indices` は有効範囲内。
+        let (skip_out, pw, _) = unsafe { self.build_l1_avx2_inner::<false>(phase, indices, gq) };
+        (skip_out, pw)
+    }
+
+    /// AVX2 L1 ギャザー + 64ch 共有スキップ + Pairwise CReLU（`EXTRACT_L1=true` で `Opn4L1Features` も同時出力）です。
+    ///
+    /// # Safety
+    /// 呼び出し側は AVX2 有効、かつ `indices` が各パターンの有効範囲内であることを保証する必要があります。
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline(always)]
+    unsafe fn build_l1_avx2_inner<const EXTRACT_L1: bool>(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> (i32, [[u8; OPN4_PW_DIM]; 4], Opn4L1Features) {
         use std::arch::x86_64::*;
         let head = &self.packed[phase];
-        let bkt_off = self.cfg.bucket_of(phase) * OPN4_STATES;
+        let bucket = self.cfg.bucket_of(phase);
+        let bkt_off = bucket * OPN4_STATES;
         // SAFETY: `self.embeddings` は `n_buckets * OPN4_STATES * 64 + 32` 要素を確保済み。
         unsafe {
             let emb_base = self
@@ -786,7 +926,52 @@ impl PureNnueNetwork {
                 _mm256_madd_epi16(sh3, _mm256_loadu_si256(swp.add(48).cast())),
             );
             let skip_out_128 = (simd::hsum_epi32(_mm256_add_epi32(acc01, acc23)) + 1024) >> 11;
-            (skip_out_128, pw)
+            let mut l1 = Opn4L1Features::ZERO;
+            if EXTRACT_L1 {
+                l1.bucket = bucket as u8;
+                let dst = l1.x.as_mut_ptr();
+                _mm256_store_si256(dst.cast(), sh0);
+                _mm256_store_si256(dst.add(16).cast(), sh1);
+                _mm256_store_si256(dst.add(32).cast(), sh2);
+                _mm256_store_si256(dst.add(48).cast(), sh3);
+
+                let v0 = _mm256_loadu_si256(pw[0].as_ptr().cast());
+                let v1 = _mm256_loadu_si256(pw[1].as_ptr().cast());
+                let v2 = _mm256_loadu_si256(pw[2].as_ptr().cast());
+                let v3 = _mm256_loadu_si256(pw[3].as_ptr().cast());
+
+                // 4 方向 `pw` の要素別和（u8 × 4 -> i16 × 32）
+                let s_lo01 = _mm256_add_epi16(
+                    _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v0)),
+                    _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v1)),
+                );
+                let s_lo23 = _mm256_add_epi16(
+                    _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v2)),
+                    _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v3)),
+                );
+                let s_hi01 = _mm256_add_epi16(
+                    _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(v0)),
+                    _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(v1)),
+                );
+                let s_hi23 = _mm256_add_epi16(
+                    _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(v2)),
+                    _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(v3)),
+                );
+                _mm256_store_si256(dst.add(64).cast(), _mm256_add_epi16(s_lo01, s_lo23));
+                _mm256_store_si256(dst.add(80).cast(), _mm256_add_epi16(s_hi01, s_hi23));
+
+                // 4 方向 `pw` の要素別最大値（u8 -> i16 × 32）
+                let mx = _mm256_max_epu8(_mm256_max_epu8(v0, v1), _mm256_max_epu8(v2, v3));
+                _mm256_store_si256(
+                    dst.add(96).cast(),
+                    _mm256_cvtepu8_epi16(_mm256_castsi256_si128(mx)),
+                );
+                _mm256_store_si256(
+                    dst.add(112).cast(),
+                    _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(mx)),
+                );
+            }
+            (skip_out_128, pw, l1)
         }
     }
 
@@ -833,17 +1018,14 @@ impl PureNnueNetwork {
     /// 呼び出し側は AVX2 + AVX-VNNI 有効であることを保証する必要があります。
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[target_feature(enable = "avx2,avxvnni")]
-    unsafe fn eval_avxvnni(
-        &self,
-        phase: usize,
-        indices: &[u16; FEATURE_COUNT],
-        gq: [i16; PEN_GLOBALS],
+    unsafe fn eval_l2_avxvnni(
+        head: &PackedHeadPure,
+        skip_out_128: i32,
+        pw: &[[u8; OPN4_PW_DIM]; 4],
     ) -> i32 {
         use std::arch::x86_64::*;
         // SAFETY: `target_feature` により AVX-VNNI 有効。`w2_i8` は 64B アライン済みで長さ `2048B`。
         unsafe {
-            let (skip_out_128, pw) = self.build_l1_avx2(phase, indices, gq);
-            let head = &self.packed[phase];
             let mut a0_0 = _mm256_setzero_si256();
             let mut a0_1 = _mm256_setzero_si256();
             let mut a1_0 = _mm256_setzero_si256();
@@ -887,19 +1069,51 @@ impl PureNnueNetwork {
     }
 
     /// # Safety
-    /// 呼び出し側は AVX2 有効であることを保証する必要があります。
+    /// 呼び出し側は AVX2 + AVX-VNNI 有効であることを保証する必要があります。
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    unsafe fn eval_avx2(
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn eval_avxvnni(
         &self,
         phase: usize,
         indices: &[u16; FEATURE_COUNT],
         gq: [i16; PEN_GLOBALS],
     ) -> i32 {
+        // SAFETY: `target_feature` により AVX-VNNI 有効。呼び出し側が `indices` の有効範囲を保証。
+        unsafe {
+            let (skip_out_128, pw) = self.build_l1_avx2(phase, indices, gq);
+            Self::eval_l2_avxvnni(&self.packed[phase], skip_out_128, &pw)
+        }
+    }
+
+    /// # Safety
+    /// 呼び出し側は AVX2 + AVX-VNNI 有効であることを保証する必要があります。
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn eval_avxvnni_with_l1(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> (i32, Opn4L1Features) {
+        // SAFETY: `target_feature` により AVX-VNNI 有効。呼び出し側が `indices` の有効範囲を保証。
+        unsafe {
+            let (skip_out_128, pw, l1) = self.build_l1_avx2_inner::<true>(phase, indices, gq);
+            let score = Self::eval_l2_avxvnni(&self.packed[phase], skip_out_128, &pw);
+            (score, l1)
+        }
+    }
+
+    /// # Safety
+    /// 呼び出し側は AVX2 有効であることを保証する必要があります。
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe fn eval_l2_avx2(
+        head: &PackedHeadPure,
+        skip_out_128: i32,
+        pw: &[[u8; OPN4_PW_DIM]; 4],
+    ) -> i32 {
         use std::arch::x86_64::*;
         // SAFETY: AVX2 有効。`w2_i8` は 64B アライン済みで長さ `2048B`。
         unsafe {
-            let (skip_out_128, pw) = self.build_l1_avx2(phase, indices, gq);
-            let head = &self.packed[phase];
             let mut a0_0 = _mm256_setzero_si256();
             let mut a0_1 = _mm256_setzero_si256();
             let mut a1_0 = _mm256_setzero_si256();
@@ -939,6 +1153,39 @@ impl PureNnueNetwork {
                     head,
                     [[a0_0, a0_1], [a1_0, a1_1], [a2_0, a2_1], [a3_0, a3_1]],
                 )
+        }
+    }
+
+    /// # Safety
+    /// 呼び出し側は AVX2 有効であることを保証する必要があります。
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe fn eval_avx2(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> i32 {
+        // SAFETY: AVX2 有効。呼び出し側が `indices` の有効範囲を保証。
+        unsafe {
+            let (skip_out_128, pw) = self.build_l1_avx2(phase, indices, gq);
+            Self::eval_l2_avx2(&self.packed[phase], skip_out_128, &pw)
+        }
+    }
+
+    /// # Safety
+    /// 呼び出し側は AVX2 有効であることを保証する必要があります。
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe fn eval_avx2_with_l1(
+        &self,
+        phase: usize,
+        indices: &[u16; FEATURE_COUNT],
+        gq: [i16; PEN_GLOBALS],
+    ) -> (i32, Opn4L1Features) {
+        // SAFETY: AVX2 有効。呼び出し側が `indices` の有効範囲を保証。
+        unsafe {
+            let (skip_out_128, pw, l1) = self.build_l1_avx2_inner::<true>(phase, indices, gq);
+            let score = Self::eval_l2_avx2(&self.packed[phase], skip_out_128, &pw);
+            (score, l1)
         }
     }
 }
@@ -998,6 +1245,17 @@ mod tests {
                 unsafe {
                     let avx2_v = loaded.eval_avx2(phase, idx, gq);
                     assert_eq!(ref_v, avx2_v, "avx2 mismatch cfg={cfg:?} step={step}");
+                    let (ref_v_l1, ref_l1) = net.evaluate_scalar_inner_with_l1(phase, idx, gq);
+                    let (fast_v_l1, fast_l1) =
+                        net.evaluate_with_l1_unchecked(phase, &board, idx, my_m, opp_m);
+                    let only_l1 = net.extract_l1_unchecked(phase, &board, idx, my_m, opp_m);
+                    assert_eq!(ref_v, ref_v_l1);
+                    assert_eq!(ref_v, fast_v_l1);
+                    assert_eq!(ref_l1, fast_l1, "l1 mismatch cfg={cfg:?} step={step}");
+                    assert_eq!(
+                        ref_l1, only_l1,
+                        "extract_l1 mismatch cfg={cfg:?} step={step}"
+                    );
                 }
                 let moves = board.get_moves();
                 if moves == 0 {

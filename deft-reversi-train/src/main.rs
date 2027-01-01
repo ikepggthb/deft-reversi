@@ -13,6 +13,7 @@ mod eval;
 mod mpc;
 mod rd;
 mod sigma_mult;
+mod sigma_mult_v2;
 
 use clap::{Parser, Subcommand};
 use std::{error::Error, str::FromStr, sync::Mutex};

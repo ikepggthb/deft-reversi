@@ -81,8 +81,15 @@ impl Model {
         } else {
             None
         };
-        let sigma_mult = if calibration.is_some() && rest.starts_with(b"SM1\0") {
+        let sigma_mult = if calibration.is_some()
+            && (rest.starts_with(b"SM1\0") || rest.starts_with(b"SM2\0"))
+        {
             let sm = SigmaMultModel::from_bytes(rest)?;
+            if !sm.is_compatible_with(&pattern) {
+                return Err(invalid_data(
+                    "embedded sigma_mult is incompatible with OPN4 model",
+                ));
+            }
             rest = &[];
             Some(Arc::new(sm))
         } else {
@@ -204,6 +211,11 @@ impl Model {
                 "embedded sigma_mult requires default runtime config",
             ));
         }
+        if !sigma_mult.is_compatible_with(&self.pattern) {
+            return Err(crate::EngineError::InvalidCalibration(
+                "sigma_mult is incompatible with OPN4 model",
+            ));
+        }
         self.sigma_mult = Some(Arc::new(sigma_mult));
         Ok(self)
     }
@@ -217,6 +229,22 @@ impl Model {
     #[cfg(feature = "tuning")]
     pub fn calibration(&self) -> Option<(&[ProbCutRule], ProbCutSigmas)> {
         self.calibration.as_ref().map(|c| (&c.rules[..], c.sigmas))
+    }
+    /// 内蔵 `OPN4` ネットワークの進行度バケット数を返します（未搭載なら `None`）。
+    #[cfg(feature = "tuning")]
+    pub fn opn4_buckets(&self) -> Option<usize> {
+        self.pattern.pure_nnue().map(|n| n.config().n_buckets)
+    }
+    /// 指定局面に対する `OPN4` 1 層目中間特徴量 `(bucket, x[128])` を返します（`SM2` 学習用）。
+    #[cfg(feature = "tuning")]
+    pub fn extract_opn4_l1(&self, board: &crate::Board) -> Option<(u8, [i16; 128])> {
+        let state = crate::evaluation::EvalState::from_board(*board);
+        let l1 = self.pattern.extract_l1_with_moves(
+            board,
+            state.current_indices(),
+            board.get_moves(),
+        )?;
+        Some((l1.bucket, l1.x))
     }
 }
 

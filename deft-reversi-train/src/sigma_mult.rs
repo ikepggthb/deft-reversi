@@ -38,40 +38,40 @@ use std::{
     time::Instant,
 };
 
-const HIDDEN: usize = 16;
-const MIN_MULT: f32 = 0.15;
-const MAX_MULT: f32 = 5.0;
-const SCALE_I16: f32 = 512.0;
+pub(crate) const HIDDEN: usize = 16;
+pub(crate) const MIN_MULT: f32 = 0.15;
+pub(crate) const MAX_MULT: f32 = 5.0;
+pub(crate) const SCALE_I16: f32 = 512.0;
 /// 83%〜99% テール分位点の推定に必要な最小検証ターゲット数（`mpc.rs` と同一基準）。
-const MIN_TAIL_SAMPLES: usize = 100;
+pub(crate) const MIN_TAIL_SAMPLES: usize = 100;
 /// エンジン検証（`sigma > 0`）を満たす最小エクスポート σ 下限。
-const MIN_EXPORT_SIGMA: f64 = 1e-4;
+pub(crate) const MIN_EXPORT_SIGMA: f64 = 1e-4;
 
 const OFF_EMPTIES: usize = 0; // 61 entries (0..=60)
 const OFF_MOB1: usize = 61; // 22 entries (0..=21)
 const OFF_MOB2: usize = 83; // 22 entries (0..=21)
-const OFF_EVAL: usize = 105; // 32 entries (0..=31)
+const OFF_EVAL: usize = 105; // 32 entries (0..=31) or 64 entries (signed)
 const GLOBALS_ROWS: usize = 137;
 
 const SMD_MAGIC: &[u8; 4] = b"SMD1";
 const SMD_REC_SIZE: usize = 32;
 const SMD_ON_DISK_VALS: usize = 12;
-const MAX_TRAIN_VALS: usize = 16; // d = 0..=15 (TSV 直接学習で max-depth=14 まで欠落なく保持)
-const EXACT_NONE: i8 = i8::MIN;
-const KIND_EXACT_ONLY: u8 = 1;
-const KIND_MID_FULL: u8 = 2;
+pub(crate) const MAX_TRAIN_VALS: usize = 16; // d = 0..=15 (TSV 直接学習で max-depth=14 まで欠落なく保持)
+pub(crate) const EXACT_NONE: i8 = i8::MIN;
+pub(crate) const KIND_EXACT_ONLY: u8 = 1;
+pub(crate) const KIND_MID_FULL: u8 = 2;
 
 /// 学習レコード（オンディスク `SMD1` は 32 バイト固定長で `values[0..12]` を格納し、
 /// TSV 直接入力時は `d = 0..=15` まで保持する）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SmdRecord {
-    player: u64,
-    opponent: u64,
-    exact: i8,
-    eval_d0: i8,
-    kind: u8,
-    depth_arg: u8,
-    values: [i8; MAX_TRAIN_VALS],
+pub(crate) struct SmdRecord {
+    pub(crate) player: u64,
+    pub(crate) opponent: u64,
+    pub(crate) exact: i8,
+    pub(crate) eval_d0: i8,
+    pub(crate) kind: u8,
+    pub(crate) depth_arg: u8,
+    pub(crate) values: [i8; MAX_TRAIN_VALS],
 }
 
 impl SmdRecord {
@@ -706,9 +706,24 @@ pub enum HeadMode {
     PerDepth,
 }
 
+/// `sm-train` の出力フォーマット種別。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SmFormat {
+    /// 従来形式（1 層 16ch 埋め込み・`1 + dot`・`|eval|`）。
+    Sm1,
+    /// 新形式（`OPN4` 1 層目中間特徴＋軽量パターン埋め込み＋2 層 MLP・符号付き `eval`・`exp` 出力）。
+    Sm2,
+}
+
 /// `sm-train` サブコマンドの CLI 引数。
 #[derive(Args, Debug)]
 pub struct TrainArgs {
+    /// 出力モデル形式（既定 `sm1`、`--format sm2 --model <DPR2>` で `OPN4` 途中特徴＋`Lines8` 0.91 MiB の新形式を学習）。
+    #[arg(long, value_enum, default_value = "sm1")]
+    format: SmFormat,
+    /// `SM2` 学習時に `OPN4` 1 層目中間特徴を抽出する DPR2 モデルファイル（`--format sm2` で `--opn4-proj > 0` のとき必須）。
+    #[arg(long)]
+    model: Option<PathBuf>,
     /// 学習用 `positions.tsv`（`--smd` 指定時は省略可）。
     #[arg(long)]
     train: Option<PathBuf>,
@@ -721,37 +736,46 @@ pub struct TrainArgs {
     /// ベース MPC の `rules.json`（`slope` / `intercept` / `deviation` の参照元）。
     #[arg(long)]
     rules: PathBuf,
-    /// 特徴セット（既定 `core6`）。
-    #[arg(long, value_enum, default_value = "core6")]
-    features: FeatureSet,
+    /// 特徴セット（未指定時: `sm1` は `core6`、`sm2` は `lines8`）。
+    #[arg(long, value_enum)]
+    features: Option<FeatureSet>,
     /// 出力ヘッド構成（既定 `per-depth`）。
     #[arg(long, value_enum, default_value = "per-depth")]
     heads: HeadMode,
-    /// 静的評価 `|eval|` バケット特徴を除外する。
+    /// 静的評価 `|eval|` バケット特徴を除外する（`sm1` のみ）。
     #[arg(long, default_value_t = false)]
     no_eval: bool,
+    /// `SM2` の `OPN4` 1 層目射影次元（0 または 8 の倍数 `8..=64`、既定 32）。
+    #[arg(long, default_value_t = 32)]
+    opn4_proj: usize,
+    /// `SM2` の 2 段目隠れ層次元（0 または 8 の倍数 `8..=64`、既定 24）。
+    #[arg(long, default_value_t = 24)]
+    hidden2: usize,
     /// パターン状態の最小出現回数（未満の状態は重み 0 に固定）。
     #[arg(long, default_value_t = 30)]
     min_count: u32,
     /// 学習エポック数（既定 12）。
     #[arg(long, default_value_t = 12)]
     epochs: usize,
-    /// ミニバッチサイズ（既定 4096）。
-    #[arg(long, default_value_t = 4096)]
-    batch_size: usize,
-    /// 初期学習率（コサイン減衰、既定 0.02）。
-    #[arg(long, default_value_t = 0.02)]
-    lr: f32,
-    /// 埋め込み重みの L2 正則化係数（既定 3e-4）。
-    #[arg(long, default_value_t = 3e-4)]
-    l2: f32,
+    /// ミニバッチサイズ（未指定時: `sm1` は 4096、`sm2` は 8192）。
+    #[arg(long)]
+    batch_size: Option<usize>,
+    /// 初期学習率（コサイン減衰、未指定時: `sm1` は 0.02、`sm2` は 0.005）。
+    #[arg(long)]
+    lr: Option<f32>,
+    /// 埋め込み重みの L2 正則化係数（未指定時: `sm1` は 3e-4、`sm2` は 1e-4）。
+    #[arg(long)]
+    l2: Option<f32>,
+    /// `SM2` 密結合層の L2 正則化係数（既定 2e-4）。
+    #[arg(long, default_value_t = 2e-4)]
+    l2_dense: f32,
     /// 終盤完全読みターゲットの損失重み（既定 2.0）。
     #[arg(long, default_value_t = 2.0)]
     exact_weight: f32,
     /// 並列勾配計算スレッド数。
     #[arg(short, long, default_value_t = 16)]
     threads: usize,
-    /// 出力 `.sm1` バイナリファイルパス。
+    /// 出力 `.sm1` / `.sm2` バイナリファイルパス。
     #[arg(short, long)]
     out: Option<PathBuf>,
     /// 既存の `.sm1` ファイルを `--valid`＋`--rules` 上で評価して終了する。
@@ -807,18 +831,24 @@ fn reverse_base3(mut v: usize, digits: usize) -> usize {
     out
 }
 
-struct FeatureSpec {
+pub(crate) struct FeatureSpec {
     set: FeatureSet,
     use_eval: bool,
+    signed_eval: bool,
     patterns: Vec<(usize, usize, usize)>,
     pat_offsets: Vec<usize>,
     lin_offs: [u32; 14],
-    mirror_map: Vec<usize>,
-    total_rows: usize,
+    pub(crate) mirror_map: Vec<usize>,
+    pub(crate) total_rows: usize,
+    pub(crate) globals_rows: usize,
 }
 
 impl FeatureSpec {
     fn new(set: FeatureSet, use_eval: bool) -> Self {
+        Self::new_with_signed(set, use_eval, false)
+    }
+
+    pub(crate) fn new_with_signed(set: FeatureSet, use_eval: bool, signed_eval: bool) -> Self {
         let sizes = pattern_table_sizes();
         let mut lin_offs = [0usize; 14];
         let mut acc = 0usize;
@@ -858,8 +888,13 @@ impl FeatureSpec {
             FeatureSet::All14 => (0..14).map(|p| (p, 1, sizes[p])).collect(),
         };
 
+        let globals_rows = if signed_eval {
+            OFF_EVAL + 64
+        } else {
+            GLOBALS_ROWS
+        };
         let mut pat_offsets = Vec::with_capacity(patterns.len());
-        let mut total_rows = GLOBALS_ROWS;
+        let mut total_rows = globals_rows;
         for &(_, _, sz) in &patterns {
             pat_offsets.push(total_rows);
             total_rows += sz;
@@ -889,15 +924,23 @@ impl FeatureSpec {
         Self {
             set,
             use_eval,
+            signed_eval,
             patterns,
             pat_offsets,
             lin_offs: lin_offs_u32,
             mirror_map,
             total_rows,
+            globals_rows,
         }
     }
 
-    fn extract(&self, board: &Board, eval_d0: i32, use_mirror: bool, out: &mut Vec<u32>) {
+    pub(crate) fn extract(
+        &self,
+        board: &Board,
+        eval_d0: i32,
+        use_mirror: bool,
+        out: &mut Vec<u32>,
+    ) {
         out.clear();
         let emp = usize::from(board.empty_count()).min(60);
         let mob1 = board.legal_moves().len().min(21);
@@ -907,7 +950,11 @@ impl FeatureSpec {
         out.push((OFF_MOB1 + mob1) as u32);
         out.push((OFF_MOB2 + mob2) as u32);
         if self.use_eval {
-            let eb = (eval_d0.unsigned_abs() as usize).min(63) / 2;
+            let eb = if self.signed_eval {
+                ((eval_d0.clamp(-64, 63) + 64) as usize) / 2
+            } else {
+                (eval_d0.unsigned_abs() as usize).min(63) / 2
+            };
             out.push((OFF_EVAL + eb) as u32);
         }
         if !self.patterns.is_empty() {
@@ -931,22 +978,22 @@ impl FeatureSpec {
 }
 
 #[derive(Clone, Copy)]
-struct Target {
-    head: u8,
-    exact: bool,
-    depth: u8,
-    empties: u8,
-    u: f32,
+pub(crate) struct Target {
+    pub(crate) head: u8,
+    pub(crate) exact: bool,
+    pub(crate) depth: u8,
+    pub(crate) empties: u8,
+    pub(crate) u: f32,
 }
 
-struct SamplePos {
-    board: Board,
-    eval_d0: i32,
-    feats: Vec<u32>,
-    targets: Vec<Target>,
+pub(crate) struct SamplePos {
+    pub(crate) board: Board,
+    pub(crate) eval_d0: i32,
+    pub(crate) feats: Vec<u32>,
+    pub(crate) targets: Vec<Target>,
 }
 
-fn head_count(mode: HeadMode) -> usize {
+pub(crate) fn head_count(mode: HeadMode) -> usize {
     match mode {
         HeadMode::Unified1 => 1,
         HeadMode::UnifiedParity => 2,
@@ -956,7 +1003,7 @@ fn head_count(mode: HeadMode) -> usize {
     }
 }
 
-fn head_index(mode: HeadMode, exact: bool, depth: u8, shallow: u8) -> u8 {
+pub(crate) fn head_index(mode: HeadMode, exact: bool, depth: u8, shallow: u8) -> u8 {
     match mode {
         HeadMode::Unified1 => 0,
         HeadMode::UnifiedParity => shallow & 1,
@@ -1180,7 +1227,7 @@ impl ModelParams {
     }
 }
 
-fn quantile(sorted: &[f64], p: f64) -> f64 {
+pub(crate) fn quantile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 1.0;
     }
@@ -1309,7 +1356,7 @@ fn print_eval(label: &str, s: &EvalStats) {
     );
 }
 
-fn feature_set_id(set: FeatureSet) -> u8 {
+pub(crate) fn feature_set_id(set: FeatureSet) -> u8 {
     match set {
         FeatureSet::Globals => 0,
         FeatureSet::Lines8 => 1,
@@ -1320,7 +1367,7 @@ fn feature_set_id(set: FeatureSet) -> u8 {
     }
 }
 
-fn head_mode_id(mode: HeadMode) -> u8 {
+pub(crate) fn head_mode_id(mode: HeadMode) -> u8 {
     match mode {
         HeadMode::Shared1 => 0,
         HeadMode::Parity => 1,
@@ -1552,9 +1599,9 @@ fn load_tsv_as_smd(path: &Path, out: &mut Vec<SmdRecord>) -> Result<usize> {
     Ok(added)
 }
 
-struct FastRules {
-    mid: [[Option<Rule>; 61]; MAX_TRAIN_VALS],
-    exact: [Option<Rule>; 61],
+pub(crate) struct FastRules {
+    pub(crate) mid: [[Option<Rule>; 61]; MAX_TRAIN_VALS],
+    pub(crate) exact: [Option<Rule>; 61],
 }
 
 impl FastRules {
@@ -1656,25 +1703,58 @@ fn print_validation_breakdown(
 
 /// `sm-train` サブコマンドのエントリポイント。
 pub fn run_train(args: TrainArgs) -> Result<()> {
+    crate::sigma_mult_v2::enable_ftz_daz();
     let t0 = Instant::now();
+    let is_sm2 = args.format == SmFormat::Sm2;
+    let features = args.features.unwrap_or(if is_sm2 {
+        FeatureSet::Lines8
+    } else {
+        FeatureSet::Core6
+    });
+    let batch_size = args
+        .batch_size
+        .unwrap_or(if is_sm2 { 8192 } else { 4096 })
+        .max(1);
+    let lr_init = args.lr.unwrap_or(if is_sm2 { 0.005 } else { 0.02 });
+    let l2_emb = args.l2.unwrap_or(if is_sm2 { 1e-4 } else { 3e-4 });
+
+    let sm2_model = if is_sm2 && args.opn4_proj > 0 {
+        let mp = args
+            .model
+            .as_deref()
+            .ok_or("--format sm2 with --opn4-proj > 0 requires --model <DPR2>")?;
+        let m = Model::from_file(mp)?;
+        if m.opn4_buckets().is_none() {
+            return Err(format!("{} does not contain an OPN4 network", mp.display()).into());
+        }
+        Some(m)
+    } else {
+        None
+    };
+
     let rules = RuleTable::load(&args.rules)?;
     let fast_rules = FastRules::from_table(&rules);
-    let spec = FeatureSpec::new(args.features, !args.no_eval);
+    let spec = if is_sm2 {
+        FeatureSpec::new_with_signed(features, true, true)
+    } else {
+        FeatureSpec::new(features, !args.no_eval)
+    };
     let n_heads = head_count(args.heads);
     let threads = args.threads.max(1);
-    let batch_size = args.batch_size.max(1);
 
     println!(
-        "features={:?} (eval={}) rows={} ({:.2} MiB i16) heads={:?} ({}) min_count={} lr={} l2={} batch={} threads={}",
-        args.features,
-        !args.no_eval,
+        "format={:?} features={:?} (eval={}, signed={}) rows={} ({:.2} MiB i16) heads={:?} ({}) min_count={} lr={} l2={} batch={} threads={}",
+        args.format,
+        features,
+        spec.use_eval,
+        spec.signed_eval,
         spec.total_rows,
         (spec.total_rows * HIDDEN * 2) as f64 / (1024.0 * 1024.0),
         args.heads,
         n_heads,
         args.min_count,
-        args.lr,
-        args.l2,
+        lr_init,
+        l2_emb,
         batch_size,
         threads
     );
@@ -1916,6 +1996,36 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         t0.elapsed().as_secs_f64()
     );
 
+    if is_sm2 {
+        let sm2_cfg = crate::sigma_mult_v2::Sm2TrainConfig {
+            features,
+            head_mode: args.heads,
+            signed_eval: true,
+            opn4_proj: args.opn4_proj,
+            hidden2: args.hidden2,
+            skip_to_head: true,
+            epochs: args.epochs,
+            batch_size,
+            lr: lr_init,
+            l2_emb,
+            l2_dense: args.l2_dense,
+            exact_weight: args.exact_weight,
+            threads,
+            seed: args.seed,
+        };
+        return crate::sigma_mult_v2::run_train_sm2(
+            &sm2_cfg,
+            sm2_model.as_ref(),
+            &spec,
+            &fast_rules,
+            &train_recs,
+            &counts,
+            args.min_count,
+            &val_data,
+            args.out.as_deref(),
+        );
+    }
+
     let mut params = ModelParams::new(spec.total_rows, n_heads, args.seed);
     let mut active_pat = 0usize;
     for (i, &count) in counts.iter().enumerate().skip(GLOBALS_ROWS) {
@@ -1963,7 +2073,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
     for ep in 1..=args.epochs {
         order.shuffle(&mut rng);
         let prog = (ep - 1) as f32 / args.epochs.max(1) as f32;
-        let lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * prog).cos()));
+        let lr = lr_init * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * prog).cos()));
 
         let mut ep_loss = 0.0f64;
         let mut ep_w = 0.0f64;
@@ -2138,7 +2248,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
             let bc1 = 1.0 - beta1.powi(step as i32);
             let bc2 = 1.0 - beta2.powi(step as i32);
 
-            let l2_head = args.l2 * 0.05;
+            let l2_head = l2_emb * 0.05;
             for hd in 0..n_heads {
                 for k in 0..HIDDEN {
                     let g = g_head[hd][k] * inv_bw + l2_head * params.head_w[hd][k];
@@ -2153,7 +2263,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                 touched_flag[i] = false;
                 let ge = &mut g_emb[i];
                 for k in 0..HIDDEN {
-                    let g = ge[k] * inv_bw + args.l2 * params.emb[i][k];
+                    let g = ge[k] * inv_bw + l2_emb * params.emb[i][k];
                     ge[k] = 0.0;
                     m_emb[i][k] = beta1 * m_emb[i][k] + (1.0 - beta1) * g;
                     v_emb[i][k] = beta2 * v_emb[i][k] + (1.0 - beta2) * g * g;

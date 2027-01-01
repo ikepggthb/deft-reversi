@@ -95,7 +95,7 @@ struct EngineArgs {
     /// 置換表（過去の探索結果を保持するハッシュ表）のサイズ（MiB）。
     #[arg(long, default_value_t = 256)]
     tt_mib: usize,
-    /// 任意: Ymatioun 式の局面依存 MPC 倍率モデルファイル（`.sm1`）。モデル同梱版を上書きします。
+    /// 任意: 局面依存 MPC 倍率モデルファイル（`.sm1` / `.sm2`）。モデル同梱版を上書きします。
     #[arg(long, env = "DEFT_SIGMA_MULT")]
     sigma_mult: Option<PathBuf>,
     /// モデルに同梱されている `sigma_mult` を無効化して従来の固定 σ のみで探索します。

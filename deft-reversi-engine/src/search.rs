@@ -79,12 +79,17 @@ impl Engine {
         if options.threads == 0 || options.threads > 256 {
             return Err(EngineError::InvalidOptions("threads must be 1..=256"));
         }
-        if let Some(sm) = &model.sigma_mult
-            && !sm.is_valid()
-        {
-            return Err(EngineError::InvalidCalibration(
-                "sigma_mult scale or sigmas are invalid",
-            ));
+        if let Some(sm) = &model.sigma_mult {
+            if !sm.is_valid() {
+                return Err(EngineError::InvalidCalibration(
+                    "sigma_mult scale or sigmas are invalid",
+                ));
+            }
+            if !sm.is_compatible_with(&model.pattern) {
+                return Err(EngineError::InvalidCalibration(
+                    "sigma_mult is incompatible with OPN4 model",
+                ));
+            }
         }
         let (table, pv_table) = new_tables(options.tt_mib)?;
         let resources = ThreadResources::new(options.threads)?;
@@ -152,12 +157,17 @@ impl Engine {
     }
     /// 評価モデル・ProbCut 較正データ・同梱 `sigma_mult` を差し替え、すべての置換表をクリアします。
     pub fn set_model(&mut self, model: Model) -> Result<(), EngineError> {
-        if let Some(sm) = &model.sigma_mult
-            && !sm.is_valid()
-        {
-            return Err(EngineError::InvalidCalibration(
-                "sigma_mult scale or sigmas are invalid",
-            ));
+        if let Some(sm) = &model.sigma_mult {
+            if !sm.is_valid() {
+                return Err(EngineError::InvalidCalibration(
+                    "sigma_mult scale or sigmas are invalid",
+                ));
+            }
+            if !sm.is_compatible_with(&model.pattern) {
+                return Err(EngineError::InvalidCalibration(
+                    "sigma_mult is incompatible with OPN4 model",
+                ));
+            }
         }
         let (rules, sigmas) = split_calibration(model.calibration);
         self.set_rules(rules, sigmas)?;
@@ -179,12 +189,17 @@ impl Engine {
         &mut self,
         sigma_mult: Option<Arc<crate::SigmaMultModel>>,
     ) -> Result<(), EngineError> {
-        if let Some(sm) = &sigma_mult
-            && !sm.is_valid()
-        {
-            return Err(EngineError::InvalidCalibration(
-                "sigma_mult scale or sigmas are invalid",
-            ));
+        if let Some(sm) = &sigma_mult {
+            if !sm.is_valid() {
+                return Err(EngineError::InvalidCalibration(
+                    "sigma_mult scale or sigmas are invalid",
+                ));
+            }
+            if !sm.is_compatible_with(&self.model) {
+                return Err(EngineError::InvalidCalibration(
+                    "sigma_mult is incompatible with current OPN4 model",
+                ));
+            }
         }
         self.clear_tt()?;
         self.sigma_mult = sigma_mult;

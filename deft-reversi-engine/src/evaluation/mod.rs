@@ -40,6 +40,7 @@ use eval_state::LANES;
 use features::phase_of;
 pub use features::{Features, PEN_GLOBALS, global_inputs, mirror_weights, pattern_table_sizes};
 use huge_slice::HugeSlice;
+pub(crate) use pure_nnue::Opn4L1Features;
 
 /// 公開評価 API 向けに 56 個のパターンインデックスが各テーブルの上限未満であることを検証します。
 pub(super) fn validate_pattern_indices(indices: &[u16; FEATURE_COUNT]) {
@@ -224,6 +225,60 @@ impl PatternModel {
         let moves = board.get_moves();
         let raw = self.evaluate_raw_indices_with_moves(board, indices, moves, use_pen);
         (raw, moves)
+    }
+
+    /// 計算済みの合法手マスク `moves` を再利用して丸める前の評価値（1/128 石単位）と
+    /// `OPN4` 1 層目中間特徴量（存在する場合）を同時に返します。
+    #[inline(always)]
+    pub(crate) fn evaluate_raw_indices_with_moves_and_l1(
+        &self,
+        board: &Board,
+        indices: &[u16; LANES],
+        moves: u64,
+    ) -> (i32, Option<Opn4L1Features>) {
+        let phase = phase_of(board);
+        let opponent_moves = board.get_opponent_moves();
+        let my_m = moves.count_ones();
+        let opp_m = opponent_moves.count_ones();
+        let meta = &self.phase_meta[phase];
+        let mob_idx = (64 + my_m as usize - opp_m as usize).min(127);
+        // SAFETY: 直前で `min(127)` しているため `mob_idx < 128` が保証されます。
+        let mob_and_bias =
+            i32::from(meta.bias) + i32::from(unsafe { *meta.mobility.get_unchecked(mob_idx) });
+        match &self.network {
+            Some(net) => {
+                let idx: &[u16; FEATURE_COUNT] = indices[..FEATURE_COUNT].try_into().unwrap();
+                debug_assert!((0..PATTERN_COUNT).all(|p| {
+                    (0..4).all(|r| usize::from(idx[p * 4 + r]) < PATTERN_TABLE_SIZES[p])
+                }));
+                // SAFETY: `phase < PHASE_COUNT` かつ `EvalState` 由来のため各 `idx[p*4+r] < PATTERN_TABLE_SIZES[p]` です。
+                let (score, l1) =
+                    unsafe { net.evaluate_with_l1_unchecked(phase, board, idx, my_m, opp_m) };
+                ((mob_and_bias + score).clamp(-64 * 128, 64 * 128), Some(l1))
+            }
+            None => (mob_and_bias.clamp(-64 * 128, 64 * 128), None),
+        }
+    }
+
+    /// `EvalCache` ヒット時の ProbCut 向けに `OPN4` 1 層目中間特徴量だけを抽出します。
+    #[inline(always)]
+    pub(crate) fn extract_l1_with_moves(
+        &self,
+        board: &Board,
+        indices: &[u16; LANES],
+        moves: u64,
+    ) -> Option<Opn4L1Features> {
+        let net = self.network.as_deref()?;
+        let phase = phase_of(board);
+        let my_m = moves.count_ones();
+        let opp_m = board.get_opponent_moves().count_ones();
+        let idx: &[u16; FEATURE_COUNT] = indices[..FEATURE_COUNT].try_into().unwrap();
+        debug_assert!(
+            (0..PATTERN_COUNT)
+                .all(|p| { (0..4).all(|r| usize::from(idx[p * 4 + r]) < PATTERN_TABLE_SIZES[p]) })
+        );
+        // SAFETY: `phase < PHASE_COUNT` かつ `EvalState` 由来のため各 `idx[p*4+r] < PATTERN_TABLE_SIZES[p]` です。
+        Some(unsafe { net.extract_l1_unchecked(phase, board, idx, my_m, opp_m) })
     }
 
     /// 計算済みの合法手マスク `moves` を再利用して丸める前の評価値（1/128 石単位）を返します。

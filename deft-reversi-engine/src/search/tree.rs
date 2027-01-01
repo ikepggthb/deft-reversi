@@ -223,6 +223,33 @@ impl Context {
     pub(super) fn evaluate(&mut self, board: Board, state: &EvalState) -> i32 {
         self.evaluate_mode(board, state, true)
     }
+    /// 計算済みの合法手マスク `moves` を再利用して静的評価値と `OPN4` 1 層目中間特徴量を返します（`SM2` ProbCut 用）。
+    #[inline(never)]
+    pub(super) fn evaluate_with_moves_and_l1(
+        &mut self,
+        board: Board,
+        state: &EvalState,
+        moves: u64,
+    ) -> (i32, Option<crate::evaluation::Opn4L1Features>) {
+        self.stats.evaluations += 1;
+        let (slot, cached) = self.end_cache.eval.probe(board, true);
+        let (raw, l1) = if let Some(raw) = cached {
+            let l1 =
+                self.runtime
+                    .model
+                    .extract_l1_with_moves(&board, state.current_indices(), moves);
+            (raw, l1)
+        } else {
+            let (raw, l1) = self.runtime.model.evaluate_raw_indices_with_moves_and_l1(
+                &board,
+                state.current_indices(),
+                moves,
+            );
+            self.end_cache.eval.store(slot, board, raw, true);
+            (raw, l1)
+        };
+        (round_raw(raw), l1)
+    }
     /// 計算済みの合法手マスク `moves` を再利用して静的評価値を計算します（スレッドローカル評価キャッシュを使用）。
     #[inline(never)]
     pub(super) fn evaluate_with_moves(
