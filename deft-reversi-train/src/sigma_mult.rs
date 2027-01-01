@@ -766,9 +766,12 @@ pub struct TrainArgs {
     /// 乱数シード。
     #[arg(long, default_value_t = 13)]
     seed: u64,
-    /// 実験用: ReLU とヘッドの間に 16 → 16 の全結合層（ReLU 付き）を置く（`.sm1` には書き出せない）。
+    /// 実験用: ReLU とヘッドの間に 16 → 16 の全結合層（ReLU 付き）を置く（`.sm1` には `SL2` ブロックとして書き出す）。
     #[arg(long, default_value_t = false)]
     head2: bool,
+    /// 実験用: `--head2` の全結合層だけ学習率を `lr` の何倍にするか。
+    #[arg(long, default_value_t = 1.0)]
+    head2_lr_scale: f32,
 }
 
 struct RuleTable {
@@ -2285,18 +2288,19 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
                 }
             }
             if let Some(l2) = &mut params.layer2 {
+                let lr2 = lr * args.head2_lr_scale;
                 for j in 0..HIDDEN {
                     let g = g_c[j] * inv_bw;
                     m_c[j] = beta1 * m_c[j] + (1.0 - beta1) * g;
                     v_c[j] = beta2 * v_c[j] + (1.0 - beta2) * g * g;
-                    l2.c[j] -= lr * (m_c[j] / bc1) / ((v_c[j] / bc2).sqrt() + eps);
+                    l2.c[j] -= lr2 * (m_c[j] / bc1) / ((v_c[j] / bc2).sqrt() + eps);
                     for k in 0..HIDDEN {
                         let ident = if j == k { 1.0 } else { 0.0 };
                         // 単位行列からのずれに L2 をかける。
                         let g = g_v[j][k] * inv_bw + l2_head * (l2.v[j][k] - ident);
                         m_v[j][k] = beta1 * m_v[j][k] + (1.0 - beta1) * g;
                         v_v[j][k] = beta2 * v_v[j][k] + (1.0 - beta2) * g * g;
-                        l2.v[j][k] -= lr * (m_v[j][k] / bc1) / ((v_v[j][k] / bc2).sqrt() + eps);
+                        l2.v[j][k] -= lr2 * (m_v[j][k] / bc1) / ((v_v[j][k] / bc2).sqrt() + eps);
                     }
                 }
             }
